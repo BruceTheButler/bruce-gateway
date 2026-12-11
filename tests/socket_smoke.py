@@ -206,6 +206,7 @@ time.sleep(30)
         reply = sent.get(timeout=8)
         assert (reply["channel"], reply["thread_ts"], reply["text"]) == (
             channel, thread, answer if answer is not None else "echo: " + text), reply
+        assert reply["blocks"] == [{"type": "markdown", "text": reply["text"]}], reply
         assert codex_log.exists(), "gateway did not launch the Codex fixture"
         calls = [json.loads(line) for line in codex_log.read_text().splitlines()]
         assert len(calls) == seen + 1, calls

@@ -55,12 +55,13 @@ fn claim(c: &mut Connection) -> rusqlite::Result<Option<Job>> {
 pub async fn run(
     db: super::Db,
     owner: String,
+    reply_guidance: Option<&str>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     tokio::try_join!(
-        worker(db.clone(), &owner),
-        worker(db.clone(), &owner),
-        worker(db.clone(), &owner),
-        worker(db, &owner),
+        worker(db.clone(), &owner, reply_guidance),
+        worker(db.clone(), &owner, reply_guidance),
+        worker(db.clone(), &owner, reply_guidance),
+        worker(db, &owner, reply_guidance),
     )?;
     Ok(())
 }
@@ -68,6 +69,7 @@ pub async fn run(
 async fn worker(
     db: super::Db,
     owner: &str,
+    reply_guidance: Option<&str>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     loop {
         let job = claim(&mut db.lock().expect("db lock"))?;
@@ -115,6 +117,7 @@ async fn worker(
                     db.clone(),
                     sender.as_deref() == Some(owner),
                     (&channel, &thread),
+                    reply_guidance,
                 )) => Some(reply),
             };
             let mut c = db.lock().expect("db lock");
@@ -158,8 +161,8 @@ async fn worker(
                 body.to_owned()
             };
             tx.execute(
-                "INSERT INTO outbox(channel,thread,text) VALUES (?1,?2,?3)",
-                params![channel, thread, body],
+                "INSERT INTO outbox(channel,thread,text,text_format) VALUES (?1,?2,?3,?4)",
+                params![channel, thread, body, (state == "answered").then_some("markdown")],
             )?;
             tx.commit()?;
         } else {

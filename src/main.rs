@@ -26,6 +26,7 @@ mod mcp;
 mod model;
 mod repository;
 mod skills;
+mod slack_format;
 mod socket;
 mod turns;
 mod working;
@@ -101,7 +102,7 @@ fn init(conn: &Connection) -> rusqlite::Result<()> {
     CREATE TABLE IF NOT EXISTS inbox_senders(id TEXT PRIMARY KEY REFERENCES inbox(id), sender TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS outbox(id INTEGER PRIMARY KEY, channel TEXT NOT NULL, thread TEXT NOT NULL, text TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'pending', receipt TEXT);
     UPDATE outbox SET state='unknown' WHERE state='sending';")?;
-    for column in ["update_ts", "blocks"] {
+    for column in ["update_ts", "blocks", "text_format"] {
         let exists: bool = conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM pragma_table_info('outbox') WHERE name=?1)",
             [column],
@@ -210,15 +211,23 @@ fn process(conn: &mut Connection, operator: &str) -> rusqlite::Result<bool> {
     Ok(true)
 }
 
-type OutboxMessage = (i64, String, String, String, Option<String>, Option<String>);
+type OutboxMessage = (
+    i64,
+    String,
+    String,
+    String,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+);
 
 fn claim(conn: &mut Connection) -> rusqlite::Result<Option<OutboxMessage>> {
     let tx = conn.transaction()?;
     let row = tx
         .query_row(
-            "SELECT id,channel,thread,text,update_ts,blocks FROM outbox WHERE state='pending' ORDER BY id LIMIT 1",
+            "SELECT id,channel,thread,text,update_ts,blocks,text_format FROM outbox WHERE state='pending' ORDER BY id LIMIT 1",
             [],
-            |r| Ok((r.get::<_, i64>(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+            |r| Ok((r.get::<_, i64>(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)),
         )
         .optional()?;
     if let Some((id, ..)) = row.as_ref() {
@@ -273,7 +282,7 @@ async fn worker(
             claim(&mut c)
         })
         .await??;
-        if let Some((id, channel, thread, text, update_ts, blocks)) = next {
+        if let Some((id, channel, thread, text, update_ts, blocks, text_format)) = next {
             let mut body = json!({"channel":channel,"thread_ts":thread,"text":text,"mrkdwn":false,"unfurl_links":false,"unfurl_media":false});
             let method = if let Some(ts) = update_ts {
                 body = json!({"channel":channel,"ts":ts,"text":text,"blocks":[],"mrkdwn":false});
@@ -288,6 +297,7 @@ async fn worker(
                 }
                 "chat.postMessage"
             };
+            slack_format::apply(&mut body, &text, text_format.as_deref());
             let result = client
                 .post(format!("{endpoint}/{method}"))
                 .bearer_auth(&token)
@@ -414,7 +424,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         r=working::run(db.clone(),token)=>diagnostics::check("gateway","working",r)?,
         r=async { match socket_token { Some(token)=>socket::run(app,token).await, None=>std::future::pending().await } }=>diagnostics::check("gateway","socket",r)?,
         r=github::run(db.clone())=>diagnostics::check("gateway","github",r)?,
-        r=turns::run(db.clone(),user)=>diagnostics::check("gateway","turns",r)?,
+        r=turns::run(db.clone(),user,Some(slack_format::REPLY_GUIDANCE))=>diagnostics::check("gateway","turns",r)?,
         r=approvals::run_pushes(db.clone())=>diagnostics::check("gateway","pushes",r)?,
         r=approvals::watch_deployments(db)=>diagnostics::check("gateway","deployment_watcher",r)?,
         r=tokio::signal::ctrl_c()=>r?,

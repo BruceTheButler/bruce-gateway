@@ -279,8 +279,9 @@ pub async fn turn(
     db: crate::Db,
     operator: bool,
     origin: (&str, &str),
+    reply_guidance: Option<&str>,
 ) -> Result<String> {
-    run(name, request, history, db, operator, origin).await
+    run(name, request, history, db, operator, origin, reply_guidance).await
 }
 
 async fn run(
@@ -290,6 +291,7 @@ async fn run(
     db: crate::Db,
     operator: bool,
     origin: (&str, &str),
+    reply_guidance: Option<&str>,
 ) -> Result<String> {
     let mut server =
         Server::spawn().inspect_err(|_| crate::diagnostics::event("codex", "spawn", "failed"))?;
@@ -322,6 +324,10 @@ async fn run(
     let mut instructions = INSTRUCTIONS.to_owned();
     if operator {
         instructions.push_str(&crate::skills::instructions().await);
+    }
+    if let Some(guidance) = reply_guidance {
+        instructions.push_str("\n\n");
+        instructions.push_str(guidance);
     }
     let started = server.rpc("thread/start", json!({
         "model":name,"modelProvider":"openai","cwd":"/tmp","approvalPolicy":"never",
