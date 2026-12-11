@@ -70,6 +70,9 @@ def serve():
                   origins={}, layers=None)
         elif method == "thread/start":
             assert initialized
+            guidance = params["developerInstructions"]
+            assert "For the final chat reply delivered to Slack" in guidance, params
+            assert "not files, tool arguments, or other artifacts" in guidance, params
             thread_id = f"fixture-thread-{next(ids)}"
             threads[thread_id] = params
             assert params["environments"] == [] and params["ephemeral"] is True, params
