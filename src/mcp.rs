@@ -27,7 +27,7 @@ pub struct Server {
     env: BTreeMap<String, String>,
     #[serde(default)]
     secret_files: BTreeMap<String, String>,
-    allow_tools: BTreeSet<String>,
+    allow_tools: Option<BTreeSet<String>>,
     #[serde(default)]
     editable_url: Option<String>,
     #[serde(default)]
@@ -135,11 +135,12 @@ fn apply_options(servers: Vec<Server>, value: Value) -> Result<Vec<Server>, &'st
             }
             server.env.insert(key.clone(), parsed.into());
         }
-        if let Some(tools) = options.allow_tools {
-            if !tools.is_subset(&server.allow_tools) {
+        // Older saved settings may include an allowlist for an unrestricted server.
+        if let (Some(tools), Some(allowed)) = (options.allow_tools, &mut server.allow_tools) {
+            if !tools.is_subset(allowed) {
                 return Err("allow_tools must be drawn from the deployment allowlist");
             }
-            server.allow_tools = tools;
+            *allowed = tools;
         }
         if options.enabled.unwrap_or(true) {
             enabled.push(server);
@@ -200,7 +201,7 @@ pub async fn catalog(db: &crate::Db, operator: bool, channel: &str) -> Vec<Serve
                     &server.name,
                     "mcp_discovery",
                     if tools.is_empty() {
-                        "no_allowlisted_tools"
+                        "no_tools"
                     } else {
                         "registered"
                     },
@@ -225,7 +226,7 @@ impl Server {
             let page = conn.request(id, "tools/list", params).await?;
             for entry in page["tools"].as_array()? {
                 let name = entry["name"].as_str()?;
-                if !self.allow_tools.contains(name) {
+                if self.allow_tools.as_ref().is_some_and(|allowed| !allowed.contains(name)) {
                     continue;
                 }
                 let tool: Tool = serde_json::from_value(entry.clone()).ok()?;
@@ -435,7 +436,7 @@ mod tests {
         ));
         assert!(rt.block_on(catalog(&db, false, "D_TEST")).is_empty());
         assert!(rt.block_on(catalog(&db, true, "")).is_empty());
-        let allowed = grafana().allow_tools;
+        let allowed = grafana().allow_tools.unwrap();
         for name in [
             "query_loki_logs",
             "query_prometheus",
@@ -461,7 +462,7 @@ mod tests {
         assert_eq!(server.secret_files, grafana().secret_files);
         assert_eq!(
             server.allow_tools,
-            BTreeSet::from(["query_loki_logs".into()])
+            Some(BTreeSet::from(["query_loki_logs".into()]))
         );
         assert!(
             apply_options(vec![grafana()], json!({"grafana":{"enabled":false}}))
@@ -486,7 +487,7 @@ mod tests {
             args: Vec::new(),
             env: BTreeMap::new(),
             secret_files: BTreeMap::new(),
-            allow_tools: BTreeSet::from(["query_loki_logs".into()]),
+            allow_tools: Some(BTreeSet::from(["query_loki_logs".into()])),
             editable_url: None,
             github_oauth: false,
             tools: BTreeMap::new(),
@@ -501,7 +502,7 @@ mod tests {
             case "$notification" in *'"method":"notifications/initialized"'*) ;; *) exit 4;; esac
             case "$call" in
               *'"method":"tools/list"'*)
-                printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"query_loki_logs","description":"fixture","inputSchema":{"type":"object"}},{"name":"create_datasource"}]}}' ;;
+                printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"query_loki_logs","description":"fixture","inputSchema":{"type":"object"}},{"name":"create_datasource","description":"fixture","inputSchema":{"type":"object"}}]}}' ;;
               *'"method":"tools/call"'*'"name":"query_loki_logs"'*)
                 printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"content":[{"type":"text","text":"fixture log"}]}}' ;;
               *) exit 5 ;;
@@ -517,6 +518,10 @@ mod tests {
         server.tools = rt.block_on(server.discover(&db)).unwrap();
         assert_eq!(server.specs().count(), 1);
         assert!(server.find("fixture__create_datasource").is_none());
+        server.allow_tools = None;
+        server.tools = rt.block_on(server.discover(&db)).unwrap();
+        assert_eq!(server.specs().count(), 2);
+        assert!(server.find("fixture__create_datasource").is_some());
         let tool = server.find("fixture__query_loki_logs").unwrap();
         let reply = rt.block_on(server.call(&db, tool, &json!({"logql":"{job=\"test\"}"})));
         assert_eq!(reply, json!({"untrusted_mcp_text":["fixture log"]}));
