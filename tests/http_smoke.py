@@ -13,7 +13,10 @@ import time
 import urllib.error
 import urllib.request
 
+from docker_fixture import install_fake_docker
+
 with tempfile.TemporaryDirectory() as tmp:
+    install_fake_docker(pathlib.Path(tmp))
     db = str(pathlib.Path(tmp) / "state.sqlite")
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
@@ -22,6 +25,9 @@ with tempfile.TemporaryDirectory() as tmp:
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     env = dict(os.environ, SLACK_SIGNING_SECRET="smoke-secret", SLACK_BOT_TOKEN="fixture",
                SLACK_TEAM_ID="T1", SLACK_USER_ID="U1", SLACK_CHANNEL_ID="D1",
+               PATH=tmp, FIXTURE_DOCKER_LOG=str(pathlib.Path(tmp) / "docker.jsonl"),
+               HOSTNAME="fixture-gateway",
+               BRUCE_SANDBOX_IMAGE="fixture-sandbox:custom", BRUCE_SANDBOX_NETWORK="none",
                BRUCE_DB=db, BRUCE_BIND=f"127.0.0.1:{port}")
 
     def request(data, key=b"smoke-secret"):
@@ -38,12 +44,13 @@ with tempfile.TemporaryDirectory() as tmp:
             return exc.code, exc.read()
 
     for restart in (False, True):
-        proc = subprocess.Popen([sys.argv[1]], env=env)
+        proc = subprocess.Popen([sys.argv[1]], env=env, cwd=tmp)
         try:
             for _ in range(100):
                 try:
                     with opener.open(base + "/healthz", timeout=1) as response:
                         assert response.read() == b"ok"
+                    assert not (pathlib.Path(tmp) / "main-sandbox.json").exists()
                     break
                 except urllib.error.URLError:
                     if proc.poll() is not None:

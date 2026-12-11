@@ -8,7 +8,6 @@ use tokio::{
 };
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
-const WORKSPACE: &str = "/home/aj/docker/bruce-gateway/data/workspaces/adrian";
 const REPO: &str = "/home/aj/git/docker";
 const QUEUE: &str = "/home/aj/.local/state/big-docker-deploy";
 const IMAGE: &str = "big-bruce-gateway-sandbox:latest";
@@ -100,11 +99,12 @@ impl Action {
         }
     }
 
-    fn mounts(self) -> (&'static str, Vec<String>) {
+    fn mounts(self, workspace_source: &str) -> (&'static str, Vec<String>) {
         let bind = |source: &str, target: &str, read_only: bool| {
             let suffix = if read_only { ",readonly" } else { "" };
             format!("type=bind,src={source},dst={target}{suffix}")
         };
+        let workspace = bind(workspace_source, "/workspace", false);
         match self {
             Self::Export => ("1000:1000", vec![bind(REPO, REPO, true)]),
             Self::Receive => (
@@ -112,13 +112,16 @@ impl Action {
                 vec![bind(REPO, REPO, false), bind(QUEUE, QUEUE, false)],
             ),
             Self::Status => ("1000:1000", vec![bind(QUEUE, QUEUE, true)]),
-            Self::Bundle | Self::Inspect => {
-                ("1000:1000", vec![bind(WORKSPACE, "/workspace", true)])
-            }
-            Self::Checkout | Self::Fetch => {
-                ("1000:1000", vec![bind(WORKSPACE, "/workspace", false)])
-            }
+            Self::Bundle | Self::Inspect => ("1000:1000", vec![format!("{workspace},readonly")]),
+            Self::Checkout | Self::Fetch => ("1000:1000", vec![workspace]),
         }
+    }
+
+    fn uses_workspace(self) -> bool {
+        matches!(
+            self,
+            Self::Checkout | Self::Fetch | Self::Bundle | Self::Inspect
+        )
     }
 
     fn output_limit(self) -> usize {
@@ -167,7 +170,12 @@ async fn run(action: Action, input: Vec<u8>, commit: &str) -> Result<Vec<u8>> {
     if image.is_empty() || image.starts_with('-') {
         return Err("invalid BRUCE_SANDBOX_IMAGE".into());
     }
-    let (user, mounts) = action.mounts();
+    let workspace_source = if action.uses_workspace() {
+        crate::sandbox::workspace_source().await?
+    } else {
+        String::new()
+    };
+    let (user, mounts) = action.mounts(&workspace_source);
     let mut cmd = docker();
     cmd.args([
         "run",
@@ -383,18 +391,18 @@ mod tests {
             Action::Bundle,
             Action::Inspect,
         ] {
-            let (uid, mounts) = action.mounts();
+            let (uid, mounts) = action.mounts("test-workspace");
             assert_eq!(uid, "1000:1000");
             assert_eq!(mounts.len(), 1);
-            assert!(mounts[0].contains(WORKSPACE));
+            assert!(mounts[0].contains("test-workspace"));
         }
         for action in [Action::Export, Action::Receive, Action::Status] {
-            let (uid, mounts) = action.mounts();
+            let (uid, mounts) = action.mounts("test-workspace");
             assert_eq!(uid, "1000:1000");
-            assert!(mounts.iter().all(|m| !m.contains(WORKSPACE)));
+            assert!(mounts.iter().all(|m| !m.contains("test-workspace")));
         }
-        assert!(Action::Bundle.mounts().1[0].ends_with(",readonly"));
-        assert!(Action::Export.mounts().1[0].ends_with(",readonly"));
-        assert!(Action::Status.mounts().1[0].ends_with(",readonly"));
+        assert!(Action::Bundle.mounts("test-workspace").1[0].ends_with(",readonly"));
+        assert!(Action::Export.mounts("test-workspace").1[0].ends_with(",readonly"));
+        assert!(Action::Status.mounts("test-workspace").1[0].ends_with(",readonly"));
     }
 }

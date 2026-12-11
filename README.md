@@ -2,8 +2,7 @@
 
 A Rust Slack Socket Mode gateway for Codex App Server with a separate Docker
 workspace sandbox. This repository builds the gateway image. Deployments
-supply the workspace image, container configuration and any network or proxy
-setup.
+supply a compatible workspace image and can provide Docker networks.
 
 ## Test and release
 
@@ -23,21 +22,86 @@ The deployment sets the Slack identity, state paths and MCP configuration.
 `BRUCE_CODEX_INSTRUCTIONS_FILE` optionally points to a deployment-provided text
 file.
 
-Start a persistent container using any compatible Docker image and set
-`BRUCE_SANDBOX_CONTAINER` to its name. The default is
-`bruce-gateway-sandbox-adrian` for existing deployments. Commands run as
-UID/GID 1000:1000 and start in `/workspace` by default. The image needs
-`/bin/sh`, `/usr/bin/timeout` with GNU-compatible options for timed commands,
-and a workspace accessible to that user. The deployment specifies the
-container's startup command, mounts and network policy.
+Each agent gets a sandbox on first use. All threads for an agent share its
+container and workspace. A stopped container is started on the next use.
+Compose bind-mounts the deployment's `./data/workspaces` at `/data/workspaces`
+and runs the gateway from `/`. The gateway reads the source of that mount
+from Docker, creates the agent directory if needed, and bind-mounts
+`./data/workspaces/<agent-id>` at `/workspace`. The default agent uses
+`./data/workspaces/bruce`.
+A change to the image or network replaces the container on next use.
+Workspace files follow the lifetime of the host directory.
 
-The optional Big Docker repository operations launch offline workers using
-`BRUCE_SANDBOX_IMAGE`, which defaults to `big-bruce-gateway-sandbox:latest`.
-This can be a separate trusted image from the interactive workspace. It
-must be present on the Docker host and provide Python 3 and Git on PATH.
+Set `BRUCE_SANDBOX_IMAGE` to the locally available default image for all agents.
+It defaults to `big-bruce-gateway-sandbox:latest`. The image must provide
+`/bin/sleep`, `/bin/sh`, and a GNU-compatible `/usr/bin/timeout`. The main agent uses
+`BRUCE_SANDBOX_NETWORK` (default `none`).
+
+Use `none` for an offline sandbox, `bridge` for Docker's default bridge, or
+the name or ID of an existing Docker network. Host and container namespace
+sharing are rejected. Docker network membership controls network reachability.
+Enforce any domain-level egress policy separately through network infrastructure.
+
+The optional Big Docker repository operations also use this image for offline
+workers. If enabled, the image must provide Python 3 and Git on PATH.
 Those workers mount the workspace and Big's repository or deployment queue
 as required by the operation. Mount the installed Big `post-receive` hook
 reference read-only at `/opt/repository/post-receive` in the gateway.
+
+## Additional Slack agents
+
+The main agent keeps the existing deployment environment and Slack secrets.
+Set `BRUCE_AGENTS_CONFIG` to an optional JSON file inside the gateway container
+to run additional agents alongside it. The gateway reads the file at startup.
+Restart it after changing the file or rotating a Slack token.
+
+```json
+{
+  "agents": [
+    {
+      "id": "family",
+      "slack": {
+        "team_id": "T0123456789",
+        "user_id": "U0123456789",
+        "channel_id": "D0123456789",
+        "app_token_file": "/run/bruce-agents/family/slack_app",
+        "bot_token_file": "/run/bruce-agents/family/slack_bot"
+      },
+      "state_dir": "/state/agents/family",
+      "sandbox": { "network": "none" },
+      "instructions_file": "/etc/bruce-agents/family.txt",
+      "mcp_deployment": "/etc/bruce-agents/family-mcp.json"
+    }
+  ]
+}
+```
+
+- Create and install a separate Slack app with Socket Mode for each extra
+  agent. Use the same scopes and event subscriptions as the main app. The
+  `user_id` is the operator and `channel_id` is their DM with **that bot**.
+  Each bot also handles messages in channels covered by its Slack subscriptions.
+  If you invite two bots to a channel, both can respond there.
+- Mount the JSON and token files read-only in the gateway. Provision a
+  distinct writable state directory for each agent. Use paths as seen inside
+  the gateway. Agent IDs must be unique and contain 1–63 lowercase letters,
+  digits or hyphens. The ID `bruce` is reserved.
+- The optional `sandbox.network` defaults to `none`. If upgrading a config
+  that used `sandbox_container`, remove that field. To carry over existing
+  files, place them in that agent’s directory under the host workspace root
+  and preserve UID/GID 1000:1000.
+- All agents use the existing ChatGPT OAuth login in the main Codex home
+  (`/auth-secrets/agents/adrian/codex`). Remove `codex_home` from any
+  agent config created from the previous example.
+- Each agent stores its conversation history, queues, settings and approvals
+  in its own `gateway.sqlite`. GitHub sign-in writes to the agent's state
+  directory. The optional instructions file appends agent-specific Codex
+  instructions. The optional MCP deployment file enables that agent's
+  connectors using the existing MCP deployment format. Big Docker repository
+  tools are available to the main agent's operator.
+- Each additional agent runs in a worker process with its own Slack
+  connection. Socket Mode reconnects on transient connection failures.
+  An unexpected worker exit makes the gateway exit so the deployment's
+  restart policy can relaunch the workers together.
 
 ## Workspace skills
 

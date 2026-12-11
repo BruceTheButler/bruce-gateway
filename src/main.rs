@@ -16,6 +16,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+mod agents;
 mod approvals;
 mod behavior;
 mod codex;
@@ -25,6 +26,7 @@ mod github;
 mod mcp;
 mod model;
 mod repository;
+mod sandbox;
 mod skills;
 mod slack_format;
 mod socket;
@@ -357,7 +359,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             .ok_or_else(|| std::io::Error::other(format!("missing {name}")))
     }
 
-    if std::env::args().nth(1).as_deref() == Some("--healthcheck") {
+    let mode = std::env::args().nth(1);
+    if mode.as_deref() == Some("--healthcheck") {
         let response = reqwest::Client::builder()
             .no_proxy()
             .timeout(Duration::from_secs(3))
@@ -371,6 +374,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         }
         println!("ok");
         return Ok(());
+    }
+    let secondary = mode.as_deref() == Some("--agent-worker");
+    if secondary != agents::secondary() {
+        return Err(std::io::Error::other("invalid agent worker invocation").into());
     }
     let socket_token = env("SLACK_APP_TOKEN").ok().or_else(|| {
         std::fs::read_to_string("/run/secrets/slack_app")
@@ -394,7 +401,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let channel = env("SLACK_CHANNEL_ID")?;
     let bind = std::env::var("BRUCE_BIND").unwrap_or_else(|_| "127.0.0.1:8080".into());
     let path = env("BRUCE_DB")?;
-    let conn = Connection::open(path)?;
+    let conn = Connection::open(&path)?;
     conn.busy_timeout(Duration::from_millis(750))?;
     init(&conn)?;
     let db = Arc::new(Mutex::new(conn));
@@ -417,19 +424,40 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 .with_state(app.clone()),
         );
     }
-    let listener = tokio::net::TcpListener::bind(bind).await?;
-    tokio::select! {
-        r=axum::serve(listener,router)=>diagnostics::check("gateway","http",r)?,
-        r=worker(db.clone(),token.clone(),user.clone())=>diagnostics::check("gateway","outbox",r)?,
-        r=working::run(db.clone(),token)=>diagnostics::check("gateway","working",r)?,
-        r=async { match socket_token { Some(token)=>socket::run(app,token).await, None=>std::future::pending().await } }=>diagnostics::check("gateway","socket",r)?,
-        r=github::run(db.clone())=>diagnostics::check("gateway","github",r)?,
-        r=turns::run(db.clone(),user,Some(slack_format::REPLY_GUIDANCE))=>diagnostics::check("gateway","turns",r)?,
-        r=approvals::run_pushes(db.clone())=>diagnostics::check("gateway","pushes",r)?,
-        r=approvals::watch_deployments(db)=>diagnostics::check("gateway","deployment_watcher",r)?,
-        r=tokio::signal::ctrl_c()=>r?,
+    let listener = if secondary {
+        None
+    } else {
+        Some(tokio::net::TcpListener::bind(bind).await?)
+    };
+    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    let mut children = if secondary {
+        Vec::new()
+    } else {
+        agents::start(std::path::Path::new(&path), socket_token.as_deref(), &token)?
+    };
+    let result: Result<(), Box<dyn std::error::Error + Send + Sync>> = async {
+        tokio::select! {
+            r=async { match listener { Some(listener)=>axum::serve(listener,router).await, None=>std::future::pending().await } }=>diagnostics::check("gateway","http",r)?,
+            r=agents::monitor(&mut children)=>r?,
+            r=worker(db.clone(),token.clone(),user.clone())=>diagnostics::check("gateway","outbox",r)?,
+            r=working::run(db.clone(),token)=>diagnostics::check("gateway","working",r)?,
+            r=async { match socket_token { Some(token)=>socket::run(app,token).await, None=>std::future::pending().await } }=>diagnostics::check("gateway","socket",r)?,
+            r=github::run(db.clone())=>diagnostics::check("gateway","github",r)?,
+            r=turns::run(db.clone(),user,Some(slack_format::REPLY_GUIDANCE))=>diagnostics::check("gateway","turns",r)?,
+            r=async { if secondary { std::future::pending().await } else { approvals::run_pushes(db.clone()).await } }=>diagnostics::check("gateway","pushes",r)?,
+            r=async { if secondary { std::future::pending().await } else { approvals::watch_deployments(db.clone()).await } }=>diagnostics::check("gateway","deployment_watcher",r)?,
+            r=tokio::signal::ctrl_c()=>r?,
+            _=terminate.recv()=>{},
+        }
+        Ok(())
+    }.await;
+    for (_, child) in &mut children {
+        let _ = child.start_kill();
     }
-    Ok(())
+    for (_, child) in &mut children {
+        let _ = child.wait().await;
+    }
+    result
 }
 
 #[cfg(test)]

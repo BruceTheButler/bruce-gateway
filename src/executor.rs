@@ -8,7 +8,6 @@ use tokio::{
 
 type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 const OUTPUT_LIMIT: usize = 12_000;
-const CONTAINER: &str = "bruce-gateway-sandbox-adrian";
 
 fn working_directory(workdir: Option<&str>) -> Result<String> {
     match workdir {
@@ -75,10 +74,7 @@ pub async fn execute(
     let dir = working_directory(workdir)?;
     let seconds = timeout_seconds.unwrap_or(120);
     let duration = format!("{seconds}s");
-    let container = std::env::var("BRUCE_SANDBOX_CONTAINER").unwrap_or_else(|_| CONTAINER.into());
-    if container.is_empty() || container.starts_with('-') {
-        return Err("invalid BRUCE_SANDBOX_CONTAINER".into());
-    }
+    let container = crate::sandbox::container().await?;
     let mut process = Command::new("docker");
     process.args([
         "--host",

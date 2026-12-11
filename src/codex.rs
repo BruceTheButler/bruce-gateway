@@ -22,7 +22,7 @@ struct Server {
 impl Server {
     fn spawn() -> Result<Self> {
         let mut executable = std::ffi::OsString::from("/usr/local/bin/codex");
-        let mut home = std::ffi::OsString::from("/auth-secrets/agents/adrian/codex");
+        let mut home = std::ffi::OsString::from(crate::agents::CODEX_HOME);
         if cfg!(debug_assertions) {
             if let Some(path) = std::env::var_os("BRUCE_TEST_CODEX_PATH") {
                 executable = path;
@@ -309,6 +309,14 @@ async fn run(
     }
     let connectors = crate::mcp::catalog(&db, operator, origin.0).await;
     let mut tools = dynamic_tools();
+    if crate::agents::secondary() {
+        tools.as_array_mut().expect("tool array").retain(|tool| {
+            !matches!(
+                tool["name"].as_str(),
+                Some("repo_checkout" | "repo_fetch" | "repo_push" | "deployment_status")
+            )
+        });
+    }
     let github_sign_in_available = crate::mcp::private_operator(operator, origin.0);
     if github_sign_in_available {
         tools.as_array_mut().expect("tool array").push(json!({
@@ -321,10 +329,38 @@ async fn run(
         .as_array_mut()
         .expect("tool array")
         .extend(connectors.iter().flat_map(crate::mcp::Server::specs));
-    let mut instructions = INSTRUCTIONS.to_owned();
+    let mut instructions = if let Ok(id) = std::env::var("BRUCE_INTERNAL_AGENT_ID") {
+        INSTRUCTIONS.replacen(
+            "You are Bruce, Adrian's practical Australian assistant.",
+            &format!("You are {id}, a Bruce assistant."),
+            1,
+        )
+    } else {
+        INSTRUCTIONS.to_owned()
+    };
+    if let Some(path) = std::env::var_os("BRUCE_CODEX_INSTRUCTIONS_FILE") {
+        instructions.push_str("\n\n");
+        instructions.push_str(&std::fs::read_to_string(path)?);
+    }
     if let Some(guidance) = reply_guidance {
         instructions.push_str("\n\n");
         instructions.push_str(guidance);
+    }
+    match crate::sandbox::workspace_instructions() {
+        Ok(workspace) if !workspace.trim().is_empty() => {
+            instructions.push_str("\n\nWorkspace instructions from /workspace/AGENTS.md:\n");
+            instructions.push_str(&workspace);
+        }
+        Ok(_) => {}
+        Err(_) => crate::diagnostics::event("codex", "workspace_instructions", "unavailable"),
+    }
+    match std::env::var("BRUCE_CODEX_ADDITIONAL_INSTRUCTIONS") {
+        Ok(extra) if !extra.trim().is_empty() => {
+            instructions.push_str("\n\n");
+            instructions.push_str(&extra);
+        }
+        Ok(_) | Err(std::env::VarError::NotPresent) => {}
+        Err(error) => return Err(error.into()),
     }
     if operator {
         instructions.push_str(&crate::skills::instructions().await);

@@ -246,6 +246,9 @@ pub async fn repo_tool(
     tool: &str,
     args: &Value,
 ) -> Value {
+    if crate::agents::secondary() {
+        return json!({"error":"repository tools are reserved for the main agent"});
+    }
     if !operator {
         return json!({"error":"only the configured Slack operator can invoke repository tools"});
     }

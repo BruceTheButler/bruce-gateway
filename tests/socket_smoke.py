@@ -22,31 +22,7 @@ from codex_fixture import (
 )
 
 
-def install_fake_docker(gateway_cwd):
-    path = gateway_cwd / "docker"
-    path.write_text(f"#!{sys.executable}\n" + """
-import json
-import os
-from pathlib import Path
-import sys
-
-# Execute only the fixed catalog fixture script. Record model commands as argv.
-args = sys.argv[1:]
-assert "fixture-workspace" in args, args
-if args[-1].startswith("/usr/bin/python3 -I - <<'BRUCE_SKILL_CATALOG'"):
-    script = Path(os.environ["FIXTURE_SKILL_SCRIPT"]).read_text()
-    assert args[-1].splitlines()[1:-1] == script.splitlines(), args
-    exec(compile(script, "skill_catalog.py", "exec"))
-    sys.exit(0)
-with Path(os.environ["FIXTURE_DOCKER_LOG"]).open("a") as log:
-    log.write(json.dumps({"argv": args, "cwd": os.getcwd(),
-                          "context": os.environ.get("DOCKER_CONTEXT")}) + "\\n")
-workdir = args[args.index("--workdir") + 1]
-print(f"fake stdout: {workdir}")
-print("fake stderr", file=sys.stderr)
-sys.exit(7 if args[-1].endswith("exit 7") else 0)
-""")
-    path.chmod(0o700)
+from docker_fixture import install_fake_docker
 
 
 sent = queue.Queue()
@@ -55,6 +31,10 @@ finish_first_reply = threading.Event()
 frames = queue.Queue()
 acks = queue.Queue()
 connections = queue.Queue()
+secondary_frames = queue.Queue()
+secondary_acks = queue.Queue()
+secondary_connections = queue.Queue()
+secondary_sent = queue.Queue()
 
 
 class Fixture(http.server.BaseHTTPRequestHandler):
@@ -69,9 +49,13 @@ class Fixture(http.server.BaseHTTPRequestHandler):
         self.send_header("Sec-WebSocket-Accept", accept)
         self.end_headers()
         self.close_connection = True
-        connections.put(True)
+        inbound, receipts, opened = (
+            (secondary_frames, secondary_acks, secondary_connections)
+            if self.path == "/secondary" else (frames, acks, connections)
+        )
+        opened.put(True)
         while True:
-            raw = frames.get(timeout=20)
+            raw = inbound.get(timeout=20)
             if raw is None:
                 return
             body = json.dumps(raw).encode()
@@ -85,23 +69,27 @@ class Fixture(http.server.BaseHTTPRequestHandler):
             mask = self.rfile.read(4)
             encoded = self.rfile.read(head[1] & 127)
             reply = bytes(b ^ mask[i % 4] for i, b in enumerate(encoded))
-            acks.put(json.loads(reply)["envelope_id"])
+            receipts.put(json.loads(reply)["envelope_id"])
 
     def do_POST(self):
         if self.path == "/api/apps.connections.open":
-            assert self.headers["Authorization"] == "Bearer xapp-mock"
-            self.reply({"ok": True, "url": f"ws://127.0.0.1:{self.server.server_port}/socket"})
+            auth = self.headers["Authorization"]
+            assert auth in ("Bearer xapp-mock", "Bearer xapp-secondary"), auth
+            route = "secondary" if auth == "Bearer xapp-secondary" else "socket"
+            self.reply({"ok": True, "url": f"ws://127.0.0.1:{self.server.server_port}/{route}"})
             return
         data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         if self.path == "/api/agents.sessions.setStatus":
-            assert self.headers["Authorization"] == "Bearer fake"
+            expected_bot = "secondary-bot" if data["channel_id"] == "D2" else "fake"
+            assert self.headers["Authorization"] == f"Bearer {expected_bot}"
             if (data["channel_id"], data["thread_ts"]) in (("C1", "1.0"), ("D1", "14.0")):
                 working_statuses.put(data)
             self.reply({"ok": True})
             return
         assert self.path in ("/api/chat.postMessage", "/api/chat.update"), self.path
-        assert self.headers["Authorization"] == "Bearer fake"
-        sent.put(data)
+        auth = self.headers["Authorization"]
+        assert auth in ("Bearer fake", "Bearer secondary-bot"), auth
+        (secondary_sent if auth == "Bearer secondary-bot" else sent).put(data)
         if data["text"] == "echo: Unmentioned public post":
             assert finish_first_reply.wait(timeout=8), "test did not release reply"
         self.reply({"ok": True, "ts": "10.1"})
@@ -127,6 +115,7 @@ with tempfile.TemporaryDirectory() as tmp:
     executable.write_text(f"#!{sys.executable}\n"
                           "import os, sys\n"
                           "assert set(os.environ) <= {'HOME', 'PATH', 'CODEX_HOME', 'LC_CTYPE'}\n"
+                          f"assert os.environ['CODEX_HOME'] == {str(codex_home)!r}\n"
                           "assert os.getcwd() == '/tmp'\n"
                           "assert sys.argv[-3:] == ['app-server', '--listen', 'stdio://']\n"
                           "assert 'forced_login_method=\"chatgpt\"' in sys.argv\n"
@@ -171,6 +160,9 @@ time.sleep(30)
         probe.bind(("127.0.0.1", 0))
         port = probe.getsockname()[1]
     base = f"http://127.0.0.1:{port}"
+    existing_workspace = gateway_cwd / "data/workspaces/bruce"
+    existing_workspace.mkdir()
+    (existing_workspace / "existing.txt").write_text("existing workspace file")
     env = dict(os.environ, SLACK_APP_TOKEN="xapp-mock", SLACK_BOT_TOKEN="fake",
                BRUCE_TEST_SOCKET_PORT=str(fixture.server_port),
                SLACK_TEAM_ID="T1", SLACK_USER_ID="U1", SLACK_CHANNEL_ID="D1",
@@ -181,7 +173,10 @@ time.sleep(30)
                BRUCE_TEST_CODEX_PATH=str(executable), BRUCE_TEST_CODEX_HOME=str(codex_home),
                BRUCE_TEST_DOCKER_PATH=str(gateway_cwd),
                PATH=str(gateway_cwd), FIXTURE_DOCKER_LOG=str(docker_log),
-               BRUCE_SANDBOX_CONTAINER="fixture-workspace",
+               HOSTNAME="fixture-gateway",
+               FIXTURE_EXISTING_WORKSPACE="1",
+               BRUCE_SANDBOX_IMAGE="fixture-sandbox:custom",
+               BRUCE_SANDBOX_NETWORK="none",
                FIXTURE_SKILL_SCRIPT=str(Path(__file__).resolve().parents[1] / "src/skill_catalog.py"),
                DOCKER_CONTEXT="fixture-must-not-leak")
     for key in ("OPENAI_API_KEY", "CODEX_API_KEY", "BRUCE_OPENAI_KEY_FILE", "BRUCE_OPENAI_URL"):
@@ -400,14 +395,15 @@ time.sleep(30)
                 send(frame("h", "C1", "channel", "6.0", "Follow up", thread_ts="1.0"))
                 seen = result("C1", "1.0", "Follow up",
                        ["Unmentioned public post", "echo: Unmentioned public post"], model=NEXT_MODEL)
-                assert not docker_log.exists(), "plain model turns must not run Docker"
+                assert json.loads(docker_log.with_name("bruce-sandbox.json").read_text())["State"]["Running"]
+                assert not docker_log.exists(), "plain model turns must not execute a command"
                 send(frame("i", "C1", "channel", "7.0", TOOL_TURN, user="U1"))
                 seen = result("C1", "7.0", TOOL_TURN, model=NEXT_MODEL)
                 invocations = [json.loads(line) for line in docker_log.read_text().splitlines()]
                 assert invocations == [
                     {"argv": [
                         "--host", "unix:///var/run/docker.sock", "exec", "--user", "1000:1000",
-                        "--workdir", workdir, "fixture-workspace",
+                        "--workdir", workdir, "bruce-id",
                         *(["/usr/bin/timeout", "--kill-after=5s", f"{args.get('timeout_seconds', 120)}s"]
                           if args.get("timeout_seconds", 120) else []),
                         "/bin/sh", "-c", args["command"],
@@ -418,6 +414,77 @@ time.sleep(30)
             frames.put(None)
             proc.terminate()
             proc.wait(timeout=5)
+    agent_state = state / "secondary-state"
+    agent_state.mkdir()
+    app_file = state / "secondary-app-token"
+    bot_file = state / "secondary-bot-token"
+    app_file.write_text("xapp-secondary\n")
+    bot_file.write_text("secondary-bot\n")
+    config = state / "agents.json"
+    agent = {
+        "id": "secondary",
+        "state_dir": str(agent_state),
+        "slack": {
+            "team_id": "T2", "user_id": "U2", "channel_id": "D2",
+            "app_token_file": str(app_file), "bot_token_file": str(bot_file),
+        },
+    }
+    config.write_text(json.dumps({"agents": [agent]}))
+    env["BRUCE_AGENTS_CONFIG"] = str(config)
+    proc = subprocess.Popen([binary], env=env, cwd=gateway_cwd)
+    try:
+        assert connections.get(timeout=8)
+        assert secondary_connections.get(timeout=8)
+        send(frame("shared-id", "D1", "im", "20.0", "ping", user="U1"))
+        reply = sent.get(timeout=8)
+        assert (reply["channel"], reply["thread_ts"]) == ("D1", "20.0")
+
+        def send_secondary(event):
+            event["payload"]["team_id"] = "T2"
+            secondary_frames.put(event)
+            assert secondary_acks.get(timeout=8) == event["envelope_id"]
+
+        send_secondary(frame("unauthorized", "D2", "im", "20.0", "ping", user="U1"))
+        send_secondary(frame("shared-id", "D2", "im", "20.0", "ping", user="U2"))
+        reply = secondary_sent.get(timeout=8)
+        assert (reply["channel"], reply["thread_ts"], reply["text"]) == (
+            "D2", "20.0", "Bruce 2.0 is running.",
+        )
+        with sqlite3.connect(agent_state / "gateway.sqlite") as conn:
+            assert conn.execute("SELECT id FROM inbox").fetchall() == [("shared-id",)]
+            assert conn.execute("SELECT value FROM settings WHERE key='model'").fetchone() is None
+        assert saved_model() == (NEXT_MODEL,)
+
+        sandbox_state = docker_log.with_name("secondary-sandbox.json")
+        assert not sandbox_state.exists(), "sandbox should be created on first use"
+        send_secondary(frame("codex-turn", "D2", "im", "21.0", "Shared Codex login", user="U2"))
+        reply = secondary_sent.get(timeout=8)
+        assert (reply["channel"], reply["thread_ts"], reply["text"]) == (
+            "D2", "21.0", "echo: Shared Codex login",
+        )
+        sandbox = json.loads(sandbox_state.read_text())
+        assert sandbox["State"]["Running"]
+        sandbox["State"]["Running"] = False
+        sandbox_state.write_text(json.dumps(sandbox))
+        send_secondary(frame("restart-sandbox", "D2", "im", "22.0", TOOL_TURN, user="U2"))
+        reply = secondary_sent.get(timeout=8)
+        assert (reply["channel"], reply["thread_ts"]) == ("D2", "22.0")
+        assert json.loads(sandbox_state.read_text())["State"]["Running"]
+        invocations = [json.loads(line)["argv"] for line in docker_log.read_text().splitlines()]
+        assert any("secondary-id" in argv for argv in invocations), invocations
+    finally:
+        frames.put(None)
+        secondary_frames.put(None)
+        proc.terminate()
+        assert proc.wait(timeout=5) == 0
+    assert not sent.qsize() and not secondary_sent.qsize()
+
+    bot_file.write_text("fake")
+    rejected = subprocess.run([binary], env=env, cwd=gateway_cwd,
+                              capture_output=True, text=True, timeout=5)
+    assert rejected.returncode != 0 and "agent secondary: agent needs distinct state" in rejected.stderr
     fixture.shutdown()
 
 print("PASS: native Socket Mode ack and reconnect, public/private messages, redelivery, thread isolation, restart, Agent Sessions Stop, Codex turns, owner-only model configuration and fake Docker exec")
+
+print("PASS: configured Slack agents use separate app and bot tokens, operators, inboxes and settings")
