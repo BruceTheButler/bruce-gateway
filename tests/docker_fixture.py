@@ -1,22 +1,26 @@
 """Fake Docker CLI for gateway process smoke tests."""
 import json
+import sqlite3
 import sys
 
 
-def install_fake_docker(gateway_cwd):
+def install_fake_docker(gateway_cwd, db):
     workspace = gateway_cwd / "data/workspaces/bruce"
     workspace.mkdir(parents=True)
     proxy = gateway_cwd / "proxy-socket"
     proxy.mkdir()
-    config = gateway_cwd / "sandbox-mounts.json"
-    config.write_text(json.dumps({"bruce": [
+    settings = {"image": "fixture-sandbox:custom", "mounts": [
         {"source": str(workspace), "target": "/workspace"},
         {"source": str(proxy), "target": "/proxy", "read_only": True},
-    ]}))
+    ]}
+    with sqlite3.connect(db) as conn:
+        conn.execute("CREATE TABLE settings(key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+        conn.execute("INSERT INTO settings VALUES ('sandbox', ?)", (json.dumps(settings),))
     path = gateway_cwd / "docker"
     path.write_text(f"#!{sys.executable}\n" + """
 import json
 import os
+import sqlite3
 from pathlib import Path
 import sys
 
@@ -25,6 +29,7 @@ args = sys.argv[1:]
 assert args[:2] == ["--host", "unix:///var/run/docker.sock"], args
 verb = args[2]
 image_ids = {
+    "big-bruce-gateway-sandbox:latest": "sha256:sandbox-image",
     "fixture-sandbox:custom": "sha256:sandbox-image",
     "fixture-sandbox:updated": "sha256:updated-image",
 }
@@ -72,12 +77,11 @@ if verb == "create":
     proxy = Path.cwd() / "host-proxy"
     mounts = [args[i + 1] for i, arg in enumerate(args) if arg == "--mount"]
     assert "--entrypoint" not in args and "--env" not in args, args
-    config = json.loads(Path(os.environ["BRUCE_SANDBOX_MOUNTS_FILE"]).read_text())
-    settings = config.get(agent, {})
-    if isinstance(settings, list):
-        settings = {"mounts": settings}
-    network = settings.get("network", os.environ["BRUCE_SANDBOX_NETWORK"])
-    image_id = image_ids[settings.get("image", os.environ["BRUCE_SANDBOX_IMAGE"])]
+    with sqlite3.connect(os.environ["BRUCE_DB"]) as conn:
+        row = conn.execute("SELECT value FROM settings WHERE key='sandbox'").fetchone()
+    settings = json.loads(row[0]) if row else {}
+    network = settings.get("network", "none")
+    image_id = image_ids[settings.get("image", "big-bruce-gateway-sandbox:latest")]
     assert args[args.index("--network") + 1] == network, args
     assert args[-1] == image_id, args
     host_sources = {

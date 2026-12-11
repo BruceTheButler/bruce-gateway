@@ -127,7 +127,7 @@ with tempfile.TemporaryDirectory() as tmp:
     docker_log = state / "docker.jsonl"
     gateway_cwd = state / "gateway"
     gateway_cwd.mkdir()
-    install_fake_docker(gateway_cwd)
+    install_fake_docker(gateway_cwd, db)
     for scope, name, summary in [
         ("skills", "shared-name", "Local description"),
         ("global-skills", "shared-name", "Overridden description"),
@@ -182,9 +182,6 @@ time.sleep(30)
                PATH=str(gateway_cwd), FIXTURE_DOCKER_LOG=str(docker_log),
                HOSTNAME="fixture-gateway",
                FIXTURE_EXISTING_WORKSPACE="1",
-               BRUCE_SANDBOX_IMAGE="fixture-sandbox:custom",
-               BRUCE_SANDBOX_MOUNTS_FILE=str(gateway_cwd / "sandbox-mounts.json"),
-               BRUCE_SANDBOX_NETWORK="none",
                FIXTURE_SKILL_SCRIPT=str(Path(__file__).resolve().parents[1] / "src/skill_catalog.py"),
                DOCKER_CONTEXT="fixture-must-not-leak")
     for key in ("OPENAI_API_KEY", "CODEX_API_KEY", "BRUCE_OPENAI_KEY_FILE", "BRUCE_OPENAI_URL"):
@@ -436,10 +433,10 @@ time.sleep(30)
                     ], "cwd": str(gateway_cwd.resolve()), "context": None}
                     for args, workdir, _ in TOOL_CASES
                 ], invocations
-                mount_file = gateway_cwd / "sandbox-mounts.json"
                 sandbox_state = docker_log.with_name("bruce-sandbox.json")
-                mounts = json.loads(mount_file.read_text())
-                workspace, proxy = mounts["bruce"]
+                with sqlite3.connect(db) as conn:
+                    raw, = conn.execute("SELECT value FROM settings WHERE key='sandbox'").fetchone()
+                workspace, proxy = json.loads(raw)["mounts"]
                 alternate = existing_workspace / "alternate"
                 alternate.mkdir()
                 changes = [
@@ -470,10 +467,12 @@ time.sleep(30)
                     current = json.loads(sandbox_state.read_text())
                     current["fixture_generation"] = index
                     sandbox_state.write_text(json.dumps(current))
-                    mounts["bruce"] = config
-                    staged = mount_file.with_suffix(".new")
-                    staged.write_text(json.dumps(mounts))
-                    staged.replace(mount_file)
+                    if isinstance(config, list):
+                        config = {"mounts": config}
+                    with sqlite3.connect(db) as conn:
+                        conn.execute(
+                            "UPDATE settings SET value=? WHERE key='sandbox'", (json.dumps(config),)
+                        )
 
                     ts = f"30.{index}"
                     send(frame(f"sandbox-change-{index}", "C1", "channel", ts, TOOL_TURN, user="U1"))

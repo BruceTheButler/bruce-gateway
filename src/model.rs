@@ -123,7 +123,51 @@ pub fn slack_sender_allowed(
     }
 }
 
-const SETTINGS: &[Setting] = &[MODEL, MCP_SERVERS, GITHUB_USERNAME, SLACK_ALLOWED_USERS];
+const SANDBOX: Setting = Setting {
+    key: "sandbox",
+    label: "sandbox settings",
+    description: "Per-agent Docker settings. Approved changes take effect on next use. Defaults are no mounts, network none, and big-bruce-gateway-sandbox:latest.",
+    value_schema: |_| {
+        json!({
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "image": {"type": ["string", "null"]},
+                "network": {"type": ["string", "null"]},
+                "mounts": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": ["source", "target"],
+                        "properties": {
+                            "source": {"type": "string"},
+                            "target": {"type": "string"},
+                            "read_only": {"type": "boolean", "default": false}
+                        }
+                    }
+                }
+            }
+        })
+    },
+    default_raw: "{}",
+    decode: |raw| serde_json::from_str(&raw),
+    encode: crate::sandbox::encode_settings,
+};
+
+const SETTINGS: &[Setting] = &[
+    MODEL,
+    MCP_SERVERS,
+    GITHUB_USERNAME,
+    SLACK_ALLOWED_USERS,
+    SANDBOX,
+];
+
+pub fn sandbox_settings(db: &Connection) -> rusqlite::Result<String> {
+    Ok(SANDBOX
+        .read(db)?
+        .unwrap_or_else(|| SANDBOX.default_raw.into()))
+}
 
 pub fn default_raw(key: &str) -> Option<&'static str> {
     SETTINGS
@@ -224,6 +268,9 @@ pub fn config_call(
     }
     if key == SLACK_ALLOWED_USERS.key && !crate::mcp::private_operator(operator, origin.0) {
         return json!({"error":"Slack access settings are available in the private operator DM"});
+    }
+    if key == SANDBOX.key && !crate::mcp::private_operator(operator, origin.0) {
+        return json!({"error":"sandbox settings are available in the private operator DM"});
     }
     let mut db = db.lock().expect("db lock");
     let Ok(stored) = setting.read(&db) else {
