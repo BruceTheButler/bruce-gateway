@@ -141,7 +141,7 @@ import time
 
 assert sys.argv[1:] == [
     "auth", "login", "--hostname", "github.com", "--web",
-    "--git-protocol", "https",
+    "--scopes", "workflow", "--git-protocol", "https",
 ]
 assert "GH_TOKEN" not in os.environ and "GITHUB_TOKEN" not in os.environ
 print("! First copy your one-time code: ABCD-1234", file=sys.stderr, flush=True)

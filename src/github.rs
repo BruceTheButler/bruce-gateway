@@ -409,6 +409,8 @@ impl Pending {
                 "--hostname",
                 "github.com",
                 "--web",
+                "--scopes",
+                "workflow",
                 "--git-protocol",
                 "https",
             ])
