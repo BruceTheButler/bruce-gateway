@@ -60,25 +60,18 @@ when proposing a replacement.
   "image": "big-bruce-gateway-sandbox:latest",
   "network": "none",
   "mounts": [
-    {"source": "/data/workspaces/bruce", "target": "/workspace"},
-    {"source": "/run/bruce-sandbox-proxy", "target": "/proxy", "read_only": true}
+    {"source": "/srv/bruce/workspaces/bruce", "target": "/workspace"},
+    {"source": "/srv/bruce/proxy-socket", "target": "/proxy", "read_only": true}
   ]
 }
 ```
 
-Mount sources are existing absolute paths backed by the gateway's Docker bind
-mounts. The gateway translates them to host paths. Mount targets are absolute
-sandbox paths. A read-only gateway bind can only be passed through read-only.
-
-For a host-only source, the deployment operator can enable
-`BRUCE_DEPLOYMENT_HOST_BINDS=1` and set `"host_sources": true` in the agent's
-SQLite sandbox settings. In that mode all configured sources are literal
-Docker-host paths. Docker checks that the sources exist, and the gateway does
-not open them. The deployment-managed `/repos` bind is unchanged. Treat
-setting host sources as host administration: Slack proposals cannot enable
-this mode, and existing settings are not reinterpreted automatically.
-The gateway does not automatically load workspace AGENTS.md in host-source
-mode; configure a deployment instructions file if needed.
+Mount sources are absolute paths on the Docker daemon's host. The gateway
+passes the exact approved paths to Docker; they do not need to be visible in
+the gateway container. Mount targets are absolute sandbox paths. The existing
+operator approval applies to the complete mount list. Workspace instructions
+needed before sandbox execution should be supplied via the deployment's
+instructions file, not read by the gateway from a configured host path.
 
 Defaults are no bind mounts, network `none`, and image
 `big-bruce-gateway-sandbox:latest`. Use an existing local image with `/bin/sh`,

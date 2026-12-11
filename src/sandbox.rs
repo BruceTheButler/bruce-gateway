@@ -3,11 +3,8 @@ use serde_json::Value;
 use std::{
     collections::BTreeSet,
     env, fs,
-    io::{self, Read},
-    os::{
-        fd::{AsRawFd, FromRawFd},
-        unix::fs::{DirBuilderExt, OpenOptionsExt},
-    },
+    io,
+    os::unix::fs::DirBuilderExt,
     path::Path,
     process::Stdio,
     time::Duration,
@@ -106,8 +103,6 @@ struct SandboxConfig {
     #[serde(default)]
     mounts: Vec<Bind>,
     network: Option<String>,
-    #[serde(default)]
-    host_sources: bool,
     image: Option<String>,
 }
 
@@ -208,9 +203,6 @@ pub fn encode_settings(value: Value, _: &[String]) -> Result<String, &'static st
     let config: SandboxConfig = serde_json::from_value(value.clone())
         .map_err(|_| "provide a sandbox settings object with optional mounts, network and image")?;
     config.validate()?;
-    if config.host_sources {
-        return Err("host-source mounts must be configured by the deployment operator");
-    }
     Ok(value.to_string())
 }
 
@@ -252,13 +244,6 @@ fn sandbox_config() -> io::Result<SandboxConfig> {
     config
         .validate()
         .map_err(|message| invalid("settings", "invalid_value", message))?;
-    if config.host_sources && env::var("BRUCE_DEPLOYMENT_HOST_BINDS").as_deref() != Ok("1") {
-        return Err(invalid(
-            "settings",
-            "host_binds_disabled",
-            "host-source mounts are not enabled by the deployment",
-        ));
-    }
     Ok(config)
 }
 
@@ -270,60 +255,6 @@ fn valid_mount_path(value: &str) -> bool {
         && !value
             .chars()
             .any(|c| c.is_control() || matches!(c, ',' | '"'))
-}
-
-pub fn workspace_instructions() -> io::Result<String> {
-    let config = sandbox_config()?;
-    if config.host_sources {
-        return Ok(String::new());
-    }
-    let Some(workspace) = config.mounts.into_iter().find(|m| m.target == "/workspace") else {
-        return Ok(String::new());
-    };
-    let source = Path::new(&workspace.source);
-    match source.canonicalize() {
-        Ok(path) if path == source => {}
-        Ok(_) => {
-            return Err(io::Error::other(
-                "sandbox workspace source contains a symlink",
-            ));
-        }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(String::new()),
-        Err(error) => return Err(error),
-    }
-    match read_workspace_instructions(source) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(String::new()),
-        result => result,
-    }
-}
-
-fn read_workspace_instructions(workspace: &Path) -> io::Result<String> {
-    const MAX_BYTES: u64 = 64 * 1024;
-    let directory = fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
-        .open(workspace)?;
-    // Anchor the lookup to the opened directory and reject symlinks and FIFOs.
-    let fd = unsafe {
-        libc::openat(
-            directory.as_raw_fd(),
-            c"AGENTS.md".as_ptr(),
-            libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK,
-        )
-    };
-    if fd < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let file = unsafe { fs::File::from_raw_fd(fd) };
-    if !file.metadata()?.is_file() {
-        return Err(io::Error::other("AGENTS.md must be a regular file"));
-    }
-    let mut instructions = String::new();
-    file.take(MAX_BYTES + 1).read_to_string(&mut instructions)?;
-    if instructions.len() as u64 > MAX_BYTES {
-        return Err(io::Error::other("AGENTS.md exceeds 64 KiB"));
-    }
-    Ok(instructions)
 }
 
 async fn resolve_mounts(mounts: Vec<Bind>) -> io::Result<Vec<Bind>> {
@@ -467,18 +398,9 @@ async fn provision() -> io::Result<String> {
             .into();
     }
 
-    let mut mounts = if config.host_sources {
-        // Only the deployment operator can write this setting. Docker resolves
-        // exact host paths; they need not exist in the gateway namespace.
-        config.mounts
-    } else {
-        let mut configured = config.mounts;
-        configured.extend(repo_bind()?);
-        resolve_mounts(configured).await?
-    };
-    if config.host_sources {
-        mounts.extend(resolve_mounts(repo_bind()?.into_iter().collect()).await?);
-    }
+    // SQLite sources are literal paths on the Docker daemon's host.
+    let mut mounts = config.mounts;
+    mounts.extend(resolve_mounts(repo_bind()?.into_iter().collect()).await?);
     let inspected = docker(&["container", "inspect", &name]).await?;
     if inspected.status.success() {
         let details: Value = serde_json::from_slice(&inspected.stdout)?;
@@ -576,18 +498,6 @@ fn matching_mounts(actual: &Value, expected: &[Bind]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn slack_cannot_propose_host_binds() {
-        let proposal = serde_json::json!({
-            "host_sources": true,
-            "mounts": [{"source": "/test/host-only", "target": "/workspace"}]
-        });
-        assert_eq!(
-            encode_settings(proposal, &[]),
-            Err("host-source mounts must be configured by the deployment operator")
-        );
-    }
 
     #[test]
     fn repository_root_and_target_cannot_be_remapped() {

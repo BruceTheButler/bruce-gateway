@@ -11,8 +11,8 @@ def install_fake_docker(gateway_cwd, db):
     proxy = gateway_cwd / "proxy-socket"
     proxy.mkdir()
     settings = {"image": "fixture-sandbox:custom", "mounts": [
-        {"source": str(workspace), "target": "/workspace"},
-        {"source": str(proxy), "target": "/proxy", "read_only": True},
+        {"source": str(gateway_cwd / "host-workspaces/bruce"), "target": "/workspace"},
+        {"source": str(gateway_cwd / "host-proxy"), "target": "/proxy", "read_only": True},
     ]}
     with sqlite3.connect(db) as conn:
         conn.execute("CREATE TABLE settings(key TEXT PRIMARY KEY, value TEXT NOT NULL)")
@@ -77,8 +77,6 @@ if verb == "rm":
 if verb == "create":
     assert not sandbox_state.exists(), args
     assert args[args.index("--name") + 1] == name
-    source = Path.cwd() / "host-workspaces" / agent
-    proxy = Path.cwd() / "host-proxy"
     mounts = [args[i + 1] for i, arg in enumerate(args) if arg == "--mount"]
     assert "--entrypoint" not in args and "--env" not in args, args
     with sqlite3.connect(os.environ["BRUCE_DB"]) as conn:
@@ -88,16 +86,10 @@ if verb == "create":
     image_id = image_ids[settings.get("image", "big-bruce-gateway-sandbox:latest")]
     assert args[args.index("--network") + 1] == network, args
     assert args[-1] == image_id, args
-    host_sources = {
-        str(Path.cwd() / "data/workspaces" / agent): source,
-        str(Path.cwd() / "data/workspaces" / agent / "alternate"): source / "alternate",
-        str(Path.cwd() / "proxy-socket"): proxy,
-    }
     expected = []
     for mount in settings.get("mounts", []):
         mode = ",readonly" if mount.get("read_only") else ""
-        source = mount['source'] if settings.get('host_sources') else host_sources[mount['source']]
-        expected.append(f"type=bind,source={source},target={mount['target']}{mode}")
+        expected.append(f"type=bind,source={mount['source']},target={mount['target']}{mode}")
     expected.append(f"type=bind,source={Path.cwd() / 'host-repos' / agent},target=/repos")
     assert (Path(os.environ["BRUCE_REPOS_ROOT"]) / agent).is_dir()
     assert mounts == expected, args

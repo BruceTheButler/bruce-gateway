@@ -346,14 +346,6 @@ async fn run(
         instructions.push_str("\n\n");
         instructions.push_str(guidance);
     }
-    match crate::sandbox::workspace_instructions() {
-        Ok(workspace) if !workspace.trim().is_empty() => {
-            instructions.push_str("\n\nWorkspace instructions from /workspace/AGENTS.md:\n");
-            instructions.push_str(&workspace);
-        }
-        Ok(_) => {}
-        Err(_) => crate::diagnostics::event("codex", "workspace_instructions", "unavailable"),
-    }
     match std::env::var("BRUCE_CODEX_ADDITIONAL_INSTRUCTIONS") {
         Ok(extra) if !extra.trim().is_empty() => {
             instructions.push_str("\n\n");
