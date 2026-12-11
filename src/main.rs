@@ -104,14 +104,22 @@ fn init(conn: &Connection) -> rusqlite::Result<()> {
     CREATE TABLE IF NOT EXISTS inbox_senders(id TEXT PRIMARY KEY REFERENCES inbox(id), sender TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS outbox(id INTEGER PRIMARY KEY, channel TEXT NOT NULL, thread TEXT NOT NULL, text TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'pending', receipt TEXT);
     UPDATE outbox SET state='unknown' WHERE state='sending';")?;
-    for column in ["update_ts", "blocks", "text_format"] {
+    for (column, sql_type) in [
+        ("update_ts", "TEXT"),
+        ("blocks", "TEXT"),
+        ("text_format", "TEXT"),
+        ("progress_post", "INTEGER"),
+    ] {
         let exists: bool = conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM pragma_table_info('outbox') WHERE name=?1)",
             [column],
             |r| r.get(0),
         )?;
         if !exists {
-            conn.execute(&format!("ALTER TABLE outbox ADD COLUMN {column} TEXT"), [])?;
+            conn.execute(
+                &format!("ALTER TABLE outbox ADD COLUMN {column} {sql_type}"),
+                [],
+            )?;
         }
     }
     conn.execute(
@@ -232,15 +240,31 @@ type OutboxMessage = (
 
 fn claim(conn: &mut Connection) -> rusqlite::Result<Option<OutboxMessage>> {
     let tx = conn.transaction()?;
+    // A write with an uncertain outcome must never cause a second progress post.
+    tx.execute(
+        "UPDATE outbox SET state='failed'
+         WHERE state='pending' AND progress_post IN (
+             SELECT id FROM outbox WHERE state IN ('failed','unknown') AND receipt IS NULL
+         )",
+        [],
+    )?;
     let row = tx
         .query_row(
-            "SELECT id,channel,thread,text,update_ts,blocks,text_format FROM outbox WHERE state='pending' ORDER BY id LIMIT 1",
+            "SELECT message.id,message.channel,message.thread,message.text,
+                    COALESCE(message.update_ts, original.receipt),message.blocks,message.text_format
+             FROM outbox AS message LEFT JOIN outbox AS original ON original.id=message.progress_post
+             WHERE message.state='pending'
+                 AND (message.progress_post IS NULL OR original.receipt IS NOT NULL)
+             ORDER BY message.id LIMIT 1",
             [],
             |r| Ok((r.get::<_, i64>(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)),
         )
         .optional()?;
-    if let Some((id, ..)) = row.as_ref() {
-        tx.execute("UPDATE outbox SET state='sending' WHERE id=?1", [id])?;
+    if let Some((id, _, _, _, update_ts, _, _)) = row.as_ref() {
+        tx.execute(
+            "UPDATE outbox SET state='sending',update_ts=?2 WHERE id=?1",
+            params![id, update_ts],
+        )?;
     }
     tx.commit()?;
     Ok(row)

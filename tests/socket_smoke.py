@@ -251,6 +251,24 @@ time.sleep(30)
                 seen = result("C1", "2.0", "Sibling post")
                 send(frame("c", "G1", "group", "1.0", "Private channel"))
                 seen = result("G1", "1.0", "Private channel")
+                send(frame("progress", "C1", "channel", "31.0", "Exercise live progress"))
+                first = sent.get(timeout=8)
+                assert (first["channel"], first["thread_ts"], first["text"]) == (
+                    "C1", "31.0", "Found the relevant Slack event."), first
+                assert "ts" not in first, first
+                codex_log.with_suffix(".progress-0").touch()
+                edit = sent.get(timeout=8)
+                assert (edit["channel"], edit["ts"], edit["text"]) == (
+                    "C1", "10.1", "Found the relevant Slack event.\n\nVerified the update timestamp."), edit
+                assert "thread_ts" not in edit, edit
+                codex_log.with_suffix(".progress-1").touch()
+                second_edit = sent.get(timeout=8)
+                assert (second_edit["channel"], second_edit["ts"], second_edit["text"]) == (
+                    "C1", "10.1", edit["text"] + "\n\nConfirmed the final reply uses a separate post."
+                ), second_edit
+                assert "thread_ts" not in second_edit, second_edit
+                codex_log.with_suffix(".progress-2").touch()
+                seen = result("C1", "31.0", "Exercise live progress")
                 send(frame("d", "C1", "channel", "3.0", "bot", bot_id="B1"), ignored=True)
                 send(frame("e", "D2", "im", "4.0", "wrong DM"), ignored=True)
                 wrong_team = frame("f", "C1", "channel", "5.0", "wrong team")

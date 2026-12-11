@@ -11,10 +11,22 @@ Clippy, Make, a C compiler and Python 3.11+. The suite uses local Slack and
 Codex fixtures. You can also run it with
 `docker build --platform linux/amd64 --target test .`.
 
+Run Cargo online by default. A fresh workspace may have an empty Cargo cache.
+If `cargo fetch --locked` fails, check the DNS or registry error from the
+shell running Cargo. The GitHub connector and workspace shell have separate
+network access. If the shell cannot reach crates.io, open a pull request and
+use the hosted regression suite before reporting that Rust tests are blocked.
+
 GitHub Actions runs the regression suite on Linux. A passing push to main
 publishes the Linux AMD64 gateway image to GitHub Container Registry as
 `<repository>-gateway:<commit>`. The job summary includes its immutable
 deployment reference.
+
+## Slack progress
+
+The first meaningful Codex commentary update starts a Slack message in the
+thread. Later updates append to that message in order up to Slack's message
+length limit. The completed reply is posted separately.
 
 ## Runtime configuration
 

@@ -37,6 +37,20 @@ pub fn enqueue(
     Ok(None)
 }
 
+pub fn queue_progress(
+    c: &Connection,
+    turn: i64,
+    progress_post: Option<i64>,
+    text: &str,
+) -> rusqlite::Result<Option<i64>> {
+    let inserted = c.execute(
+        "INSERT INTO outbox(channel,thread,text,progress_post)
+         SELECT channel,thread,?3,?2 FROM updates WHERE id=?1 AND state='running'",
+        params![turn, progress_post, text],
+    )?;
+    Ok((inserted == 1).then(|| c.last_insert_rowid()))
+}
+
 type Job = (i64, String, String, String, Option<String>);
 
 fn claim(c: &mut Connection) -> rusqlite::Result<Option<Job>> {
