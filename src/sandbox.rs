@@ -277,11 +277,7 @@ pub fn workspace_instructions() -> io::Result<String> {
     if config.host_sources {
         return Ok(String::new());
     }
-    let Some(workspace) = config
-        .mounts
-        .into_iter()
-        .find(|m| m.target == "/workspace")
-    else {
+    let Some(workspace) = config.mounts.into_iter().find(|m| m.target == "/workspace") else {
         return Ok(String::new());
     };
     let source = Path::new(&workspace.source);
