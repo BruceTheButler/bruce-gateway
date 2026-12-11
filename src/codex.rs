@@ -307,7 +307,7 @@ async fn run(
         crate::diagnostics::event("codex", "model_catalog", "model_unavailable");
         return Err("configured model is not in the authenticated Codex catalog".into());
     }
-    let connectors = crate::mcp::catalog(&db, operator, origin.0).await;
+    let connectors = crate::mcp::catalog(&db, operator).await;
     let mut tools = dynamic_tools();
     if crate::agents::secondary() {
         tools.as_array_mut().expect("tool array").retain(|tool| {
@@ -317,7 +317,7 @@ async fn run(
             )
         });
     }
-    let github_sign_in_available = crate::mcp::private_operator(operator, origin.0);
+    let github_sign_in_available = operator;
     if github_sign_in_available {
         tools.as_array_mut().expect("tool array").push(json!({
             "type":"function","name":"github_sign_in",

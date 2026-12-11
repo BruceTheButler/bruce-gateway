@@ -94,13 +94,16 @@ class Fixture(http.server.BaseHTTPRequestHandler):
                 working_statuses.put(data)
             self.reply({"ok": True})
             return
-        assert self.path in ("/api/chat.postMessage", "/api/chat.update"), self.path
+        assert self.path in ("/api/chat.postMessage", "/api/chat.postEphemeral", "/api/chat.update"), self.path
         auth = self.headers["Authorization"]
         assert auth in ("Bearer fake", "Bearer secondary-bot"), auth
+        if "ABCD-1234" in data["text"]:
+            assert self.path == "/api/chat.postEphemeral" and data["user"] == "U1"
         (secondary_sent if auth == "Bearer secondary-bot" else sent).put(data)
         if data["text"] == "echo: <@U98> Tagged public post":
             assert finish_first_reply.wait(timeout=8), "test did not release reply"
-        self.reply({"ok": True, "ts": "10.1"})
+        self.reply({"ok": True, "message_ts": "10.1"} if self.path.endswith("postEphemeral")
+                   else {"ok": True, "ts": "10.1"})
 
     def reply(self, result):
         body = json.dumps(result).encode()
@@ -179,7 +182,7 @@ time.sleep(30)
     (existing_workspace / "existing.txt").write_text("existing workspace file")
     env = dict(os.environ, SLACK_APP_TOKEN="xapp-mock", SLACK_BOT_TOKEN="fake",
                BRUCE_TEST_SOCKET_PORT=str(fixture.server_port),
-               SLACK_TEAM_ID="T1", SLACK_USER_ID="U1", SLACK_CHANNEL_ID="D1",
+               SLACK_TEAM_ID="T1", SLACK_USER_ID="U1",
                BRUCE_GITHUB_STATE_DIR=str(state),
                BRUCE_DB=db, BRUCE_BIND=f"127.0.0.1:{port}",
                NO_PROXY="127.0.0.1", no_proxy="127.0.0.1",
@@ -248,6 +251,9 @@ time.sleep(30)
                 raise AssertionError("gateway not healthy")
             assert connections.get(timeout=8)
             if not restarted:
+                with sqlite3.connect(db) as conn:
+                    conn.execute("INSERT INTO settings(key,value) VALUES ('slack_allowed_users', ?)",
+                                 (json.dumps(["U2"]),))
                 f = frame("a", "C1", "channel", "1.0", "<@U98> Tagged public post")
                 send(f)
                 seen = result("C1", "1.0", "<@U98> Tagged public post")
@@ -297,7 +303,7 @@ time.sleep(30)
                 codex_log.with_suffix(".progress-2").touch()
                 seen = result("C1", "31.0", "<@U98> Exercise live progress")
                 send(frame("d", "C1", "channel", "3.0", "bot", bot_id="B1"), ignored=True)
-                send(frame("e", "D2", "im", "4.0", "wrong DM"), ignored=True)
+                send(frame("e", "D2", "im", "4.0", "unlisted DM", user="U5"), ignored=True)
                 wrong_team = frame("f", "C1", "channel", "5.0", "wrong team")
                 wrong_team["payload"]["team_id"] = "T2"
                 send(wrong_team, ignored=True)
@@ -317,17 +323,17 @@ time.sleep(30)
                 skill = gateway_cwd / ".agents/skills/shared-name/SKILL.md"
                 skill.write_text("---\ndescription: Updated local description\n---\n")
                 question = "How does GitHub device sign-in work?"
-                send(frame("github-question", "C1", "channel", "16.0", question))
+                send(frame("github-question", "C1", "channel", "16.0", question, user="U2"))
                 seen = result("C1", "16.0", question)
                 phrase = "Could you get my GitHub account connected so you can work with my repos?"
-                send(frame("github-login", "D1", "im", "17.0", phrase, user="U1"))
+                send(frame("github-login", "C1", "channel", "17.0", phrase, user="U1"))
                 github_reply = sent.get(timeout=8)
-                assert github_reply["channel"] == "D1" and github_reply["thread_ts"] == "17.0"
+                assert github_reply["channel"] == "C1" and github_reply["thread_ts"] == "17.0"
                 assert github_reply["text"].startswith("Which GitHub username should I use?")
-                seen = result("D1", "17.0", phrase, answer="I'll start GitHub sign-in here.")
+                seen = result("C1", "17.0", phrase, answer="I'll start GitHub sign-in here.")
                 latest = json.loads(codex_log.read_text().splitlines()[-1])
                 assert "Updated local description" in latest["instructions"]
-                send(frame("github-username", "D1", "im", "17.3", "BruceTheButler",
+                send(frame("github-username", "C1", "channel", "17.3", "BruceTheButler",
                            user="U1", thread_ts="17.0"))
                 github_card = sent.get(timeout=8)
                 assert github_card["thread_ts"] == "17.0"
@@ -347,7 +353,7 @@ time.sleep(30)
                     raise AssertionError("GitHub approval receipt was not saved")
                 frames.put({"type": "interactive", "envelope_id": "github-approve", "payload": {
                     "type": "block_actions", "team": {"id": "T1"}, "user": {"id": "U1"},
-                    "channel": {"id": "D1"}, "message": {"thread_ts": "17.0", "ts": receipt},
+                    "channel": {"id": "C1"}, "message": {"thread_ts": "17.0", "ts": receipt},
                     "actions": [{"action_id": "bruce_approve", "value": github_approval}]}})
                 assert acks.get(timeout=8) == "github-approve"
                 assert sent.get(timeout=8)["text"].startswith("Approved. The GitHub username")
@@ -356,7 +362,7 @@ time.sleep(30)
                 assert "ABCD-1234" in resumed["text"]
                 assert "brucethebutler" in resumed["text"].lower()
                 assert resumed["blocks"][1]["elements"][0]["url"] == "https://github.com/login/device"
-                send(frame("github-disconnect", "D1", "im", "17.4", "github disconnect",
+                send(frame("github-disconnect", "C1", "channel", "17.4", "github disconnect",
                            user="U1", thread_ts="17.0"))
                 assert sent.get(timeout=8)["text"] == "GitHub disconnected from Bruce."
                 send(frame("get", "D1", "im", "8.0", GET_MODEL, user="U1"))
@@ -518,7 +524,7 @@ time.sleep(30)
         "id": "secondary",
         "state_dir": str(agent_state),
         "slack": {
-            "team_id": "T2", "user_id": "U2", "channel_id": "D2",
+            "team_id": "T2", "user_id": "U2",
             "app_token_file": str(app_file), "bot_token_file": str(bot_file),
         },
     }
@@ -598,8 +604,9 @@ time.sleep(30)
         with sqlite3.connect(agent_state / "gateway.sqlite") as conn:
             assert conn.execute("SELECT id FROM inbox WHERE id LIKE 'denied-%'").fetchall() == []
         send(frame("isolated-dm", "D3", "im", "23.0", "ping", user="U3"), ignored=True)
-        send(frame("legacy-channel", "C1", "channel", "24.0", "ping", user="U5"))
-        assert sent.get(timeout=8)["thread_ts"] == "24.0"
+        send(frame("unlisted-channel", "C1", "channel", "24.0", "ping", user="U5"), ignored=True)
+        send(frame("allowed-default-dm", "D5", "im", "24.0", "ping", user="U2"))
+        assert (reply := sent.get(timeout=8))["thread_ts"] == "24.0" and reply["channel"] == "D5"
     finally:
         frames.put(None)
         secondary_frames.put(None)

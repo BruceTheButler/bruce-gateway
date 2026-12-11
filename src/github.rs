@@ -94,7 +94,7 @@ pub fn command(
     thread: &str,
     text: &str,
 ) -> rusqlite::Result<bool> {
-    if !crate::mcp::private_operator(operator, channel) {
+    if !operator {
         return Ok(false);
     }
     let command = text
@@ -126,8 +126,8 @@ pub fn sign_in_tool(
     (channel, thread): (&str, &str),
     args: &Value,
 ) -> Value {
-    if !crate::mcp::private_operator(operator, channel) {
-        return json!({"error":"GitHub sign-in is available in the private operator DM."});
+    if !operator {
+        return json!({"error":"Only the configured Slack operator can start GitHub sign-in."});
     }
     if args != &json!({}) {
         return json!({"error":"GitHub sign-in takes no arguments."});
@@ -263,7 +263,7 @@ impl Reply {
 
     fn send_message(&self, db: &Db, text: &str, blocks: Option<Value>) -> rusqlite::Result<()> {
         db.lock().expect("db lock").execute(
-            "INSERT INTO outbox(channel,thread,text,blocks) VALUES (?1,?2,?3,?4)",
+            "INSERT INTO outbox(channel,thread,text,blocks,operator_only) VALUES (?1,?2,?3,?4,?4 IS NOT NULL)",
             params![
                 self.channel,
                 self.thread,

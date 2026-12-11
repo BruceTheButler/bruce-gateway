@@ -21,7 +21,6 @@ struct Agent {
     slack: Slack,
     state_dir: PathBuf,
     instructions_file: Option<PathBuf>,
-    mcp_deployment: Option<PathBuf>,
 }
 
 #[derive(Deserialize)]
@@ -29,7 +28,6 @@ struct Agent {
 struct Slack {
     team_id: String,
     user_id: String,
-    channel_id: String,
     app_token_file: PathBuf,
     bot_token_file: PathBuf,
 }
@@ -99,18 +97,14 @@ pub fn start(
                 "invalid or duplicate agent ID at index {index}"
             )));
         }
-        let mut prepare = || -> io::Result<Command> {
+        let prepare = || -> io::Result<Command> {
             let state = directory(&agent.state_dir)?;
             let db = state.join("gateway.sqlite");
             let app = token(&agent.slack.app_token_file)?;
             let bot = token(&agent.slack.bot_token_file)?;
-            if [
-                &agent.slack.team_id,
-                &agent.slack.user_id,
-                &agent.slack.channel_id,
-            ]
-            .iter()
-            .any(|value| value.is_empty() || value.chars().any(char::is_whitespace))
+            if [&agent.slack.team_id, &agent.slack.user_id]
+                .iter()
+                .any(|value| value.is_empty() || value.chars().any(char::is_whitespace))
             {
                 return Err(io::Error::other(
                     "Slack IDs must be nonempty without whitespace",
@@ -134,29 +128,21 @@ pub fn start(
                 .env("SLACK_TEAM_ID", &agent.slack.team_id)
                 .env_remove("SLACK_USER_ID")
                 .env("BRUCE_INTERNAL_AGENT_SLACK_USER_ID", &agent.slack.user_id)
-                .env("SLACK_CHANNEL_ID", &agent.slack.channel_id)
                 .env("SLACK_APP_TOKEN", app)
                 .env("SLACK_BOT_TOKEN", bot)
                 .env("BRUCE_DB", db)
                 .env("BRUCE_GITHUB_STATE_DIR", state)
                 .env_remove("BRUCE_AGENTS_CONFIG")
                 .env_remove("SLACK_SIGNING_SECRET");
-            for (key, path) in [
-                (
-                    "BRUCE_CODEX_INSTRUCTIONS_FILE",
-                    agent.instructions_file.as_deref(),
-                ),
-                ("BRUCE_MCP_DEPLOYMENT", agent.mcp_deployment.as_deref()),
-            ] {
-                if let Some(path) = path {
-                    let path = path.canonicalize()?;
-                    if !path.is_file() {
-                        return Err(io::Error::other(format!("{key} must name a file")));
-                    }
-                    command.env(key, path);
-                } else {
-                    command.env_remove(key);
+            let key = "BRUCE_CODEX_INSTRUCTIONS_FILE";
+            if let Some(path) = agent.instructions_file {
+                let path = path.canonicalize()?;
+                if !path.is_file() {
+                    return Err(io::Error::other(format!("{key} must name a file")));
                 }
+                command.env(key, path);
+            } else {
+                command.env_remove(key);
             }
             Ok(command)
         };

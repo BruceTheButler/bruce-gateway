@@ -1,11 +1,9 @@
-//! Operator-configured stdio MCP. Neither chat nor a tool call can register
-//! a server, choose a command, or select credentials.
+//! Approved operator settings register trusted stdio MCP runtimes.
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::File,
-    path::Path,
     process::Stdio,
     time::Duration,
 };
@@ -16,24 +14,128 @@ use tokio::{
 
 const MAX_FRAME: u64 = 512 * 1024;
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
+const RUNTIMES: [&str; 3] = ["grafana", "github", "paprika"];
+
+#[derive(Default)]
 pub struct Server {
     name: String,
     command: String,
-    #[serde(default)]
     args: Vec<String>,
-    #[serde(default)]
     env: BTreeMap<String, String>,
-    #[serde(default)]
     secret_files: BTreeMap<String, String>,
     allow_tools: Option<BTreeSet<String>>,
-    #[serde(default)]
     editable_url: Option<String>,
-    #[serde(default)]
     github_oauth: bool,
-    #[serde(skip)]
     tools: BTreeMap<String, Tool>,
+}
+
+fn runtime(name: &str) -> Result<Server, &'static str> {
+    let mut server = Server {
+        name: name.into(),
+        ..Server::default()
+    };
+    match name {
+        "grafana" => {
+            server.command = "/usr/local/bin/mcp-grafana".into();
+            server.args = [
+                "--transport",
+                "stdio",
+                "--enabled-tools",
+                "search,dashboard,folder,datasource,prometheus,loki,alerting,annotations,navigation,runpanelquery,examples",
+            ].map(String::from).into();
+            server
+                .env
+                .insert("GRAFANA_USAGE_STATS".into(), "disabled".into());
+            server.editable_url = Some("GRAFANA_URL".into());
+            server.secret_files.insert(
+                "GRAFANA_SERVICE_ACCOUNT_TOKEN_FILE".into(),
+                "/run/bruce-mcp/grafana-token".into(),
+            );
+            server.allow_tools = Some(
+                [
+                    "alerting_manage_routing",
+                    "alerting_routing_write",
+                    "alerting_rules_read",
+                    "alerting_rules_write",
+                    "alerting_silences_read",
+                    "alerting_silences_write",
+                    "analyze_loki_labels",
+                    "check_datasources_health",
+                    "create_annotation",
+                    "create_folder",
+                    "delete_annotation",
+                    "generate_deeplink",
+                    "get_annotation_tags",
+                    "get_annotations",
+                    "get_dashboard_by_uid",
+                    "get_dashboard_panel_queries",
+                    "get_dashboard_property",
+                    "get_dashboard_summary",
+                    "get_datasource",
+                    "get_query_examples",
+                    "list_dashboard_versions",
+                    "list_datasources",
+                    "list_loki_label_names",
+                    "list_loki_label_values",
+                    "list_prometheus_label_names",
+                    "list_prometheus_label_values",
+                    "list_prometheus_metric_metadata",
+                    "list_prometheus_metric_names",
+                    "query_loki_logs",
+                    "query_loki_patterns",
+                    "query_loki_stats",
+                    "query_prometheus",
+                    "query_prometheus_histogram",
+                    "run_panel_query",
+                    "search_dashboards",
+                    "search_folders",
+                    "update_annotation",
+                    "update_dashboard",
+                ]
+                .into_iter()
+                .map(String::from)
+                .collect(),
+            );
+        }
+        "github" => {
+            server.command = "/usr/local/bin/github-mcp-server".into();
+            server.args = vec!["stdio".into()];
+            server.github_oauth = true;
+            server.env.insert("GITHUB_TOOLSETS".into(), "all".into());
+        }
+        "paprika" => {
+            server.command = "/app/bruce-paprika/paprika.mjs".into();
+            server.secret_files.insert(
+                "PAPRIKA_ACCOUNT_FILE".into(),
+                "/run/bruce-mcp/paprika-account.json".into(),
+            );
+            server.env = [
+                ("PATH", "/usr/local/bin:/usr/bin:/bin"),
+                ("HOME", "/state"),
+                ("TZ", "Australia/Brisbane"),
+                ("PAPRIKA_STATE_ROOT", "/state/paprika"),
+            ]
+            .into_iter()
+            .map(|(key, value)| (key.into(), value.into()))
+            .collect();
+        }
+        _ => return Err("unknown MCP runtime"),
+    }
+    if crate::agents::secondary() && !server.secret_files.is_empty() {
+        let state =
+            std::env::var("BRUCE_GITHUB_STATE_DIR").map_err(|_| "agent_state_directory_missing")?;
+        for path in server.secret_files.values_mut() {
+            let filename = path.rsplit('/').next().expect("credential filename");
+            *path = format!("{state}/mcp/{filename}");
+        }
+        if name == "paprika" {
+            server.env.insert("HOME".into(), state.clone());
+            server
+                .env
+                .insert("PAPRIKA_STATE_ROOT".into(), format!("{state}/paprika"));
+        }
+    }
+    Ok(server)
 }
 
 #[derive(Deserialize)]
@@ -44,27 +146,6 @@ pub struct Tool {
     input_schema: Value,
 }
 
-fn load_servers(path: &Path) -> Result<Vec<Server>, &'static str> {
-    let file = File::open(path).map_err(|_| "unreadable")?;
-    let servers: Vec<Server> =
-        serde_json::from_reader(std::io::BufReader::new(file)).map_err(|_| "invalid_json")?;
-    let mut names = BTreeSet::new();
-    for server in &servers {
-        if server.name.is_empty()
-            || server.name.contains("__")
-            || !server
-                .name
-                .bytes()
-                .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
-            || !names.insert(&server.name)
-            || !Path::new(&server.command).is_absolute()
-        {
-            return Err("invalid_server_name_or_command");
-        }
-    }
-    Ok(servers)
-}
-
 #[derive(Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 struct Options {
@@ -73,50 +154,38 @@ struct Options {
     allow_tools: Option<BTreeSet<String>>,
 }
 
-pub fn private_operator(operator: bool, channel: &str) -> bool {
-    operator && !channel.is_empty() && std::env::var("SLACK_CHANNEL_ID").as_deref() == Ok(channel)
-}
-
-fn deployed_servers() -> Result<Vec<Server>, &'static str> {
-    match std::env::var_os("BRUCE_MCP_DEPLOYMENT") {
-        Some(path) => load_servers(Path::new(&path)),
-        None => Ok(Vec::new()),
-    }
-}
-
-pub fn defaults() -> Result<Value, &'static str> {
-    Ok(Value::Object(
-        deployed_servers()?
-            .into_iter()
-            .map(|server| {
-                let url = server
-                    .editable_url
-                    .as_ref()
-                    .and_then(|key| server.env.get(key));
-                (
-                    server.name,
-                    json!({"enabled":true,"url":url,"allow_tools":server.allow_tools}),
-                )
-            })
-            .collect(),
-    ))
-}
-
 pub fn settings_schema(_: &[String]) -> Value {
-    json!({"type":"object","additionalProperties":{
+    json!({"type":"object","propertyNames":{"enum":RUNTIMES},"additionalProperties":{
         "type":"object","additionalProperties":false,
         "properties":{"enabled":{"type":"boolean"},"url":{"type":"string"},
         "allow_tools":{"type":"array","items":{"type":"string"}}}
     }})
 }
 
-fn apply_options(servers: Vec<Server>, value: Value) -> Result<Vec<Server>, &'static str> {
-    let mut overrides: BTreeMap<String, Options> = serde_json::from_value(value).map_err(
-        |_| "use an object keyed by deployed server name with enabled, url or allow_tools",
-    )?;
+pub fn available_runtimes() -> Value {
+    Value::Object(
+        RUNTIMES
+            .into_iter()
+            .filter_map(|name| {
+                let server = runtime(name).ok()?;
+                Some((
+                    name.into(),
+                    json!({
+                        "requires_url":server.editable_url.is_some(),
+                        "allow_tools":server.allow_tools
+                    }),
+                ))
+            })
+            .collect(),
+    )
+}
+
+fn configured_servers(value: Value) -> Result<Vec<Server>, &'static str> {
+    let registrations: BTreeMap<String, Options> = serde_json::from_value(value)
+        .map_err(|_| "use an object keyed by MCP runtime name with enabled, url or allow_tools")?;
     let mut enabled = Vec::new();
-    for mut server in servers {
-        let options = overrides.remove(&server.name).unwrap_or_default();
+    for (name, options) in registrations {
+        let mut server = runtime(&name)?;
         if let Some(url) = options.url {
             let key = server
                 .editable_url
@@ -135,19 +204,26 @@ fn apply_options(servers: Vec<Server>, value: Value) -> Result<Vec<Server>, &'st
             }
             server.env.insert(key.clone(), parsed.into());
         }
-        // Older saved settings may include an allowlist for an unrestricted server.
-        if let (Some(tools), Some(allowed)) = (options.allow_tools, &mut server.allow_tools) {
-            if !tools.is_subset(allowed) {
-                return Err("allow_tools must be drawn from the deployment allowlist");
+        if let Some(tools) = options.allow_tools {
+            if server
+                .allow_tools
+                .as_ref()
+                .is_some_and(|allowed| !tools.is_subset(allowed))
+            {
+                return Err("allow_tools must be drawn from the runtime allowlist");
             }
-            *allowed = tools;
+            server.allow_tools = Some(tools);
         }
         if options.enabled.unwrap_or(true) {
+            if server
+                .editable_url
+                .as_ref()
+                .is_some_and(|key| !server.env.contains_key(key))
+            {
+                return Err("provide the Grafana URL to register Grafana");
+            }
             enabled.push(server);
         }
-    }
-    if !overrides.is_empty() {
-        return Err("connector name is not available in this deployment");
     }
     Ok(enabled)
 }
@@ -158,17 +234,17 @@ pub fn encode_options(value: Value, _: &[String]) -> Result<String, &'static str
     if raw.len() > 1400 {
         return Err("MCP settings exceed the size supported by the Slack approval card");
     }
-    apply_options(deployed_servers()?, value)?;
+    configured_servers(value)?;
     Ok(raw)
 }
 
-pub async fn catalog(db: &crate::Db, operator: bool, channel: &str) -> Vec<Server> {
-    if !private_operator(operator, channel) {
-        crate::diagnostics::event("mcp", "catalog", "private_operator_required");
+pub async fn catalog(db: &crate::Db, operator: bool) -> Vec<Server> {
+    if !operator {
+        crate::diagnostics::event("mcp", "catalog", "operator_required");
         return Vec::new();
     }
     let options = crate::model::mcp_options(&db.lock().expect("db lock"));
-    let servers = match options.and_then(|options| apply_options(deployed_servers()?, options)) {
+    let servers = match options.and_then(configured_servers) {
         Ok(servers) => servers,
         Err(reason) => {
             crate::diagnostics::event("mcp", "mcp_config", reason);
@@ -425,21 +501,19 @@ mod tests {
     use super::*;
 
     fn grafana() -> Server {
-        load_servers(&Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/grafana-fixture.json"))
-            .unwrap()
-            .remove(0)
+        runtime("grafana").unwrap()
     }
 
     #[test]
-    fn grafana_policy_is_explicit_and_private() {
+    fn grafana_policy_and_catalog_access_are_explicit() {
         let rt = tokio::runtime::Builder::new_current_thread()
             .build()
             .unwrap();
-        let db = std::sync::Arc::new(std::sync::Mutex::new(
-            rusqlite::Connection::open_in_memory().unwrap(),
-        ));
-        assert!(rt.block_on(catalog(&db, false, "D_TEST")).is_empty());
-        assert!(rt.block_on(catalog(&db, true, "")).is_empty());
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        crate::init(&conn).unwrap();
+        let db = std::sync::Arc::new(std::sync::Mutex::new(conn));
+        assert!(rt.block_on(catalog(&db, false)).is_empty());
+        assert!(rt.block_on(catalog(&db, true)).is_empty());
         let allowed = grafana().allow_tools.unwrap();
         for name in [
             "query_loki_logs",
@@ -455,9 +529,8 @@ mod tests {
     }
 
     #[test]
-    fn grafana_overrides_preserve_deployment_controls() {
-        let servers = apply_options(
-            vec![grafana()],
+    fn grafana_registration_preserves_runtime_controls() {
+        let servers = configured_servers(
             json!({"grafana":{"url":"https://grafana.example/grafana","allow_tools":["query_loki_logs"]}}),
         ).unwrap();
         let server = &servers[0];
@@ -469,7 +542,7 @@ mod tests {
             Some(BTreeSet::from(["query_loki_logs".into()]))
         );
         assert!(
-            apply_options(vec![grafana()], json!({"grafana":{"enabled":false}}))
+            configured_servers(json!({"grafana":{"enabled":false}}))
                 .unwrap()
                 .is_empty()
         );
@@ -479,8 +552,30 @@ mod tests {
             json!({"grafana":{"url":"https://user:secret@grafana.example"}}),
             json!({"unknown":{"enabled":true}}),
         ] {
-            assert!(apply_options(vec![grafana()], invalid).is_err());
+            assert!(configured_servers(invalid).is_err());
         }
+    }
+
+    #[test]
+    fn installed_runtimes_require_explicit_registration() {
+        assert!(configured_servers(json!({})).unwrap().is_empty());
+        assert!(configured_servers(json!({"grafana":{}})).is_err());
+        let servers = configured_servers(json!({
+            "paprika": {},
+            "github": {"allow_tools": ["get_me"]}
+        }))
+        .unwrap();
+        assert_eq!(servers.len(), 2);
+        assert_eq!(servers[0].name, "github");
+        assert_eq!(
+            servers[0].allow_tools,
+            Some(BTreeSet::from(["get_me".into()]))
+        );
+        assert_eq!(servers[1].name, "paprika");
+        assert_eq!(
+            servers[1].secret_files["PAPRIKA_ACCOUNT_FILE"],
+            "/run/bruce-mcp/paprika-account.json"
+        );
     }
 
     #[test]

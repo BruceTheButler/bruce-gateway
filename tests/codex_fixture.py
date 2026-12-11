@@ -129,11 +129,17 @@ def serve():
             if "Follow up" in prompt:
                 answer = "echo: Follow up"
             if prompt == "Could you get my GitHub account connected so you can work with my repos?":
+                settings = call("configuration", {"action": "get", "key": "mcp_servers"})
+                assert settings["value"] == {}, settings
+                assert set(settings["available_runtimes"]) == {"paprika", "grafana", "github"}, settings
                 result = call("github_sign_in", {})
                 assert result["status"] == "queued", result
                 answer = "I'll start GitHub sign-in here."
             elif prompt == "How does GitHub device sign-in work?":
                 assert "github_sign_in" not in tools, tools
+                assert not any("__" in name for name in tools), tools
+                result = call("configuration", {"action": "get", "key": "mcp_servers"})
+                assert "only the configured Slack operator" in result["error"], result
                 answer = "echo: " + prompt
             elif prompt == "Set Slack allowed users":
                 result = call("configuration", {"action": "get", "key": "slack_allowed_users"})
