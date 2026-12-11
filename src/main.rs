@@ -137,15 +137,14 @@ fn enqueue(app: &App, msg: Envelope) -> rusqlite::Result<()> {
             _ => Ok(()),
         };
     }
+    let Some(user) = e.user.as_deref().filter(|user| !user.is_empty()) else {
+        return Ok(());
+    };
+    let is_channel = matches!(e.channel_type.as_deref(), Some("channel" | "group"));
     if e.kind != "message"
         || e.subtype.is_some()
         || e.bot_id.is_some()
-        || e.user.as_deref().is_none_or(str::is_empty)
-        || if e.channel == app.channel {
-            e.user.as_deref() != Some(&app.user)
-        } else {
-            !matches!(e.channel_type.as_deref(), Some("channel" | "group"))
-        }
+        || (e.channel != app.channel && !is_channel && e.channel_type.as_deref() != Some("im"))
     {
         return Ok(());
     }
@@ -156,6 +155,14 @@ fn enqueue(app: &App, msg: Envelope) -> rusqlite::Result<()> {
         return Ok(());
     };
     let mut conn = app.db.lock().expect("db lock");
+    if !model::slack_sender_allowed(
+        &conn,
+        user,
+        &app.user,
+        is_channel && e.channel != app.channel,
+    )? {
+        return Ok(());
+    }
     let tx = conn.transaction()?;
     let inserted = tx.execute(
         "INSERT OR IGNORE INTO inbox(id,channel,thread,text) VALUES (?1,?2,?3,?4)",
@@ -164,7 +171,7 @@ fn enqueue(app: &App, msg: Envelope) -> rusqlite::Result<()> {
     if inserted == 1 {
         tx.execute(
             "INSERT INTO inbox_senders(id,sender) VALUES (?1,?2)",
-            params![id, e.user],
+            params![id, user],
         )?;
     }
     tx.commit()?;
@@ -397,7 +404,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         Ok(token.trim().to_owned())
     })?;
     let workspace = env("SLACK_TEAM_ID")?;
-    let user = env("SLACK_USER_ID")?;
+    let user = if secondary {
+        env("BRUCE_INTERNAL_AGENT_SLACK_USER_ID")?
+    } else {
+        env("SLACK_USER_ID")?
+    };
     let channel = env("SLACK_CHANNEL_ID")?;
     let bind = std::env::var("BRUCE_BIND").unwrap_or_else(|_| "127.0.0.1:8080".into());
     let path = env("BRUCE_DB")?;

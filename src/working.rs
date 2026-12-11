@@ -40,10 +40,11 @@ pub fn stop(
     thread: &str,
     user: &str,
 ) -> rusqlite::Result<()> {
-    if user.is_empty() || (channel == app.channel && user != app.user) {
+    let mut conn = app.db.lock().expect("db lock");
+    let legacy_channel_access = channel != app.channel && channel.starts_with(['C', 'G']);
+    if !crate::model::slack_sender_allowed(&conn, user, &app.user, legacy_channel_access)? {
         return Ok(());
     }
-    let mut conn = app.db.lock().expect("db lock");
     let tx = conn.transaction()?;
     // Slack authorizes access to the channel. Only accept stops for sessions
     // this gateway is tracking, and process each delivery once.

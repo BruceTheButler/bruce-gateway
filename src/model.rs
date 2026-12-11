@@ -72,7 +72,58 @@ pub fn github_username(db: &Connection) -> Option<String> {
     serde_json::from_str(&GITHUB_USERNAME.read(db).ok()??).ok()?
 }
 
-const SETTINGS: &[Setting] = &[MODEL, MCP_SERVERS, GITHUB_USERNAME];
+const SLACK_ALLOWED_USERS: Setting = Setting {
+    key: "slack_allowed_users",
+    label: "Slack allowed users",
+    description: "Additional Slack member IDs this agent may respond to in DMs and channels. An empty list allows only the operator. Null allows channel replies to other users on the default agent only.",
+    value_schema: |_| {
+        json!({
+            "type":["array","null"],
+                "items":{"type":"string","pattern":"^[UW][A-Z0-9]+$"}
+        })
+    },
+    default_raw: "null",
+    decode: |raw| serde_json::from_str(&raw),
+    encode: |value, _| {
+        let users: Option<std::collections::BTreeSet<String>> = serde_json::from_value(value)
+            .map_err(|_| "provide a list of Slack member IDs, or null for default access")?;
+        if users.iter().flatten().any(|user| {
+            user.len() < 2
+                || !user.starts_with(['U', 'W'])
+                || !user
+                    .bytes()
+                    .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit())
+        }) {
+            return Err("provide Slack member IDs starting with U or W");
+        }
+        Ok(json!(users).to_string())
+    },
+};
+
+pub fn slack_sender_allowed(
+    db: &Connection,
+    user: &str,
+    operator: &str,
+    legacy_channel_access: bool,
+) -> rusqlite::Result<bool> {
+    if user.is_empty() {
+        return Ok(false);
+    }
+    if user == operator {
+        return Ok(true);
+    }
+    let legacy_channel_access = legacy_channel_access && !crate::agents::secondary();
+    let Some(raw) = SLACK_ALLOWED_USERS.read(db)? else {
+        return Ok(legacy_channel_access);
+    };
+    match serde_json::from_str::<Option<Vec<String>>>(&raw) {
+        Ok(Some(users)) => Ok(users.iter().any(|allowed| allowed == user)),
+        Ok(None) => Ok(legacy_channel_access),
+        Err(_) => Ok(false),
+    }
+}
+
+const SETTINGS: &[Setting] = &[MODEL, MCP_SERVERS, GITHUB_USERNAME, SLACK_ALLOWED_USERS];
 
 pub fn default_raw(key: &str) -> Option<&'static str> {
     SETTINGS
@@ -170,6 +221,9 @@ pub fn config_call(
     }
     if key == GITHUB_USERNAME.key && !crate::mcp::private_operator(operator, origin.0) {
         return json!({"error":"GitHub settings are available in the private operator DM"});
+    }
+    if key == SLACK_ALLOWED_USERS.key && !crate::mcp::private_operator(operator, origin.0) {
+        return json!({"error":"Slack access settings are available in the private operator DM"});
     }
     let mut db = db.lock().expect("db lock");
     let Ok(stored) = setting.read(&db) else {

@@ -22,6 +22,20 @@ The deployment sets the Slack identity, state paths and MCP configuration.
 `BRUCE_CODEX_INSTRUCTIONS_FILE` optionally points to a deployment-provided text
 file.
 
+Set `slack_allowed_users` from the operator's private DM with the agent.
+For example, ask it to set the list to `["U0123456789", "U0987654321"]` and
+approve the change in Slack. Each agent stores its list in its own SQLite
+database and uses it for new messages in one-to-one DMs and the public or
+private channels whose events Slack delivers to that agent. The configured
+operator for each agent retains access, approval and tool privileges. An empty
+list limits replies to that agent's operator. With the default value, `null`,
+the default agent also replies in channels whose events Slack delivers to it.
+
+Only the default agent reads `SLACK_USER_ID` for operator access. Its private
+operator DM comes from `SLACK_CHANNEL_ID`. Each secondary agent authorises
+only its deployment-configured `user_id` and the members in its SQLite
+allowlist. Its private operator DM comes from its configured `channel_id`.
+
 Each agent gets a sandbox on first use. All threads for an agent share its
 container and workspace. A stopped container is started on the next use.
 Compose bind-mounts the deployment's `./data/workspaces` at `/data/workspaces`

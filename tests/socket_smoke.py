@@ -80,7 +80,8 @@ class Fixture(http.server.BaseHTTPRequestHandler):
             return
         data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         if self.path == "/api/agents.sessions.setStatus":
-            expected_bot = "secondary-bot" if data["channel_id"] == "D2" else "fake"
+            secondary = data["channel_id"] in ("D2", "D3", "G2", "C2")
+            expected_bot = "secondary-bot" if secondary else "fake"
             assert self.headers["Authorization"] == f"Bearer {expected_bot}"
             if (data["channel_id"], data["thread_ts"]) in (("C1", "1.0"), ("D1", "14.0")):
                 working_statuses.put(data)
@@ -445,6 +446,8 @@ time.sleep(30)
             assert secondary_acks.get(timeout=8) == event["envelope_id"]
 
         send_secondary(frame("unauthorized", "D2", "im", "20.0", "ping", user="U1"))
+        send_secondary(frame("unauthorized-channel", "C2", "channel", "20.0", "ping", user="U1"))
+        send_secondary(frame("unconfigured-channel", "C2", "channel", "20.0", "ping", user="U3"))
         send_secondary(frame("shared-id", "D2", "im", "20.0", "ping", user="U2"))
         reply = secondary_sent.get(timeout=8)
         assert (reply["channel"], reply["thread_ts"], reply["text"]) == (
@@ -472,6 +475,35 @@ time.sleep(30)
         assert json.loads(sandbox_state.read_text())["State"]["Running"]
         invocations = [json.loads(line)["argv"] for line in docker_log.read_text().splitlines()]
         assert any("secondary-id" in argv for argv in invocations), invocations
+
+        send_secondary(frame("set-slack-users", "D2", "im", "25.0", "Set Slack allowed users", user="U2"))
+        card = secondary_sent.get(timeout=8)
+        approval = card["blocks"][1]["elements"][0]["value"]
+        assert secondary_sent.get(timeout=8)["text"] == "Slack allowed users pending approval."
+        with sqlite3.connect(agent_state / "gateway.sqlite") as conn:
+            assert conn.execute("SELECT value FROM settings WHERE key='slack_allowed_users'").fetchone() is None
+        secondary_frames.put({"type": "interactive", "envelope_id": "approve-slack-users", "payload": {
+            "type": "block_actions", "team": {"id": "T2"}, "user": {"id": "U2"},
+            "channel": {"id": "D2"}, "message": {"thread_ts": "25.0", "ts": "10.1"},
+            "actions": [{"action_id": "bruce_approve", "value": approval}]}})
+        assert secondary_acks.get(timeout=8) == "approve-slack-users"
+        assert secondary_sent.get(timeout=8)["text"].startswith("Approved. The Slack allowed users")
+        with sqlite3.connect(agent_state / "gateway.sqlite") as conn:
+            raw, = conn.execute("SELECT value FROM settings WHERE key='slack_allowed_users'").fetchone()
+            assert json.loads(raw) == ["U3", "U4"]
+        for user, channel, kind in [("U3", "D3", "im"), ("U4", "G2", "group"),
+                                    ("U2", "C2", "channel")]:
+            send_secondary(frame("allowed-" + user, channel, kind, "23.0", "ping", user=user))
+            reply = secondary_sent.get(timeout=8)
+            assert (reply["channel"], reply["thread_ts"]) == (channel, "23.0")
+        send_secondary(frame("denied-default-operator", "C2", "channel", "24.0", "ping", user="U1"))
+        send_secondary(frame("denied-dm", "D4", "im", "24.0", "ping", user="U5"))
+        send_secondary(frame("denied-channel", "C2", "channel", "24.0", "ping", user="U5"))
+        with sqlite3.connect(agent_state / "gateway.sqlite") as conn:
+            assert conn.execute("SELECT id FROM inbox WHERE id LIKE 'denied-%'").fetchall() == []
+        send(frame("isolated-dm", "D3", "im", "23.0", "ping", user="U3"), ignored=True)
+        send(frame("legacy-channel", "C1", "channel", "24.0", "ping", user="U5"))
+        assert sent.get(timeout=8)["thread_ts"] == "24.0"
     finally:
         frames.put(None)
         secondary_frames.put(None)
