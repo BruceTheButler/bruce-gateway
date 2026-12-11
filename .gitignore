@@ -1,0 +1,6 @@
+/secrets/
+/.env
+/target/
+__pycache__/
+.test-venv
+/data/
