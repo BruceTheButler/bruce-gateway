@@ -22,6 +22,13 @@ publishes the Linux AMD64 gateway image to GitHub Container Registry as
 `<repository>-gateway:<commit>`. The job summary includes its immutable
 deployment reference.
 
+
+During an active reply, Bruce can take the next message from the same sender
+in the same Slack thread as a correction or follow-up. Codex applies it to the
+current turn. If Codex rejects it, Bruce handles the message in a new turn.
+Messages from other participants keep their place in the queue and start
+with their own permissions.
+
 ## Slack progress
 
 The first meaningful Codex commentary update starts a Slack message in the

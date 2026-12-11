@@ -17,6 +17,7 @@ struct Server {
     input: ChildStdin,
     output: BufReader<ChildStdout>,
     next_id: u64,
+    read_buffer: Vec<u8>,
 }
 
 impl Server {
@@ -86,6 +87,7 @@ impl Server {
             output: BufReader::new(child.stdout.take().ok_or("Codex stdout unavailable")?),
             _child: child,
             next_id: 0,
+            read_buffer: Vec::new(),
         })
     }
 
@@ -101,7 +103,7 @@ impl Server {
     }
 
     async fn read(&mut self) -> Result<Value> {
-        let mut line = Vec::new();
+        // Retain partial frames while the turn loop polls for Slack follow-ups.
         loop {
             let chunk = self.output.fill_buf().await?;
             if chunk.is_empty() {
@@ -109,13 +111,15 @@ impl Server {
             }
             let newline = chunk.iter().position(|byte| *byte == b'\n');
             let len = newline.map_or(chunk.len(), |pos| pos + 1);
-            if len > FRAME_LIMIT - line.len() {
+            if len > FRAME_LIMIT - self.read_buffer.len() {
                 return Err("Codex frame too large".into());
             }
-            line.extend_from_slice(&chunk[..len]);
+            self.read_buffer.extend_from_slice(&chunk[..len]);
             self.output.consume(len);
             if newline.is_some() {
-                return Ok(serde_json::from_slice(&line)?);
+                return Ok(serde_json::from_slice(&std::mem::take(
+                    &mut self.read_buffer,
+                ))?);
             }
         }
     }
@@ -272,6 +276,74 @@ impl SandboxArgs {
     }
 }
 
+#[derive(Default)]
+struct Steering {
+    pending: Option<(u64, i64)>,
+    rejected: bool,
+}
+
+impl Steering {
+    async fn poll(
+        &mut self,
+        db: &crate::Db,
+        gateway_turn: i64,
+        server: &mut Server,
+        thread: &str,
+        turn: &str,
+    ) -> Result<()> {
+        if self.pending.is_some() || self.rejected {
+            return Ok(());
+        }
+        if let Some((id, text)) = crate::diagnostics::check(
+            "codex",
+            "steer_claim",
+            crate::turns::claim_steer(db, gateway_turn),
+        )? {
+            let request = server
+                .send_request(
+                    "turn/steer",
+                    json!({
+                        "threadId": thread, "expectedTurnId": turn,
+                        "input": [{"type":"text","text":text,"textElements":[]}]
+                    }),
+                )
+                .await
+                .inspect_err(|_| crate::diagnostics::event("codex", "turn_steer", "send_failed"))?;
+            self.pending = Some((request, id));
+        }
+        Ok(())
+    }
+
+    fn acknowledge(&mut self, db: &crate::Db, frame: &Value, turn: &str) -> Result<bool> {
+        let Some((request, id)) = self.pending else {
+            return Ok(false);
+        };
+        if frame["id"] != request || frame.get("method").is_some() {
+            return Ok(false);
+        }
+        if let Some(error) = frame.get("error") {
+            crate::diagnostics::detail(
+                "codex",
+                "turn_steer",
+                "rejected",
+                format_args!("code={:?}", error["code"].as_i64()),
+            );
+
+            self.rejected = true;
+        } else if frame["result"]["turnId"] != turn {
+            crate::diagnostics::event("codex", "turn_steer", "invalid_response");
+            return Err("Codex did not confirm the steered turn".into());
+        }
+        crate::diagnostics::check(
+            "codex",
+            "steer_resolve",
+            crate::turns::resolve_steer(db, id, !self.rejected),
+        )?;
+        self.pending = None;
+        Ok(true)
+    }
+}
+
 pub async fn turn(
     name: &str,
     request: &str,
@@ -403,8 +475,34 @@ async fn run(
     let mut last_progress = String::new();
     let mut progress_history = String::new();
     let mut sandbox_available = true;
+    let gateway_turn = crate::diagnostics::TURN.with(|id| *id);
+    let mut steering = Steering::default();
+    let mut steer_poll = tokio::time::interval(std::time::Duration::from_millis(100));
+    steer_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut completion_deadline = None;
     loop {
-        let frame = crate::diagnostics::check("codex", "turn_read", server.read().await)?;
+        let frame = tokio::select! {
+            frame = server.read() => crate::diagnostics::check("codex", "turn_read", frame)?,
+            _ = steer_poll.tick() => {
+                if let Some(deadline) = completion_deadline {
+                    if tokio::time::Instant::now() >= deadline {
+                        crate::diagnostics::event("codex", "turn_steer", "response_timeout_after_completion");
+                        return Err("Codex steer outcome is unknown".into());
+                    }
+                } else if let Some(turn) = turn_id.as_deref().filter(|_| start_ack) {
+                    steering.poll(&db, gateway_turn, &mut server, thread, turn).await?;
+                }
+                continue;
+            }
+        };
+        if let Some(turn) = turn_id.as_deref()
+            && steering.acknowledge(&db, &frame, turn)?
+        {
+            if completion_deadline.is_some() {
+                return Ok(slack.finish(answer));
+            }
+            continue;
+        }
         let method = frame["method"].as_str();
         let p = &frame["params"];
         if let Some(id) = frame.get("id") {
@@ -456,45 +554,63 @@ async fn run(
                 return Err("blocked unexpected or repeated Codex tool call".into());
             }
             let args = &p["arguments"];
-            let result = if let Some((server, entry)) = connector {
-                server.call(&db, entry, args).await
-            } else if tool == Some("github_sign_in") {
-                crate::github::sign_in_tool(&db, operator, origin, args)
-            } else if tool == Some("configuration") {
-                crate::model::config_call(&db, operator, args, &models, origin)
-            } else if matches!(
-                tool,
-                Some("repo_checkout" | "repo_fetch" | "repo_push" | "deployment_status")
-            ) {
-                crate::approvals::repo_tool(&db, operator, origin, tool.unwrap_or_default(), args)
+            let execute_tool = async {
+                if let Some((server, entry)) = connector {
+                    server.call(&db, entry, args).await
+                } else if tool == Some("github_sign_in") {
+                    crate::github::sign_in_tool(&db, operator, origin, args)
+                } else if tool == Some("configuration") {
+                    crate::model::config_call(&db, operator, args, &models, origin)
+                } else if matches!(
+                    tool,
+                    Some("repo_checkout" | "repo_fetch" | "repo_push" | "deployment_status")
+                ) {
+                    crate::approvals::repo_tool(
+                        &db,
+                        operator,
+                        origin,
+                        tool.unwrap_or_default(),
+                        args,
+                    )
                     .await
-            } else if !operator {
-                eprintln!("sandbox_exec outcome=operator_required");
-                json!({"ok":false,"error":"The private development workspace is available only to the configured operator."})
-            } else if sandbox_available {
-                match serde_json::from_value::<SandboxArgs>(args.clone()) {
-                    Ok(args) if args.valid() => {
-                        match crate::executor::execute(
-                            &args.command,
-                            args.workdir.as_deref(),
-                            args.timeout_seconds,
-                        )
-                        .await
-                        {
-                            Ok(result) => result,
-                            Err(_) => {
-                                sandbox_available = false;
-                                json!({"ok":false,"error":"sandbox unavailable or timed out; command outcome unknown"})
+                } else if !operator {
+                    eprintln!("sandbox_exec outcome=operator_required");
+                    json!({"ok":false,"error":"The private development workspace is available only to the configured operator."})
+                } else if sandbox_available {
+                    match serde_json::from_value::<SandboxArgs>(args.clone()) {
+                        Ok(args) if args.valid() => {
+                            match crate::executor::execute(
+                                &args.command,
+                                args.workdir.as_deref(),
+                                args.timeout_seconds,
+                            )
+                            .await
+                            {
+                                Ok(result) => result,
+                                Err(_) => {
+                                    sandbox_available = false;
+                                    json!({"ok":false,"error":"sandbox unavailable or timed out; command outcome unknown"})
+                                }
                             }
                         }
+                        _ => {
+                            eprintln!("sandbox_exec outcome=invalid_arguments");
+                            json!({"ok":false,"error":"invalid sandbox arguments"})
+                        }
                     }
-                    _ => {
-                        eprintln!("sandbox_exec outcome=invalid_arguments");
-                        json!({"ok":false,"error":"invalid sandbox arguments"})
+                } else {
+                    json!({"ok":false,"error":"sandbox disabled for this turn; earlier command outcome unknown"})
+                }
+            };
+            tokio::pin!(execute_tool);
+            let result = loop {
+                tokio::select! {
+                    result = &mut execute_tool => break result,
+                    _ = steer_poll.tick(), if start_ack && steering.pending.is_none() && !steering.rejected => {
+                        let turn = turn_id.as_deref().expect("tool call identified the turn");
+                        steering.poll(&db, gateway_turn, &mut server, thread, turn).await?;
                     }
                 }
-            } else {
-                json!({"ok":false,"error":"sandbox disabled for this turn; earlier command outcome unknown"})
             };
             let success = result.get("error").is_none() && result["ok"] != false;
             if tool == Some("sandbox_exec") {
@@ -521,7 +637,11 @@ async fn run(
                         "codex_turn outcome=completed gateway_tool_calls={}",
                         seen.len()
                     );
-                    return Ok(slack.finish(answer));
+                    if steering.pending.is_none() {
+                        return Ok(slack.finish(answer));
+                    }
+                    completion_deadline =
+                        Some(tokio::time::Instant::now() + std::time::Duration::from_secs(5));
                 }
             }
             Some("item/started" | "item/completed") if p["threadId"] == thread => {

@@ -7,11 +7,13 @@ CREATE TABLE IF NOT EXISTS updates(id INTEGER PRIMARY KEY AUTOINCREMENT, channel
 CREATE INDEX IF NOT EXISTS updates_thread_state ON updates(channel,thread,state);
 CREATE TABLE IF NOT EXISTS shared_updates(id INTEGER PRIMARY KEY REFERENCES updates(id), tagged INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS update_senders(id INTEGER PRIMARY KEY REFERENCES updates(id), sender TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS turn_steers(id INTEGER PRIMARY KEY REFERENCES updates(id), turn_id INTEGER NOT NULL REFERENCES updates(id));
 CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS turn_replies(id INTEGER PRIMARY KEY, answer TEXT NOT NULL);
 INSERT INTO outbox(channel,thread,text) SELECT channel,thread,'The previous turn was interrupted; its result is unknown. Check the workspace before retrying.' FROM updates WHERE state='running';
 UPDATE updates SET state='cancelled' WHERE state='cancelling';
 UPDATE updates SET state='interrupted' WHERE state IN ('running','building','approved','deploying','staged');
+UPDATE updates SET state='steer_interrupted' WHERE state='steering';
 COMMIT;")
 }
 
@@ -46,6 +48,41 @@ pub fn enqueue(
     Ok(None)
 }
 
+// Only the next queued message can steer, and only with the active sender's
+// identity. The Codex turn and its tools retain the original sender's permissions.
+pub fn claim_steer(db: &super::Db, turn: i64) -> rusqlite::Result<Option<(i64, String)>> {
+    let mut c = db.lock().expect("db lock");
+    let tx = c.transaction()?;
+    let row = tx.query_row(
+        "SELECT q.id,q.request
+         FROM updates a JOIN updates q USING(channel,thread)
+         JOIN update_senders s ON s.id=a.id
+         JOIN update_senders qs ON qs.id=q.id AND qs.sender=s.sender
+         WHERE a.id=?1 AND a.state='running' AND q.id=(
+             SELECT min(id) FROM updates WHERE channel=a.channel AND thread=a.thread AND state='queued'
+         )",
+        [turn],
+        |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
+    ).optional()?;
+    if let Some((id, _)) = &row {
+        tx.execute("UPDATE updates SET state='steering' WHERE id=?1", [id])?;
+        tx.execute(
+            "INSERT OR REPLACE INTO turn_steers(id,turn_id) VALUES (?1,?2)",
+            params![id, turn],
+        )?;
+    }
+    tx.commit()?;
+    Ok(row)
+}
+
+pub fn resolve_steer(db: &super::Db, id: i64, accepted: bool) -> rusqlite::Result<()> {
+    db.lock().expect("db lock").execute(
+        "UPDATE updates SET state=?2 WHERE id=?1 AND state='steering'",
+        params![id, if accepted { "steered" } else { "queued" }],
+    )?;
+    Ok(())
+}
+
 pub fn queue_progress(
     c: &Connection,
     turn: i64,
@@ -65,7 +102,7 @@ type Job = (i64, String, String, String, Option<String>, Option<bool>);
 fn claim(c: &mut Connection) -> rusqlite::Result<Option<Job>> {
     let tx = c.transaction()?;
     let row = tx.query_row(
-                "SELECT id,channel,thread,request,(SELECT sender FROM update_senders WHERE id=queued.id),(SELECT tagged FROM shared_updates WHERE id=queued.id) FROM updates AS queued WHERE state='queued' AND NOT EXISTS (SELECT 1 FROM updates AS active WHERE active.channel=queued.channel AND active.thread=queued.thread AND active.state='running') ORDER BY id LIMIT 1",
+                "SELECT id,channel,thread,request,(SELECT sender FROM update_senders WHERE id=queued.id),(SELECT tagged FROM shared_updates WHERE id=queued.id) FROM updates AS queued WHERE state='queued' AND NOT EXISTS (SELECT 1 FROM updates AS active WHERE active.channel=queued.channel AND active.thread=queued.thread AND active.state IN ('running','cancelling')) ORDER BY id LIMIT 1",
                 [], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?, r.get::<_, Option<String>>(4)?, r.get::<_, Option<bool>>(5)?)),
             ).optional()?;
     if let Some((id, ..)) = &row {
@@ -99,11 +136,24 @@ async fn worker(
         if let Some((id, channel, thread, task, sender, tagged)) = job {
             let (history, model_name) = {
                 let c = db.lock().expect("db lock");
-                let mut statement = c.prepare("SELECT request,answer FROM (SELECT u.id,u.request,COALESCE(t.answer, CASE u.state WHEN 'silent' THEN NULL WHEN 'interrupted' THEN 'Turn interrupted; workspace changes may be partial. Inspect existing work before retrying.' ELSE 'Turn failed; workspace changes may be partial. Inspect existing work before retrying.' END) AS answer FROM updates u LEFT JOIN turn_replies t USING(id) WHERE u.channel=?1 AND u.thread=?2 AND u.id<?3 AND (t.answer IS NOT NULL OR u.state IN ('failed','interrupted','silent')) ORDER BY u.id DESC LIMIT 6) ORDER BY id")?;
+                let mut statement = c.prepare("SELECT request,answer,(SELECT json_group_array(request) FROM (SELECT q.request FROM turn_steers s JOIN updates q ON q.id=s.id WHERE s.turn_id=h.id AND q.state='steered' ORDER BY q.id)) FROM (SELECT u.id,u.request,COALESCE(t.answer, CASE u.state WHEN 'silent' THEN NULL WHEN 'interrupted' THEN 'Turn interrupted; workspace changes may be partial. Inspect existing work before retrying.' ELSE 'Turn failed; workspace changes may be partial. Inspect existing work before retrying.' END) AS answer FROM updates u LEFT JOIN turn_replies t USING(id) WHERE u.channel=?1 AND u.thread=?2 AND u.id<?3 AND (t.answer IS NOT NULL OR u.state IN ('failed','interrupted','silent')) ORDER BY u.id DESC LIMIT 6) h ORDER BY id")?;
                 let history = statement
                     .query_map(params![channel, thread, id], |r| {
                         let mut messages =
                             vec![json!({"role":"user","content":r.get::<_,String>(0)?})];
+                        let steers: Vec<String> = serde_json::from_str(&r.get::<_, String>(2)?)
+                            .map_err(|err| {
+                                rusqlite::Error::FromSqlConversionFailure(
+                                    2,
+                                    rusqlite::types::Type::Text,
+                                    Box::new(err),
+                                )
+                            })?;
+                        messages.extend(
+                            steers
+                                .into_iter()
+                                .map(|text| json!({"role":"user","content":text})),
+                        );
                         if let Some(answer) = r.get::<_, Option<String>>(1)? {
                             messages.push(json!({"role":"assistant","content":answer}));
                         }
@@ -147,6 +197,11 @@ async fn worker(
             };
             let mut c = db.lock().expect("db lock");
             let tx = c.transaction()?;
+            tx.execute(
+                "UPDATE updates SET state='steer_interrupted' WHERE state='steering'
+                 AND id IN (SELECT id FROM turn_steers WHERE turn_id=?1)",
+                [id],
+            )?;
             // A stop may commit just before the turn produces a result.
             if tx.execute(
                 "UPDATE updates SET state='cancelled' WHERE id=?1 AND state='cancelling'",
@@ -223,6 +278,29 @@ mod tests {
         db.execute("UPDATE updates SET state='answered' WHERE id=1", [])
             .unwrap();
         assert_eq!(claim(&mut db).unwrap().unwrap().3, "second");
+    }
+
+    #[test]
+    fn steers_only_the_next_message_from_the_active_sender() {
+        let mut c = Connection::open_in_memory().unwrap();
+        crate::init(&c).unwrap();
+        enqueue(&c, "C1", "t1", "start", Some("U1"), None).unwrap();
+        let turn = claim(&mut c).unwrap().unwrap().0;
+        enqueue(&c, "C1", "t2", "other thread", Some("U1"), None).unwrap();
+        enqueue(&c, "C1", "t1", "first steer", Some("U1"), None).unwrap();
+        enqueue(&c, "C1", "t1", "other sender", Some("U2"), None).unwrap();
+        enqueue(&c, "C1", "t1", "later follow-up", Some("U1"), None).unwrap();
+        let db = std::sync::Arc::new(std::sync::Mutex::new(c));
+        let (id, text) = claim_steer(&db, turn).unwrap().unwrap();
+        assert_eq!(text, "first steer");
+        resolve_steer(&db, id, true).unwrap();
+        assert!(claim_steer(&db, turn).unwrap().is_none());
+        let mut c = db.lock().unwrap();
+        assert_eq!(claim(&mut c).unwrap().unwrap().3, "other thread");
+        assert!(claim(&mut c).unwrap().is_none());
+        c.execute("UPDATE updates SET state='answered' WHERE id=?1", [turn])
+            .unwrap();
+        assert_eq!(claim(&mut c).unwrap().unwrap().3, "other sender");
     }
 
     #[test]

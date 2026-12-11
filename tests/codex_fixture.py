@@ -216,10 +216,23 @@ def serve():
                     while not marker.exists():
                         assert time.monotonic() < deadline, "progress did not arrive during the turn"
                         time.sleep(.02)
+            steer = None
+            if prompt in ("Wait for Slack steer", "Reject Slack steer"):
+                steer = json.loads(next(requests))
+                assert steer["method"] == "turn/steer", steer
+                assert steer["params"] == {
+                    "threadId": thread_id, "expectedTurnId": turn_id,
+                    "input": [{"type": "text", "text": "Change direction", "textElements": []}],
+                }, steer
+                if prompt == "Wait for Slack steer":
+                    reply(steer, turnId=turn_id)
+                    item["text"] = "Steered in the same turn"
             message(method="item/completed",
                     params={"threadId": thread_id, "turnId": turn_id, "item": item})
             message(method="turn/completed", params={"threadId": thread_id,
                     "turn": {"id": turn_id, "items": [], "status": "completed", "error": None}})
+            if prompt == "Reject Slack steer":
+                message(id=steer["id"], error={"code": -32600, "message": "fixture-private-error"})
         else:
             raise AssertionError(f"unexpected Codex request: {request}")
 

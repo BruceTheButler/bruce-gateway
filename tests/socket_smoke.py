@@ -417,6 +417,37 @@ time.sleep(30)
                 send(frame("next", "C1", "channel", "13.0", "First turn with the new model"))
                 seen = result("C1", "13.0", "First turn with the new model", model=NEXT_MODEL)
 
+                for ts, prompt, answer in (
+                    ("40.0", "Wait for Slack steer", "Steered in the same turn"),
+                    ("41.0", "Reject Slack steer", "echo: Reject Slack steer"),
+                ):
+                    send(frame("start-" + ts, "C1", "channel", ts, prompt, user="U1"))
+                    deadline = time.monotonic() + 8
+                    while prompt not in codex_log.read_text():
+                        assert time.monotonic() < deadline, "Codex did not start"
+                        time.sleep(.03)
+                    followup = frame("steer-" + ts, "C1", "channel", "42.0", "Change direction",
+                                     user="U1", thread_ts=ts)
+                    send(followup)
+                    send(followup)
+                    # A rejected steer may already have started its own turn by
+                    # the time Slack delivers the first reply. Check order in SQLite.
+                    if ts == "40.0":
+                        seen = result("C1", ts, prompt, model=NEXT_MODEL, answer=answer)
+                        send(frame("after-steer", "C1", "channel", "43.0", "Follow up",
+                                   user="U1", thread_ts=ts))
+                        seen = result("C1", ts, "Follow up", [prompt, "Change direction", answer],
+                                      model=NEXT_MODEL)
+                    else:
+                        assert sent.get(timeout=8)["text"] == answer
+                        fallback = sent.get(timeout=8)
+                        assert fallback["thread_ts"] == ts and fallback["text"].endswith("Change direction")
+                        seen += 2
+                    with sqlite3.connect(db) as conn:
+                        states = conn.execute("SELECT state FROM updates WHERE thread=? ORDER BY id", (ts,)).fetchall()
+                    assert states == ([("answered",), ("steered",), ("answered",)] if ts == "40.0"
+                                      else [("answered",), ("answered",)]), states
+
                 send(frame("wait", "D1", "im", "14.0", "Wait for Slack Stop", user="U1"))
                 session = {"channel_id": "D1", "thread_ts": "14.0"}
                 assert working_statuses.get(timeout=8) == dict(session, status="processing")

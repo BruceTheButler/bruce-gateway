@@ -59,7 +59,7 @@ pub fn stop(
         )?;
         let turns = tx.execute(
             "UPDATE updates SET state=CASE state WHEN 'running' THEN 'cancelling' ELSE 'cancelled' END
-             WHERE channel=?1 AND thread=?2 AND state IN ('queued','running')",
+             WHERE channel=?1 AND thread=?2 AND state IN ('queued','running','steering')",
             params![channel, thread],
         )?;
         if inbox + turns > 0 {
