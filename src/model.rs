@@ -33,7 +33,7 @@ const MODEL: Setting = Setting {
 const MCP_SERVERS: Setting = Setting {
     key: "mcp_servers",
     label: "MCP server settings",
-    description: "Overrides for deployed MCP connectors. Omit fields to use deployment defaults. An empty object resets all overrides.",
+    description: "Register installed MCP runtimes by name. A proposal replaces the registration list. An empty object removes all registrations.",
     value_schema: crate::mcp::settings_schema,
     default_raw: "{}",
     decode: |raw| serde_json::from_str(&raw),
@@ -75,7 +75,7 @@ pub fn github_username(db: &Connection) -> Option<String> {
 const SLACK_ALLOWED_USERS: Setting = Setting {
     key: "slack_allowed_users",
     label: "Slack allowed users",
-    description: "Additional Slack member IDs this agent may respond to in DMs and channels. An empty list allows only the operator. Null allows channel replies to other users on the default agent only.",
+    description: "Additional Slack member IDs this agent may respond to in DMs and channels. An empty list or null allows only the operator.",
     value_schema: |_| {
         json!({
             "type":["array","null"],
@@ -100,26 +100,19 @@ const SLACK_ALLOWED_USERS: Setting = Setting {
     },
 };
 
-pub fn slack_sender_allowed(
-    db: &Connection,
-    user: &str,
-    operator: &str,
-    legacy_channel_access: bool,
-) -> rusqlite::Result<bool> {
+pub fn slack_sender_allowed(db: &Connection, user: &str, operator: &str) -> rusqlite::Result<bool> {
     if user.is_empty() {
         return Ok(false);
     }
     if user == operator {
         return Ok(true);
     }
-    let legacy_channel_access = legacy_channel_access && !crate::agents::secondary();
     let Some(raw) = SLACK_ALLOWED_USERS.read(db)? else {
-        return Ok(legacy_channel_access);
+        return Ok(false);
     };
     match serde_json::from_str::<Option<Vec<String>>>(&raw) {
         Ok(Some(users)) => Ok(users.iter().any(|allowed| allowed == user)),
-        Ok(None) => Ok(legacy_channel_access),
-        Err(_) => Ok(false),
+        Ok(None) | Err(_) => Ok(false),
     }
 }
 
@@ -260,17 +253,8 @@ pub fn config_call(
     let Some(setting) = SETTINGS.iter().find(|setting| setting.key == key) else {
         return json!({"error":"unknown configuration key; use list to discover settings"});
     };
-    if key == MCP_SERVERS.key && !crate::mcp::private_operator(operator, origin.0) {
-        return json!({"error":"MCP settings are available in the private operator DM"});
-    }
-    if key == GITHUB_USERNAME.key && !crate::mcp::private_operator(operator, origin.0) {
-        return json!({"error":"GitHub settings are available in the private operator DM"});
-    }
-    if key == SLACK_ALLOWED_USERS.key && !crate::mcp::private_operator(operator, origin.0) {
-        return json!({"error":"Slack access settings are available in the private operator DM"});
-    }
-    if key == SANDBOX.key && !crate::mcp::private_operator(operator, origin.0) {
-        return json!({"error":"sandbox settings are available in the private operator DM"});
+    if !operator && setting.key != MODEL.key {
+        return json!({"error":"only the configured Slack operator can read this setting"});
     }
     let mut db = db.lock().expect("db lock");
     let Ok(stored) = setting.read(&db) else {
@@ -308,10 +292,7 @@ pub fn config_call(
     let mut result = setting.metadata(available_models);
     result["value"] = value;
     if key == MCP_SERVERS.key {
-        match crate::mcp::defaults() {
-            Ok(defaults) => result["deployment_defaults"] = defaults,
-            Err(_) => return json!({"error":"could not load MCP deployment defaults"}),
-        }
+        result["available_runtimes"] = crate::mcp::available_runtimes();
     }
     result
 }

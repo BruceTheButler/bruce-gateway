@@ -39,7 +39,6 @@ struct App {
     secret: String,
     workspace: String,
     user: String,
-    channel: String,
     identity: behavior::SlackIdentity,
 }
 #[derive(Deserialize)]
@@ -112,6 +111,7 @@ fn init(conn: &Connection) -> rusqlite::Result<()> {
         ("blocks", "TEXT"),
         ("text_format", "TEXT"),
         ("progress_post", "INTEGER"),
+        ("operator_only", "INTEGER NOT NULL DEFAULT 0"),
     ] {
         let exists: bool = conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM pragma_table_info('outbox') WHERE name=?1)",
@@ -155,7 +155,7 @@ fn enqueue(app: &App, msg: Envelope) -> rusqlite::Result<()> {
     if e.kind != "message"
         || e.subtype.is_some()
         || e.bot_id.is_some()
-        || (e.channel != app.channel && !is_channel && e.channel_type.as_deref() != Some("im"))
+        || (!is_channel && e.channel_type.as_deref() != Some("im"))
     {
         return Ok(());
     }
@@ -166,12 +166,7 @@ fn enqueue(app: &App, msg: Envelope) -> rusqlite::Result<()> {
         return Ok(());
     };
     let mut conn = app.db.lock().expect("db lock");
-    if !model::slack_sender_allowed(
-        &conn,
-        user,
-        &app.user,
-        is_channel && e.channel != app.channel,
-    )? {
+    if !model::slack_sender_allowed(&conn, user, &app.user)? {
         return Ok(());
     }
     let tx = conn.transaction()?;
@@ -246,6 +241,7 @@ type OutboxMessage = (
     Option<String>,
     Option<String>,
     Option<String>,
+    bool,
 );
 
 fn claim(conn: &mut Connection) -> rusqlite::Result<Option<OutboxMessage>> {
@@ -261,16 +257,16 @@ fn claim(conn: &mut Connection) -> rusqlite::Result<Option<OutboxMessage>> {
     let row = tx
         .query_row(
             "SELECT message.id,message.channel,message.thread,message.text,
-                    COALESCE(message.update_ts, original.receipt),message.blocks,message.text_format
+                    COALESCE(message.update_ts, original.receipt),message.blocks,message.text_format,message.operator_only
              FROM outbox AS message LEFT JOIN outbox AS original ON original.id=message.progress_post
              WHERE message.state='pending'
                  AND (message.progress_post IS NULL OR original.receipt IS NOT NULL)
              ORDER BY message.id LIMIT 1",
             [],
-            |r| Ok((r.get::<_, i64>(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)),
+            |r| Ok((r.get::<_, i64>(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?)),
         )
         .optional()?;
-    if let Some((id, _, _, _, update_ts, _, _)) = row.as_ref() {
+    if let Some((id, _, _, _, update_ts, _, _, _)) = row.as_ref() {
         tx.execute(
             "UPDATE outbox SET state='sending',update_ts=?2 WHERE id=?1",
             params![id, update_ts],
@@ -329,7 +325,9 @@ async fn worker(
             claim(&mut c)
         })
         .await??;
-        if let Some((id, channel, thread, text, update_ts, blocks, text_format)) = next {
+        if let Some((id, channel, thread, text, update_ts, blocks, text_format, operator_only)) =
+            next
+        {
             let mut body = json!({"channel":channel,"thread_ts":thread,"text":text,"mrkdwn":false,"unfurl_links":false,"unfurl_media":false});
             let method = if let Some(ts) = update_ts {
                 body = json!({"channel":channel,"ts":ts,"text":text,"blocks":[],"mrkdwn":false});
@@ -342,7 +340,12 @@ async fn worker(
                 {
                     body["blocks"] = blocks;
                 }
-                "chat.postMessage"
+                if operator_only {
+                    body["user"] = json!(operator);
+                    "chat.postEphemeral"
+                } else {
+                    "chat.postMessage"
+                }
             };
             slack_format::apply(&mut body, &text, text_format.as_deref());
             let result = client
@@ -356,7 +359,7 @@ async fn worker(
                     let status = Some(r.status().as_u16());
                     if r.status().is_success() {
                         match r.json::<Value>().await {
-                            Ok(v) if v["ok"] == true && v["ts"].is_string() => (
+                            Ok(v) if v["ok"] == true && (operator_only || v["ts"].is_string()) => (
                                 "sent",
                                 v["ts"].as_str().map(str::to_owned),
                                 "accepted",
@@ -447,7 +450,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     } else {
         env("SLACK_USER_ID")?
     };
-    let channel = env("SLACK_CHANNEL_ID")?;
     let bind = std::env::var("BRUCE_BIND").unwrap_or_else(|_| "127.0.0.1:8080".into());
     let path = env("BRUCE_DB")?;
     let conn = Connection::open(&path)?;
@@ -460,7 +462,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         secret: secret.clone().unwrap_or_default(),
         workspace,
         user: user.clone(),
-        channel: channel.clone(),
         identity: identity.clone(),
     });
     let mut router = Router::new()
@@ -522,12 +523,11 @@ mod tests {
             secret: "test".into(),
             workspace: "T1".into(),
             user: "U1".into(),
-            channel: "D1".into(),
             identity: behavior::SlackIdentity::default(),
         }
     }
     fn event(id: &str, user: &str, thread: &str, text: &str) -> Envelope {
-        serde_json::from_value(json!({"type":"event_callback","team_id":"T1","event_id":id,"event":{"type":"message","user":user,"channel":"D1","ts":"1.0","thread_ts":thread,"text":text}})).unwrap()
+        serde_json::from_value(json!({"type":"event_callback","team_id":"T1","event_id":id,"event":{"type":"message","user":user,"channel":"D1","channel_type":"im","ts":"1.0","thread_ts":thread,"text":text}})).unwrap()
     }
     #[test]
     fn verifies_raw_body_and_rejects_stale() {

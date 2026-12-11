@@ -30,27 +30,34 @@ length limit. The completed reply is posted separately.
 
 ## Runtime configuration
 
-The deployment sets the Slack identity, state paths and MCP configuration.
+The deployment sets the Slack identity and state paths.
 `BRUCE_CODEX_INSTRUCTIONS_FILE` optionally points to a deployment-provided text
 file.
 
-Set `slack_allowed_users` from the operator's private DM with the agent.
+The operator can set `slack_allowed_users` in any conversation with the agent.
 For example, ask it to set the list to `["U0123456789", "U0987654321"]` and
 approve the change in Slack. Each agent stores its list in its own SQLite
 database and uses it for new messages in one-to-one DMs and the public or
 private channels whose events Slack delivers to that agent. The configured
 operator for each agent retains access, approval and tool privileges. An empty
-list limits replies to that agent's operator. With the default value, `null`,
-the default agent also replies in channels whose events Slack delivers to it.
+list or `null` limits replies to that agent's operator.
 
-Only the default agent reads `SLACK_USER_ID` for operator access. Its private
-operator DM comes from `SLACK_CHANNEL_ID`. Each secondary agent authorises
-only its deployment-configured `user_id` and the members in its SQLite
-allowlist. Its private operator DM comes from its configured `channel_id`.
+The default agent reads its operator's Slack member ID from `SLACK_USER_ID`.
+Each secondary agent reads its operator's member ID from its configured
+`user_id`. The operator can use trusted MCP tools and approve settings in any
+supported conversation.
+
+Use `configuration` to propose the complete `mcp_servers` registration object,
+then approve it in Slack. For example, `{"github":{},"paprika":{},"grafana":{"url":"https://grafana.example"}}`
+enables all three runtimes on an image with their executables. GitHub uses the
+agent's verified GitHub CLI account. Grafana and Paprika use the credential
+files `grafana-token` and `paprika-account.json` under `/run/bruce-mcp` for the
+default agent and under the agent's `state_dir/mcp` for secondary agents. Each
+agent keeps its approved list in SQLite.
 
 ## Per-agent sandbox configuration
 
-In the agent's private operator DM, use the `configuration` tool to read or
+The operator can use the `configuration` tool to read or
 propose the `sandbox` setting. Slack approval stores the full settings object
 in that agent's SQLite database. Include any existing fields you want to keep
 when proposing a replacement.
@@ -110,13 +117,11 @@ Restart it after changing the file or rotating a Slack token.
       "slack": {
         "team_id": "T0123456789",
         "user_id": "U0123456789",
-        "channel_id": "D0123456789",
         "app_token_file": "/run/bruce-agents/family/slack_app",
         "bot_token_file": "/run/bruce-agents/family/slack_bot"
       },
       "state_dir": "/state/agents/family",
-      "instructions_file": "/etc/bruce-agents/family.txt",
-      "mcp_deployment": "/etc/bruce-agents/family-mcp.json"
+      "instructions_file": "/etc/bruce-agents/family.txt"
     }
   ]
 }
@@ -124,7 +129,8 @@ Restart it after changing the file or rotating a Slack token.
 
 - Create and install a separate Slack app with Socket Mode for each extra
   agent. Use the same scopes and event subscriptions as the main app. The
-  `user_id` is the operator and `channel_id` is their DM with **that bot**.
+  `user_id` is the operator. Remove `channel_id` from older Slack configuration
+  and remove `mcp_deployment` from older agent configuration.
   Each bot also handles messages in channels covered by its Slack subscriptions.
   If you invite two bots to a channel, both can respond there.
 - Mount the JSON and token files read-only in the gateway. Provision a

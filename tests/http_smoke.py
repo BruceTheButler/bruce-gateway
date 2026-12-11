@@ -24,7 +24,7 @@ with tempfile.TemporaryDirectory() as tmp:
     base = f"http://127.0.0.1:{port}"
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     env = dict(os.environ, SLACK_SIGNING_SECRET="smoke-secret", SLACK_BOT_TOKEN="fixture",
-               SLACK_TEAM_ID="T1", SLACK_USER_ID="U1", SLACK_CHANNEL_ID="D1",
+               SLACK_TEAM_ID="T1", SLACK_USER_ID="U1",
                PATH=tmp, FIXTURE_DOCKER_LOG=str(pathlib.Path(tmp) / "docker.jsonl"),
                HOSTNAME="fixture-gateway",
                BRUCE_TEST_SLACK_PORT=str(port), BRUCE_DB=db, BRUCE_BIND=f"127.0.0.1:{port}")
@@ -62,7 +62,7 @@ with tempfile.TemporaryDirectory() as tmp:
             status, body = request(probe)
             assert status == 200 and json.loads(body) == {"challenge": "check"}
             assert request({"type": "event_callback", "team_id": "T1", "event_id": "e1",
-                            "event": {"type": "message", "user": "U2", "channel": "D1",
+                            "event": {"type": "message", "user": "U2", "channel": "D1", "channel_type": "im",
                                       "ts": "1.0", "text": "ping"}})[0] == 200
             with sqlite3.connect(db) as conn:
                 assert conn.execute("select count(*) from inbox").fetchone() == (0,)

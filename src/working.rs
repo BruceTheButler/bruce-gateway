@@ -41,8 +41,7 @@ pub fn stop(
     user: &str,
 ) -> rusqlite::Result<()> {
     let mut conn = app.db.lock().expect("db lock");
-    let legacy_channel_access = channel != app.channel && channel.starts_with(['C', 'G']);
-    if !crate::model::slack_sender_allowed(&conn, user, &app.user, legacy_channel_access)? {
+    if !crate::model::slack_sender_allowed(&conn, user, &app.user)? {
         return Ok(());
     }
     let tx = conn.transaction()?;

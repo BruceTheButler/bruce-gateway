@@ -350,7 +350,6 @@ mod tests {
             secret: "test".into(),
             workspace: "T1".into(),
             user: "U1".into(),
-            channel: "D1".into(),
         };
         let commit = "a123".repeat(10);
         let proposal = propose_config(
