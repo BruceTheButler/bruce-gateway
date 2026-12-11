@@ -348,7 +348,10 @@ impl Server {
             crate::diagnostics::event(&self.name, &tool.name, "invalid_or_oversized_arguments");
             return json!({"error":"invalid or oversized MCP arguments"});
         }
-        let result = tokio::time::timeout(Duration::from_secs(60), async {
+        // Paprika's first data call can refresh the entire cloud cache while
+        // holding its shared lease. Allow the sync to finish and release it.
+        let timeout_seconds = if self.name == "paprika" { 240 } else { 60 };
+        let result = tokio::time::timeout(Duration::from_secs(timeout_seconds), async {
             let mut conn = Connection::initialize(self, db).await?;
             let result = conn
                 .request(2, "tools/call", json!({"name":tool.name,"arguments":args}))
@@ -380,7 +383,12 @@ impl Server {
                 json!({"error":"MCP server failed or returned an unsupported response"})
             }
             Err(_) => {
-                crate::diagnostics::event(&self.name, &tool.name, "timeout_outcome_unknown");
+                crate::diagnostics::detail(
+                    &self.name,
+                    &tool.name,
+                    "timeout_outcome_unknown",
+                    format_args!("timeout_seconds={timeout_seconds}"),
+                );
                 json!({"error":"MCP call timed out; outcome unknown"})
             }
         }
