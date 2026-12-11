@@ -1,0 +1,60 @@
+name: CI and container release
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Run the regression suite
+        run: docker build --platform linux/amd64 --target test .
+
+  publish:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Build both Linux AMD64 images
+        shell: bash
+        run: |
+          for target in gateway sandbox; do
+            image="ghcr.io/${GITHUB_REPOSITORY,,}-$target"
+            docker build --platform linux/amd64 --target "$target" \
+              --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
+              --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+              --tag "$image:$GITHUB_REF_NAME" .
+          done
+      - name: Publish and record deployable digests
+        shell: bash
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          trap 'docker logout ghcr.io' EXIT
+          deploy_refs=()
+          for target in gateway sandbox; do
+            image="ghcr.io/${GITHUB_REPOSITORY,,}-$target"
+            docker push "$image:$GITHUB_REF_NAME"
+            digest=$(docker image inspect --format '{{index .RepoDigests 0}}' "$image:$GITHUB_REF_NAME")
+            deploy_refs+=("BRUCE_${target^^}_IMAGE=$digest")
+          done
+          printf '\x60\x60\x60\n%s\n%s\n\x60\x60\x60\n' "${deploy_refs[@]}" >> "$GITHUB_STEP_SUMMARY"
