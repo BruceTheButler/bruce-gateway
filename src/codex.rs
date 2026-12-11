@@ -319,9 +319,13 @@ async fn run(
         .as_array_mut()
         .expect("tool array")
         .extend(connectors.iter().flat_map(crate::mcp::Server::specs));
+    let mut instructions = INSTRUCTIONS.to_owned();
+    if operator {
+        instructions.push_str(&crate::skills::instructions().await);
+    }
     let started = server.rpc("thread/start", json!({
         "model":name,"modelProvider":"openai","cwd":"/tmp","approvalPolicy":"never",
-        "sandbox":"read-only","environments":[],"ephemeral":true,"developerInstructions":INSTRUCTIONS,
+        "sandbox":"read-only","environments":[],"ephemeral":true,"developerInstructions":instructions,
         "dynamicTools":tools
     })).await?;
     if started["thread"]["environments"] != json!([])

@@ -87,7 +87,8 @@ def serve():
             assert model in (DEFAULT_MODEL, NEXT_MODEL), (params, thread)
             prompt = "\n".join(item["text"] for item in params["input"] if item["type"] == "text")
             with Path(os.environ["FIXTURE_CODEX_LOG"]).open("a") as log:
-                log.write(json.dumps({"model": model, "prompt": prompt}) + "\n")
+                log.write(json.dumps({"model": model, "prompt": prompt,
+                                      "instructions": thread["developerInstructions"]}) + "\n")
             reply(request, turn={"id": turn_id, "items": [], "status": "inProgress"})
             if prompt == "Wait for Slack Stop":
                 continue

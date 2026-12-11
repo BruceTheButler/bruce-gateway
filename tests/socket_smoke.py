@@ -30,9 +30,14 @@ import os
 from pathlib import Path
 import sys
 
-# Never evaluate the model command or call Docker. Record argv as received.
+# Execute only the fixed catalog fixture script. Record model commands as argv.
 args = sys.argv[1:]
 assert "fixture-workspace" in args, args
+if args[-1].startswith("/usr/bin/python3 -I - <<'BRUCE_SKILL_CATALOG'"):
+    script = Path(os.environ["FIXTURE_SKILL_SCRIPT"]).read_text()
+    assert args[-1].splitlines()[1:-1] == script.splitlines(), args
+    exec(compile(script, "skill_catalog.py", "exec"))
+    sys.exit(0)
 with Path(os.environ["FIXTURE_DOCKER_LOG"]).open("a") as log:
     log.write(json.dumps({"argv": args, "cwd": os.getcwd(),
                           "context": os.environ.get("DOCKER_CONTEXT")}) + "\\n")
@@ -133,6 +138,14 @@ with tempfile.TemporaryDirectory() as tmp:
     gateway_cwd = state / "gateway"
     gateway_cwd.mkdir()
     install_fake_docker(gateway_cwd)
+    for scope, name, summary in [
+        ("skills", "shared-name", "Local description"),
+        ("global-skills", "shared-name", "Overridden description"),
+        ("global-skills", "global-example", "Global description"),
+    ]:
+        skill = gateway_cwd / ".agents" / scope / name / "SKILL.md"
+        skill.parent.mkdir(parents=True)
+        skill.write_text(f"---\ndescription: {summary}\n---\nPrivate skill body\n")
     fake_gh = gateway_cwd / "gh"
     fake_gh.write_text(f"#!{sys.executable}\n" + """
 import os
@@ -166,6 +179,7 @@ time.sleep(30)
                BRUCE_TEST_DOCKER_PATH=str(gateway_cwd),
                PATH=str(gateway_cwd), FIXTURE_DOCKER_LOG=str(docker_log),
                BRUCE_SANDBOX_CONTAINER="fixture-workspace",
+               FIXTURE_SKILL_SCRIPT=str(Path(__file__).resolve().parents[1] / "src/skill_catalog.py"),
                DOCKER_CONTEXT="fixture-must-not-leak")
     for key in ("OPENAI_API_KEY", "CODEX_API_KEY", "BRUCE_OPENAI_KEY_FILE", "BRUCE_OPENAI_URL"):
         env.pop(key, None)
@@ -244,6 +258,19 @@ time.sleep(30)
                 send(wrong_team, ignored=True)
                 send(frame("g", "D1", "im", "1.0", "private owner context", user="U1"))
                 seen = result("D1", "1.0", "private owner context")
+                calls = [json.loads(line) for line in codex_log.read_text().splitlines()]
+                assert all("Workspace skill catalog" not in call["instructions"] for call in calls[:-1])
+                instructions = calls[-1]["instructions"]
+                catalog = json.loads(instructions.split("Workspace skill catalog (JSON): ")[1])
+                assert catalog == {"skills": {
+                    "global-example": {"description": "Global description",
+                                       "path": "/workspace/.agents/global-skills/global-example/SKILL.md"},
+                    "shared-name": {"description": "Local description",
+                                    "path": "/workspace/.agents/skills/shared-name/SKILL.md"},
+                }, "truncated": False}, catalog
+                assert "Private skill body" not in instructions
+                skill = gateway_cwd / ".agents/skills/shared-name/SKILL.md"
+                skill.write_text("---\ndescription: Updated local description\n---\n")
                 question = "How does GitHub device sign-in work?"
                 send(frame("github-question", "C1", "channel", "16.0", question))
                 seen = result("C1", "16.0", question)
@@ -253,6 +280,8 @@ time.sleep(30)
                 assert github_reply["channel"] == "D1" and github_reply["thread_ts"] == "17.0"
                 assert github_reply["text"].startswith("Which GitHub username should I use?")
                 seen = result("D1", "17.0", phrase, answer="I'll start GitHub sign-in here.")
+                latest = json.loads(codex_log.read_text().splitlines()[-1])
+                assert "Updated local description" in latest["instructions"]
                 send(frame("github-username", "D1", "im", "17.3", "BruceTheButler",
                            user="U1", thread_ts="17.0"))
                 github_card = sent.get(timeout=8)
