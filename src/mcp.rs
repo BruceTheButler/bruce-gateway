@@ -226,7 +226,11 @@ impl Server {
             let page = conn.request(id, "tools/list", params).await?;
             for entry in page["tools"].as_array()? {
                 let name = entry["name"].as_str()?;
-                if self.allow_tools.as_ref().is_some_and(|allowed| !allowed.contains(name)) {
+                if self
+                    .allow_tools
+                    .as_ref()
+                    .is_some_and(|allowed| !allowed.contains(name))
+                {
                     continue;
                 }
                 let tool: Tool = serde_json::from_value(entry.clone()).ok()?;
