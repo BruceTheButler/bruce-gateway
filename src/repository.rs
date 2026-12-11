@@ -171,7 +171,7 @@ async fn run(action: Action, input: Vec<u8>, commit: &str) -> Result<Vec<u8>> {
         return Err("invalid BRUCE_SANDBOX_IMAGE".into());
     }
     let workspace_source = if action.uses_workspace() {
-        crate::sandbox::workspace_source().await?
+        crate::sandbox::workspace_source(matches!(action, Action::Checkout | Action::Fetch)).await?
     } else {
         String::new()
     };

@@ -74,6 +74,44 @@ Those workers mount the workspace and Big's repository or deployment queue
 as required by the operation. Mount the installed Big `post-receive` hook
 reference read-only at `/opt/repository/post-receive` in the gateway.
 
+## Per-agent sandbox configuration
+
+Set `BRUCE_SANDBOX_MOUNTS_FILE` to a deployment-owned JSON file to configure
+sandbox settings. The file maps agent IDs to settings objects. Existing mount
+list entries are also supported.
+
+```json
+{
+  "bruce": {
+    "image": "big-bruce-gateway-sandbox:latest",
+    "network": "none",
+    "mounts": [
+      {"source": "/data/workspaces/bruce", "target": "/workspace"},
+      {"source": "/run/sandbox-proxy", "target": "/proxy", "read_only": true}
+    ]
+  }
+}
+```
+
+Sources are existing absolute paths inside the gateway, backed by Docker bind
+mounts. The gateway translates them to Docker-host paths, including paths below
+a bind mount. Targets are absolute paths inside the sandbox. Mounts are writable
+by default and a read-only gateway bind can only be passed through read-only.
+Keep the config outside the agent's writable mounts.
+
+An omitted file setting or agent entry gives the agent no binds. The writable
+container filesystem survives commands while the container is reused and is
+discarded on replacement. The sandbox runs the image entrypoint, command and
+environment. Its image needs a long-running default command. Network selection
+is independent of mounts. Omitted per-agent image and network settings use
+the gateway environment defaults. The gateway re-reads the file without
+restarting and replaces the sandbox on next use if its resolved image ID,
+Docker network mode or bind mounts change. Updating a locally tagged image
+also triggers replacement when the tag resolves to a new image ID.
+Bind-mount its containing directory so atomic file replacements are visible
+inside the gateway. Configure a writable `/workspace` bind for managed
+repository checkout and fetch to persist their output.
+
 ## Additional Slack agents
 
 The main agent keeps the existing deployment environment and Slack secrets.

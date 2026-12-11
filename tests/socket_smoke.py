@@ -162,7 +162,13 @@ time.sleep(30)
         port = probe.getsockname()[1]
     base = f"http://127.0.0.1:{port}"
     existing_workspace = gateway_cwd / "data/workspaces/bruce"
-    existing_workspace.mkdir()
+    docker_log.with_name("bruce-sandbox.json").write_text(json.dumps({
+        "Id": "bruce-id", "Image": "sha256:sandbox-image",
+        "Config": {"Labels": {"org.bruce.gateway.sandbox-agent": "bruce"}},
+        "Mounts": [{"Type": "bind", "Destination": "/workspace", "RW": True,
+                    "Source": str(gateway_cwd / "host-workspaces/bruce")}],
+        "HostConfig": {"NetworkMode": "none"}, "State": {"Running": True},
+    }))
     (existing_workspace / "existing.txt").write_text("existing workspace file")
     env = dict(os.environ, SLACK_APP_TOKEN="xapp-mock", SLACK_BOT_TOKEN="fake",
                BRUCE_TEST_SOCKET_PORT=str(fixture.server_port),
@@ -177,6 +183,7 @@ time.sleep(30)
                HOSTNAME="fixture-gateway",
                FIXTURE_EXISTING_WORKSPACE="1",
                BRUCE_SANDBOX_IMAGE="fixture-sandbox:custom",
+               BRUCE_SANDBOX_MOUNTS_FILE=str(gateway_cwd / "sandbox-mounts.json"),
                BRUCE_SANDBOX_NETWORK="none",
                FIXTURE_SKILL_SCRIPT=str(Path(__file__).resolve().parents[1] / "src/skill_catalog.py"),
                DOCKER_CONTEXT="fixture-must-not-leak")
@@ -429,6 +436,51 @@ time.sleep(30)
                     ], "cwd": str(gateway_cwd.resolve()), "context": None}
                     for args, workdir, _ in TOOL_CASES
                 ], invocations
+                mount_file = gateway_cwd / "sandbox-mounts.json"
+                sandbox_state = docker_log.with_name("bruce-sandbox.json")
+                mounts = json.loads(mount_file.read_text())
+                workspace, proxy = mounts["bruce"]
+                alternate = existing_workspace / "alternate"
+                alternate.mkdir()
+                changes = [
+                    ([proxy, workspace], False),
+                    ([workspace], True),
+                    ([workspace, proxy], True),
+                    ([workspace, dict(proxy, target="/new-proxy")], True),
+                    ([workspace, dict(proxy, target="/new-proxy"),
+                      {"source": str(alternate), "target": "/extra"}], True),
+                    ([workspace, dict(proxy, target="/new-proxy"),
+                      {"source": str(alternate), "target": "/extra", "read_only": True}], True),
+                    ([workspace, dict(proxy, target="/new-proxy"),
+                      {"source": workspace["source"], "target": "/extra", "read_only": True}], True),
+                    ([workspace, dict(proxy, target="/new-proxy"),
+                      {"source": workspace["source"], "target": "/extra", "read_only": True}], False),
+                ]
+                final_binds = changes[-1][0]
+                settings = {"mounts": final_binds, "network": "bridge"}
+                new_image = dict(settings, image="fixture-sandbox:updated")
+                changes.extend([
+                    (settings, True),
+                    (settings, False),
+                    (new_image, True),
+                    (new_image, False),
+                    (final_binds, True),
+                ])
+                for index, (config, replace) in enumerate(changes):
+                    current = json.loads(sandbox_state.read_text())
+                    current["fixture_generation"] = index
+                    sandbox_state.write_text(json.dumps(current))
+                    mounts["bruce"] = config
+                    staged = mount_file.with_suffix(".new")
+                    staged.write_text(json.dumps(mounts))
+                    staged.replace(mount_file)
+
+                    ts = f"30.{index}"
+                    send(frame(f"sandbox-change-{index}", "C1", "channel", ts, TOOL_TURN, user="U1"))
+                    seen = result("C1", ts, TOOL_TURN, model=NEXT_MODEL)
+                    current = json.loads(sandbox_state.read_text())
+                    assert current["State"]["Running"]
+                    assert current.get("fixture_generation") == (None if replace else index), config
         finally:
             frames.put(None)
             proc.terminate()
@@ -484,6 +536,7 @@ time.sleep(30)
             "D2", "21.0", "echo: Shared Codex login",
         )
         sandbox = json.loads(sandbox_state.read_text())
+        assert sandbox["Mounts"] == []
         assert sandbox["State"]["Running"]
         sandbox["State"]["Running"] = False
         sandbox_state.write_text(json.dumps(sandbox))
