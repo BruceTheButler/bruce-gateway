@@ -75,7 +75,7 @@ pub fn github_username(db: &Connection) -> Option<String> {
 const SLACK_ALLOWED_USERS: Setting = Setting {
     key: "slack_allowed_users",
     label: "Slack allowed users",
-    description: "Additional Slack member IDs this agent may respond to in DMs and channels. An empty list or null allows only the operator.",
+    description: "Additional Slack member IDs authorised to use this agent. An empty list or null allows only the configured bootstrap member.",
     value_schema: |_| {
         json!({
             "type":["array","null"],
@@ -100,11 +100,15 @@ const SLACK_ALLOWED_USERS: Setting = Setting {
     },
 };
 
-pub fn slack_sender_allowed(db: &Connection, user: &str, operator: &str) -> rusqlite::Result<bool> {
+pub fn slack_sender_allowed(
+    db: &Connection,
+    user: &str,
+    bootstrap_user: &str,
+) -> rusqlite::Result<bool> {
     if user.is_empty() {
         return Ok(false);
     }
-    if user == operator {
+    if user == bootstrap_user {
         return Ok(true);
     }
     let Some(raw) = SLACK_ALLOWED_USERS.read(db)? else {
@@ -202,7 +206,7 @@ pub fn selected(db: &Connection) -> rusqlite::Result<String> {
     Ok(MODEL.read(db)?.unwrap_or_else(|| MODEL.default_raw.into()))
 }
 
-pub fn setting(db: &Connection, text: &str, _: bool) -> rusqlite::Result<Option<String>> {
+pub fn setting(db: &Connection, text: &str) -> rusqlite::Result<Option<String>> {
     if text == MODEL.key {
         return selected(db).map(|name| Some(format!("Current model: {name}")));
     }
@@ -232,7 +236,6 @@ pub fn config_schema() -> Value {
 
 pub fn config_call(
     db: &crate::Db,
-    operator: bool,
     args: &Value,
     available_models: &[String],
     origin: (&str, &str),
@@ -245,17 +248,11 @@ pub fn config_call(
             return json!({"settings": SETTINGS.iter().map(|setting| setting.metadata(available_models)).collect::<Vec<_>>()});
         }
         ConfigArgs::Get { key } => (key, None),
-        ConfigArgs::Propose { .. } if !operator => {
-            return json!({"error":"only the configured Slack operator can propose configuration changes"});
-        }
         ConfigArgs::Propose { key, value } => (key, Some(value)),
     };
     let Some(setting) = SETTINGS.iter().find(|setting| setting.key == key) else {
         return json!({"error":"unknown configuration key; use list to discover settings"});
     };
-    if !operator && setting.key != MODEL.key {
-        return json!({"error":"only the configured Slack operator can read this setting"});
-    }
     let mut db = db.lock().expect("db lock");
     let Ok(stored) = setting.read(&db) else {
         return json!({"error":"could not read configuration"});
@@ -313,7 +310,6 @@ mod tests {
         let db = std::sync::Arc::new(std::sync::Mutex::new(conn));
         let result = config_call(
             &db,
-            false,
             &json!({"action":"get","key":"model"}),
             &[],
             ("channel", "thread"),

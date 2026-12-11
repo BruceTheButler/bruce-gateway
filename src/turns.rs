@@ -49,7 +49,7 @@ pub fn enqueue(
 }
 
 // Only the next queued message can steer, and only with the active sender's
-// identity. The Codex turn and its tools retain the original sender's permissions.
+// identity. The Codex turn retains its original sender for requester-specific replies.
 pub fn claim_steer(db: &super::Db, turn: i64) -> rusqlite::Result<Option<(i64, String)>> {
     let mut c = db.lock().expect("db lock");
     let tx = c.transaction()?;
@@ -114,21 +114,21 @@ fn claim(c: &mut Connection) -> rusqlite::Result<Option<Job>> {
 
 pub async fn run(
     db: super::Db,
-    owner: String,
+    bootstrap_user: String,
     identity: &crate::behavior::SlackIdentity,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     tokio::try_join!(
-        worker(db.clone(), &owner, identity),
-        worker(db.clone(), &owner, identity),
-        worker(db.clone(), &owner, identity),
-        worker(db, &owner, identity),
+        worker(db.clone(), &bootstrap_user, identity),
+        worker(db.clone(), &bootstrap_user, identity),
+        worker(db.clone(), &bootstrap_user, identity),
+        worker(db, &bootstrap_user, identity),
     )?;
     Ok(())
 }
 
 async fn worker(
     db: super::Db,
-    owner: &str,
+    bootstrap_user: &str,
     identity: &crate::behavior::SlackIdentity,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     loop {
@@ -190,7 +190,7 @@ async fn worker(
                     &task,
                     history,
                     db.clone(),
-                    sender.as_deref() == Some(owner),
+                    sender.as_deref().unwrap_or(bootstrap_user),
                     (&channel, &thread),
                     crate::behavior::SlackTurn { identity, tagged },
                 )) => Some(reply),

@@ -112,6 +112,7 @@ fn init(conn: &Connection) -> rusqlite::Result<()> {
         ("text_format", "TEXT"),
         ("progress_post", "INTEGER"),
         ("operator_only", "INTEGER NOT NULL DEFAULT 0"),
+        ("ephemeral_recipient", "TEXT"),
     ] {
         let exists: bool = conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM pragma_table_info('outbox') WHERE name=?1)",
@@ -191,7 +192,7 @@ fn enqueue(app: &App, msg: Envelope) -> rusqlite::Result<()> {
 }
 
 type Job = (String, String, String, String, Option<String>, Option<bool>);
-fn process(conn: &mut Connection, operator: &str) -> rusqlite::Result<bool> {
+fn process(conn: &mut Connection, bootstrap_user: &str) -> rusqlite::Result<bool> {
     let tx = conn.transaction()?;
     let job: Option<Job> = tx
         .query_row(
@@ -205,15 +206,13 @@ fn process(conn: &mut Connection, operator: &str) -> rusqlite::Result<bool> {
     };
     let answer = if github::command(
         &tx,
-        sender.as_deref() == Some(operator),
+        sender.as_deref().unwrap_or(bootstrap_user),
         &channel,
         &thread,
         text.trim(),
     )? {
         String::new()
-    } else if let Some(reply) =
-        model::setting(&tx, text.trim(), sender.as_deref() == Some(operator))?
-    {
+    } else if let Some(reply) = model::setting(&tx, text.trim())? {
         reply
     } else {
         match text.trim() {
@@ -241,10 +240,10 @@ type OutboxMessage = (
     Option<String>,
     Option<String>,
     Option<String>,
-    bool,
+    Option<String>,
 );
 
-fn claim(conn: &mut Connection) -> rusqlite::Result<Option<OutboxMessage>> {
+fn claim(conn: &mut Connection, bootstrap_user: &str) -> rusqlite::Result<Option<OutboxMessage>> {
     let tx = conn.transaction()?;
     // A write with an uncertain outcome must never cause a second progress post.
     tx.execute(
@@ -257,12 +256,13 @@ fn claim(conn: &mut Connection) -> rusqlite::Result<Option<OutboxMessage>> {
     let row = tx
         .query_row(
             "SELECT message.id,message.channel,message.thread,message.text,
-                    COALESCE(message.update_ts, original.receipt),message.blocks,message.text_format,message.operator_only
+                    COALESCE(message.update_ts, original.receipt),message.blocks,message.text_format,
+                    COALESCE(message.ephemeral_recipient, CASE WHEN message.operator_only THEN ?1 END)
              FROM outbox AS message LEFT JOIN outbox AS original ON original.id=message.progress_post
              WHERE message.state='pending'
                  AND (message.progress_post IS NULL OR original.receipt IS NOT NULL)
              ORDER BY message.id LIMIT 1",
-            [],
+            [bootstrap_user],
             |r| Ok((r.get::<_, i64>(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?)),
         )
         .optional()?;
@@ -309,7 +309,7 @@ fn slack_endpoint() -> Result<String, std::num::ParseIntError> {
 async fn worker(
     db: Db,
     token: String,
-    operator: String,
+    bootstrap_user: String,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(15))
@@ -318,17 +318,16 @@ async fn worker(
     let endpoint = slack_endpoint()?;
     loop {
         let d = db.clone();
-        let owner = operator.clone();
+        let bootstrap_user = bootstrap_user.clone();
         let next = tokio::task::spawn_blocking(move || {
             let mut c = d.lock().expect("db lock");
-            process(&mut c, &owner)?;
-            claim(&mut c)
+            process(&mut c, &bootstrap_user)?;
+            claim(&mut c, &bootstrap_user)
         })
         .await??;
-        if let Some((id, channel, thread, text, update_ts, blocks, text_format, operator_only)) =
-            next
-        {
+        if let Some((id, channel, thread, text, update_ts, blocks, text_format, recipient)) = next {
             let mut body = json!({"channel":channel,"thread_ts":thread,"text":text,"mrkdwn":false,"unfurl_links":false,"unfurl_media":false});
+            let ephemeral = recipient.is_some();
             let method = if let Some(ts) = update_ts {
                 body = json!({"channel":channel,"ts":ts,"text":text,"blocks":[],"mrkdwn":false});
                 "chat.update"
@@ -340,8 +339,8 @@ async fn worker(
                 {
                     body["blocks"] = blocks;
                 }
-                if operator_only {
-                    body["user"] = json!(operator);
+                if let Some(recipient) = recipient {
+                    body["user"] = json!(recipient);
                     "chat.postEphemeral"
                 } else {
                     "chat.postMessage"
@@ -359,7 +358,7 @@ async fn worker(
                     let status = Some(r.status().as_u16());
                     if r.status().is_success() {
                         match r.json::<Value>().await {
-                            Ok(v) if v["ok"] == true && (operator_only || v["ts"].is_string()) => (
+                            Ok(v) if v["ok"] == true && (ephemeral || v["ts"].is_string()) => (
                                 "sent",
                                 v["ts"].as_str().map(str::to_owned),
                                 "accepted",
@@ -551,9 +550,9 @@ mod tests {
         assert!(process(&mut c, "U1").unwrap());
         assert!(process(&mut c, "U1").unwrap());
         assert!(!process(&mut c, "U1").unwrap());
-        assert_eq!(claim(&mut c).unwrap().unwrap().2, "t1");
-        assert_eq!(claim(&mut c).unwrap().unwrap().2, "t2");
-        assert!(claim(&mut c).unwrap().is_none());
+        assert_eq!(claim(&mut c, "U1").unwrap().unwrap().2, "t1");
+        assert_eq!(claim(&mut c, "U1").unwrap().unwrap().2, "t2");
+        assert!(claim(&mut c, "U1").unwrap().is_none());
     }
     #[test]
     fn restart_does_not_blindly_replay_ambiguous_delivery() {
@@ -561,9 +560,9 @@ mod tests {
         enqueue(&a, event("a", "U1", "t1", "ping")).unwrap();
         let mut c = a.db.lock().unwrap();
         assert!(process(&mut c, "U1").unwrap());
-        assert!(claim(&mut c).unwrap().is_some());
+        assert!(claim(&mut c, "U1").unwrap().is_some());
         init(&c).unwrap();
-        assert!(claim(&mut c).unwrap().is_none());
+        assert!(claim(&mut c, "U1").unwrap().is_none());
         assert_eq!(
             c.query_row("SELECT state FROM outbox", [], |r| r.get::<_, String>(0))
                 .unwrap(),

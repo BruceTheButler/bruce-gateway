@@ -41,18 +41,18 @@ The deployment sets the Slack identity and state paths.
 `BRUCE_CODEX_INSTRUCTIONS_FILE` optionally points to a deployment-provided text
 file.
 
-The operator can set `slack_allowed_users` in any conversation with the agent.
-For example, ask it to set the list to `["U0123456789", "U0987654321"]` and
-approve the change in Slack. Each agent stores its list in its own SQLite
-database and uses it for new messages in one-to-one DMs and the public or
-private channels whose events Slack delivers to that agent. The configured
-operator for each agent retains access, approval and tool privileges. An empty
-list or `null` limits replies to that agent's operator.
+Slack members authorised to use an agent share access to its workspace,
+registered tools, and settings. Any authorised member can propose and approve
+changes in Slack. GitHub sign-in connects the agent's shared account and sends
+the device card privately to the requesting member.
 
-The default agent reads its operator's Slack member ID from `SLACK_USER_ID`.
-Each secondary agent reads its operator's member ID from its configured
-`user_id`. The operator can use trusted MCP tools and approve settings in any
-supported conversation.
+Each agent stores its additional authorised members in the SQLite
+`slack_allowed_users` setting. For example, ask it to set the list to
+`["U0123456789", "U0987654321"]` and approve the change in Slack. The initial
+authorised member comes from `SLACK_USER_ID` for the default agent and
+`user_id` for each secondary agent. This member has the same access as
+members added through the setting. An empty list or `null` admits only
+the initial member.
 
 Use `configuration` to propose the complete `mcp_servers` registration object,
 then approve it in Slack. For example, `{"github":{},"paprika":{},"grafana":{"url":"https://grafana.example"}}`
@@ -64,7 +64,7 @@ agent keeps its approved list in SQLite.
 
 ## Per-agent sandbox configuration
 
-The operator can use the `configuration` tool to read or
+Authorised members can use the `configuration` tool to read or
 propose the `sandbox` setting. Slack approval stores the full settings object
 in that agent's SQLite database. Include any existing fields you want to keep
 when proposing a replacement.
@@ -83,7 +83,7 @@ when proposing a replacement.
 Mount sources are absolute paths on the Docker daemon's host. The gateway
 passes the exact approved paths to Docker; they do not need to be visible in
 the gateway container. Mount targets are absolute sandbox paths. The existing
-operator approval applies to the complete mount list. Workspace instructions
+Slack approval applies to the complete mount list. Workspace instructions
 needed before sandbox execution should be supplied via the deployment's
 instructions file, not read by the gateway from a configured host path.
 
@@ -136,7 +136,7 @@ Restart it after changing the file or rotating a Slack token.
 
 - Create and install a separate Slack app with Socket Mode for each extra
   agent. Use the same scopes and event subscriptions as the main app. The
-  `user_id` is the operator. Remove `channel_id` from older Slack configuration
+  `user_id` is the initial authorised member. Remove `channel_id` from older Slack configuration
   and remove `mcp_deployment` from older agent configuration.
   Each bot also handles messages in channels covered by its Slack subscriptions.
   If you invite two bots to a channel, both can respond there.
@@ -156,7 +156,7 @@ Restart it after changing the file or rotating a Slack token.
   directory. The optional instructions file appends agent-specific Codex
   instructions. The optional MCP deployment file enables that agent's
   connectors using the existing MCP deployment format. Big Docker repository
-  tools are available to the main agent's operator.
+  tools are available to the main agent's authorised members.
 - Each additional agent runs in a worker process with its own Slack
   connection. Socket Mode reconnects on transient connection failures.
   An unexpected worker exit makes the gateway exit so the deployment's

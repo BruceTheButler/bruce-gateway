@@ -98,9 +98,10 @@ pub fn blocks(db: &Connection, outbox: i64, text: &str) -> rusqlite::Result<Opti
 }
 
 pub fn handle(app: &crate::App, payload: Value) -> rusqlite::Result<()> {
-    if payload["user"]["id"].as_str() != Some(app.user.as_str())
-        || payload["team"]["id"].as_str() != Some(app.workspace.as_str())
-    {
+    let Some(user) = payload["user"]["id"].as_str() else {
+        return Ok(());
+    };
+    if payload["team"]["id"].as_str() != Some(app.workspace.as_str()) {
         return Ok(());
     }
     let Some(actions) = payload["actions"].as_array().filter(|a| a.len() == 1) else {
@@ -118,6 +119,9 @@ pub fn handle(app: &crate::App, payload: Value) -> rusqlite::Result<()> {
         _ => return Ok(()),
     };
     let mut db = app.db.lock().expect("db lock");
+    if !crate::model::slack_sender_allowed(&db, user, &app.user)? {
+        return Ok(());
+    }
     let tx = db.transaction()?;
     let row = tx.query_row(
         "SELECT a.channel,a.thread,a.previous,a.proposed,o.receipt,a.setting_key,a.label,o.text FROM config_approvals a JOIN outbox o ON o.id=a.outbox_id WHERE a.id=?1 AND a.status='pending'",
@@ -239,18 +243,9 @@ pub async fn run_pushes(db: crate::Db) -> Result<(), Box<dyn std::error::Error +
     }
 }
 
-pub async fn repo_tool(
-    db: &crate::Db,
-    operator: bool,
-    origin: (&str, &str),
-    tool: &str,
-    args: &Value,
-) -> Value {
+pub async fn repo_tool(db: &crate::Db, origin: (&str, &str), tool: &str, args: &Value) -> Value {
     if crate::agents::secondary() {
         return json!({"error":"repository tools are reserved for the main agent"});
-    }
-    if !operator {
-        return json!({"error":"only the configured Slack operator can invoke repository tools"});
     }
     let Some(args) = args.as_object() else {
         return json!({"error":"invalid arguments"});
@@ -341,7 +336,7 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     #[test]
-    fn exact_commit_stays_pending_until_correct_owner_click_and_cannot_replay() {
+    fn exact_commit_stays_pending_until_allowed_member_click_and_cannot_replay() {
         let db = Connection::open_in_memory().unwrap();
         crate::init(&db).unwrap();
         let app = crate::App {
@@ -365,6 +360,11 @@ mod tests {
             let db = app.db.lock().unwrap();
             db.execute("UPDATE outbox SET receipt='2.0'", []).unwrap();
             crate::init(&db).unwrap();
+            db.execute(
+                "INSERT INTO settings VALUES (?1, ?2)",
+                ["slack_allowed_users", r#"["U3"]"#],
+            )
+            .unwrap();
         }
         let click = |user: &str, thread: &str| {
             json!({"team":{"id":"T1"},"user":{"id":user},"channel":{"id":"D1"},
@@ -384,8 +384,8 @@ mod tests {
                 .unwrap()
         };
         assert_eq!(state(), "pending");
-        handle(&app, click("U1", "1.0")).unwrap();
-        handle(&app, click("U1", "1.0")).unwrap();
+        handle(&app, click("U3", "1.0")).unwrap();
+        handle(&app, click("U3", "1.0")).unwrap();
         assert_eq!(state(), "authorized");
         let db = app.db.lock().unwrap();
         assert_eq!(

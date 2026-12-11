@@ -136,10 +136,10 @@ def serve():
                 assert result["status"] == "queued", result
                 answer = "I'll start GitHub sign-in here."
             elif prompt == "How does GitHub device sign-in work?":
-                assert "github_sign_in" not in tools, tools
+                assert "github_sign_in" in tools, tools
                 assert not any("__" in name for name in tools), tools
                 result = call("configuration", {"action": "get", "key": "mcp_servers"})
-                assert "only the configured Slack operator" in result["error"], result
+                assert result["value"] == {}, result
                 answer = "echo: " + prompt
             elif prompt == "Set Slack allowed users":
                 result = call("configuration", {"action": "get", "key": "slack_allowed_users"})
@@ -163,12 +163,8 @@ def serve():
                 result = call("configuration", {"action": "propose", "key": "model",
                                                      "value": "not-in-the-catalog" if unknown else NEXT_MODEL})
                 if "error" in result:
-                    if unknown:
-                        assert "exact model ID" in result["error"], result
-                        answer = "model change refused: unknown model"
-                    else:
-                        assert "operator" in result["error"], result
-                        answer = "model change refused: not operator"
+                    assert unknown and "exact model ID" in result["error"], result
+                    answer = "model change refused: unknown model"
                 else:
                     assert not unknown and catalog_read and result["value"] == NEXT_MODEL, result
                     assert result["status"].startswith("pending Slack approval"), result
