@@ -94,16 +94,15 @@ class Fixture(http.server.BaseHTTPRequestHandler):
                 working_statuses.put(data)
             self.reply({"ok": True})
             return
-        assert self.path in ("/api/chat.postMessage", "/api/chat.postEphemeral", "/api/chat.update"), self.path
+        assert self.path in ("/api/chat.postMessage", "/api/chat.update"), self.path
         auth = self.headers["Authorization"]
         assert auth in ("Bearer fake", "Bearer secondary-bot"), auth
         if "ABCD-1234" in data["text"]:
-            assert self.path == "/api/chat.postEphemeral" and data["user"] == "U2"
+            assert self.path == "/api/chat.postMessage" and data["thread_ts"] == "17.0"
         (secondary_sent if auth == "Bearer secondary-bot" else sent).put(data)
         if data["text"] == "echo: <@U98> Tagged public post":
             assert finish_first_reply.wait(timeout=8), "test did not release reply"
-        self.reply({"ok": True, "message_ts": "10.1"} if self.path.endswith("postEphemeral")
-                   else {"ok": True, "ts": "10.1"})
+        self.reply({"ok": True, "ts": "10.1"})
 
     def reply(self, result):
         body = json.dumps(result).encode()

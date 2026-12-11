@@ -271,7 +271,6 @@ fn enqueue(
 struct Reply {
     channel: String,
     thread: String,
-    sender: Option<String>,
 }
 
 impl Reply {
@@ -281,13 +280,12 @@ impl Reply {
 
     fn send_message(&self, db: &Db, text: &str, blocks: Option<Value>) -> rusqlite::Result<()> {
         db.lock().expect("db lock").execute(
-            "INSERT INTO outbox(channel,thread,text,blocks,operator_only,ephemeral_recipient) VALUES (?1,?2,?3,?4,?4 IS NOT NULL AND ?5 IS NULL,CASE WHEN ?4 IS NOT NULL THEN ?5 END)",
+            "INSERT INTO outbox(channel,thread,text,blocks) VALUES (?1,?2,?3,?4)",
             params![
                 self.channel,
                 self.thread,
                 text,
                 blocks.map(|blocks| blocks.to_string()),
-                self.sender
             ],
         )?;
         Ok(())
@@ -299,7 +297,7 @@ fn take_command(db: &Db) -> rusqlite::Result<Option<(Reply, String)>> {
     let tx = conn.transaction()?;
     let row = tx
         .query_row(
-            "SELECT id,channel,thread,action,sender FROM github_commands ORDER BY id LIMIT 1",
+            "SELECT id,channel,thread,action FROM github_commands ORDER BY id LIMIT 1",
             [],
             |r| {
                 Ok((
@@ -307,7 +305,6 @@ fn take_command(db: &Db) -> rusqlite::Result<Option<(Reply, String)>> {
                     Reply {
                         channel: r.get(1)?,
                         thread: r.get(2)?,
-                        sender: r.get(4)?,
                     },
                     r.get(3)?,
                 ))

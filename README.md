@@ -44,7 +44,7 @@ file.
 Slack members authorised to use an agent share access to its workspace,
 registered tools, and settings. Any authorised member can propose and approve
 changes in Slack. GitHub sign-in connects the agent's shared account and sends
-the device card privately to the requesting member.
+the device card as a reply in the same Slack thread.
 
 Each agent stores its additional authorised members in the SQLite
 `slack_allowed_users` setting. For example, ask it to set the list to
