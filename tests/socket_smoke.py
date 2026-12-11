@@ -182,6 +182,7 @@ time.sleep(30)
                PATH=str(gateway_cwd), FIXTURE_DOCKER_LOG=str(docker_log),
                HOSTNAME="fixture-gateway",
                FIXTURE_EXISTING_WORKSPACE="1",
+               BRUCE_DEPLOYMENT_HOST_BINDS="1",
                BRUCE_REPOS_ROOT=str(gateway_cwd / "repo-storage"),
                FIXTURE_SKILL_SCRIPT=str(Path(__file__).resolve().parents[1] / "src/skill_catalog.py"),
                DOCKER_CONTEXT="fixture-must-not-leak")
@@ -462,6 +463,10 @@ time.sleep(30)
                     (settings, False),
                     (new_image, True),
                     (new_image, False),
+                    (final_binds, True),
+                    ({"host_sources": True, "mounts": [
+                        {"source": "/host-only/workspace", "target": "/workspace"},
+                    ]}, True),
                     (final_binds, True),
                 ])
                 for index, (config, replace) in enumerate(changes):

@@ -96,7 +96,8 @@ if verb == "create":
     expected = []
     for mount in settings.get("mounts", []):
         mode = ",readonly" if mount.get("read_only") else ""
-        expected.append(f"type=bind,source={host_sources[mount['source']]},target={mount['target']}{mode}")
+        source = mount['source'] if settings.get('host_sources') else host_sources[mount['source']]
+        expected.append(f"type=bind,source={source},target={mount['target']}{mode}")
     expected.append(f"type=bind,source={Path.cwd() / 'host-repos' / agent},target=/repos")
     assert (Path(os.environ["BRUCE_REPOS_ROOT"]) / agent).is_dir()
     assert mounts == expected, args

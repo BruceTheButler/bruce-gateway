@@ -70,6 +70,16 @@ Mount sources are existing absolute paths backed by the gateway's Docker bind
 mounts. The gateway translates them to host paths. Mount targets are absolute
 sandbox paths. A read-only gateway bind can only be passed through read-only.
 
+For a host-only source, the deployment operator can enable
+`BRUCE_DEPLOYMENT_HOST_BINDS=1` and set `"host_sources": true` in the agent's
+SQLite sandbox settings. In that mode all configured sources are literal
+Docker-host paths. Docker checks that the sources exist, and the gateway does
+not open them. The deployment-managed `/repos` bind is unchanged. Treat
+setting host sources as host administration: Slack proposals cannot enable
+this mode, and existing settings are not reinterpreted automatically.
+The gateway does not automatically load workspace AGENTS.md in host-source
+mode; configure a deployment instructions file if needed.
+
 Defaults are no bind mounts, network `none`, and image
 `big-bruce-gateway-sandbox:latest`. Use an existing local image with `/bin/sh`,
 a GNU-compatible `/usr/bin/timeout`, and a long-running default command.
