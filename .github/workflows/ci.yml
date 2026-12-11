@@ -32,28 +32,22 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           persist-credentials: false
-      - name: Build both Linux AMD64 images
+      - name: Build the Linux AMD64 gateway image
         shell: bash
         run: |
-          for target in gateway sandbox; do
-            image="ghcr.io/${GITHUB_REPOSITORY,,}-$target"
-            docker build --platform linux/amd64 --target "$target" \
-              --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
-              --label "org.opencontainers.image.revision=$GITHUB_SHA" \
-              --tag "$image:$GITHUB_SHA" .
-          done
-      - name: Publish and record deployable digests
+          image="ghcr.io/${GITHUB_REPOSITORY,,}-gateway"
+          docker build --platform linux/amd64 --target gateway \
+            --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+            --tag "$image:$GITHUB_SHA" .
+      - name: Publish and record deployable digest
         shell: bash
         env:
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           printf '%s' "$GHCR_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
           trap 'docker logout ghcr.io' EXIT
-          deploy_refs=()
-          for target in gateway sandbox; do
-            image="ghcr.io/${GITHUB_REPOSITORY,,}-$target"
-            docker push "$image:$GITHUB_SHA"
-            digest=$(docker image inspect --format '{{index .RepoDigests 0}}' "$image:$GITHUB_SHA")
-            deploy_refs+=("BRUCE_${target^^}_IMAGE=$digest")
-          done
-          printf '\x60\x60\x60\n%s\n%s\n\x60\x60\x60\n' "${deploy_refs[@]}" >> "$GITHUB_STEP_SUMMARY"
+          image="ghcr.io/${GITHUB_REPOSITORY,,}-gateway:$GITHUB_SHA"
+          docker push "$image"
+          digest=$(docker image inspect --format '{{index .RepoDigests 0}}' "$image")
+          printf '\x60\x60\x60\nBRUCE_GATEWAY_IMAGE=%s\n\x60\x60\x60\n' "$digest" >> "$GITHUB_STEP_SUMMARY"

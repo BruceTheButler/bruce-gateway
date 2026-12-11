@@ -32,7 +32,7 @@ import sys
 
 # Never evaluate the model command or call Docker. Record argv as received.
 args = sys.argv[1:]
-assert "bruce-gateway-sandbox-adrian" in args, args
+assert "fixture-workspace" in args, args
 with Path(os.environ["FIXTURE_DOCKER_LOG"]).open("a") as log:
     log.write(json.dumps({"argv": args, "cwd": os.getcwd(),
                           "context": os.environ.get("DOCKER_CONTEXT")}) + "\\n")
@@ -165,6 +165,7 @@ time.sleep(30)
                BRUCE_TEST_CODEX_PATH=str(executable), BRUCE_TEST_CODEX_HOME=str(codex_home),
                BRUCE_TEST_DOCKER_PATH=str(gateway_cwd),
                PATH=str(gateway_cwd), FIXTURE_DOCKER_LOG=str(docker_log),
+               BRUCE_SANDBOX_CONTAINER="fixture-workspace",
                DOCKER_CONTEXT="fixture-must-not-leak")
     for key in ("OPENAI_API_KEY", "CODEX_API_KEY", "BRUCE_OPENAI_KEY_FILE", "BRUCE_OPENAI_URL"):
         env.pop(key, None)
@@ -373,7 +374,7 @@ time.sleep(30)
                 assert invocations == [
                     {"argv": [
                         "--host", "unix:///var/run/docker.sock", "exec", "--user", "1000:1000",
-                        "--workdir", workdir, "bruce-gateway-sandbox-adrian",
+                        "--workdir", workdir, "fixture-workspace",
                         *(["/usr/bin/timeout", "--kill-after=5s", f"{args.get('timeout_seconds', 120)}s"]
                           if args.get("timeout_seconds", 120) else []),
                         "/bin/sh", "-c", args["command"],

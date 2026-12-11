@@ -163,6 +163,10 @@ async fn run(action: Action, input: Vec<u8>, commit: &str) -> Result<Vec<u8>> {
             format!("{:x}", Sha256::digest(fs::read(HOOK)?)),
         ),
     };
+    let image = std::env::var("BRUCE_SANDBOX_IMAGE").unwrap_or_else(|_| IMAGE.into());
+    if image.is_empty() || image.starts_with('-') {
+        return Err("invalid BRUCE_SANDBOX_IMAGE".into());
+    }
     let (user, mounts) = action.mounts();
     let mut cmd = docker();
     cmd.args([
@@ -200,7 +204,7 @@ async fn run(action: Action, input: Vec<u8>, commit: &str) -> Result<Vec<u8>> {
         .args([
             "--entrypoint",
             "python3",
-            IMAGE,
+            &image,
             "-c",
             &script,
             action.name(),
