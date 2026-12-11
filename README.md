@@ -38,3 +38,24 @@ must be present on the Docker host and provide Python 3 and Git on PATH.
 Those workers mount the workspace and Big's repository or deployment queue
 as required by the operation. Mount the installed Big `post-receive` hook
 reference read-only at `/opt/repository/post-receive` in the gateway.
+
+## Workspace skills
+
+Create and edit skills with the normal workspace file tools. Put each skill
+in its own directory with a lowercase name using letters, digits and hyphens.
+Use a `SKILL.md` file with a short one-line `description` in its YAML
+frontmatter so the agent can tell when to use it.
+
+| Scope | File in the sandbox |
+| --- | --- |
+| One agent | `/workspace/.agents/skills/<name>/SKILL.md` |
+| Global | `/workspace/.agents/global-skills/<name>/SKILL.md` |
+
+The gateway discovers both directories at the start of each turn with
+workspace access. Changes are available on the next turn. The agent reads
+the full file when it needs the skill. An agent-local skill takes precedence
+when both scopes use the same directory name.
+
+Skill discovery uses /usr/bin/python3 in the workspace container. For deployments
+with separate agent workspaces, mount the same shared directory at
+`/workspace/.agents/global-skills` in each sandbox to share global skills.

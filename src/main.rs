@@ -25,6 +25,7 @@ mod github;
 mod mcp;
 mod model;
 mod repository;
+mod skills;
 mod socket;
 mod turns;
 mod working;
