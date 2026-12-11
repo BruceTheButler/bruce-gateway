@@ -7,6 +7,7 @@ import sys
 def install_fake_docker(gateway_cwd, db):
     workspace = gateway_cwd / "data/workspaces/bruce"
     workspace.mkdir(parents=True)
+    (gateway_cwd / "repo-storage").mkdir()
     proxy = gateway_cwd / "proxy-socket"
     proxy.mkdir()
     settings = {"image": "fixture-sandbox:custom", "mounts": [
@@ -45,6 +46,9 @@ if verb == "container" and args[3:5] == ["inspect", "--"]:
     }, {
         "Destination": str(Path.cwd() / "proxy-socket"),
         "Type": "bind", "Source": str(Path.cwd() / "host-proxy"), "RW": False,
+    }, {
+        "Destination": os.environ["BRUCE_REPOS_ROOT"],
+        "Type": "bind", "Source": str(Path.cwd() / "host-repos"), "RW": True,
     }]}]))
     sys.exit(0)
 if verb == "container":
@@ -93,6 +97,8 @@ if verb == "create":
     for mount in settings.get("mounts", []):
         mode = ",readonly" if mount.get("read_only") else ""
         expected.append(f"type=bind,source={host_sources[mount['source']]},target={mount['target']}{mode}")
+    expected.append(f"type=bind,source={Path.cwd() / 'host-repos' / agent},target=/repos")
+    assert (Path(os.environ["BRUCE_REPOS_ROOT"]) / agent).is_dir()
     assert mounts == expected, args
     if agent == "bruce" and os.environ.get("FIXTURE_EXISTING_WORKSPACE"):
         existing = Path.cwd() / "data/workspaces/bruce/existing.txt"

@@ -182,6 +182,7 @@ time.sleep(30)
                PATH=str(gateway_cwd), FIXTURE_DOCKER_LOG=str(docker_log),
                HOSTNAME="fixture-gateway",
                FIXTURE_EXISTING_WORKSPACE="1",
+               BRUCE_REPOS_ROOT=str(gateway_cwd / "repo-storage"),
                FIXTURE_SKILL_SCRIPT=str(Path(__file__).resolve().parents[1] / "src/skill_catalog.py"),
                DOCKER_CONTEXT="fixture-must-not-leak")
     for key in ("OPENAI_API_KEY", "CODEX_API_KEY", "BRUCE_OPENAI_KEY_FILE", "BRUCE_OPENAI_URL"):
@@ -535,7 +536,10 @@ time.sleep(30)
             "D2", "21.0", "echo: Shared Codex login",
         )
         sandbox = json.loads(sandbox_state.read_text())
-        assert sandbox["Mounts"] == []
+        assert sandbox["Mounts"] == [{
+            "Destination": "/repos", "Type": "bind", "RW": True,
+            "Source": str(gateway_cwd / "host-repos/secondary"),
+        }]
         assert sandbox["State"]["Running"]
         sandbox["State"]["Running"] = False
         sandbox_state.write_text(json.dumps(sandbox))

@@ -12,7 +12,7 @@ import subprocess
 import sys
 
 REPO = '/home/aj/git/docker'
-CHECKOUT = '/workspace/repos/docker'
+CHECKOUT = '/repos/docker'
 BUNDLE = '/tmp/transfer.bundle'
 QUEUE = Path('/home/aj/.local/state/big-docker-deploy')
 os.environ.update(HOME='/tmp', GIT_CONFIG_NOSYSTEM='1', GIT_CONFIG_GLOBAL='/dev/null',
@@ -52,7 +52,7 @@ def main():
         git('remote', 'set-url', 'origin', '/bruce-managed/docker', cwd=CHECKOUT)
         git('config', 'user.name', 'Bruce the Butler', cwd=CHECKOUT)
         git('config', 'user.email', 'bruce@big.lan', cwd=CHECKOUT)
-        print('Created /workspace/repos/docker. HEAD ' + git('rev-parse', 'HEAD', cwd=CHECKOUT).decode().strip())
+        print('Created /repos/docker. HEAD ' + git('rev-parse', 'HEAD', cwd=CHECKOUT).decode().strip())
     elif action == 'fetch':
         if not Path(CHECKOUT, '.git').is_dir():
             raise RuntimeError('No checkout; use repo_checkout first')

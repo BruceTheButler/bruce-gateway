@@ -56,7 +56,7 @@ env = dict(os.environ, HOME='/tmp', GIT_CONFIG_NOSYSTEM='1',
            GIT_CONFIG_GLOBAL='/dev/null', GIT_TERMINAL_PROMPT='0',
            GIT_NO_REPLACE_OBJECTS='1', GIT_ALLOW_PROTOCOL='file')
 git = ['git', '--no-pager', '-c', 'core.hooksPath=/dev/null',
-       '-c', 'core.fsmonitor=false', '-C', '/workspace/repos/docker']
+       '-c', 'core.fsmonitor=false', '-C', '/repos/docker']
 head = subprocess.check_output(git + ['rev-parse', '--verify', 'HEAD'], env=env)
 if head.decode('ascii').strip() != commit:
     sys.exit('HEAD differs from requested commit')
@@ -99,12 +99,12 @@ impl Action {
         }
     }
 
-    fn mounts(self, workspace_source: &str) -> (&'static str, Vec<String>) {
+    fn mounts(self, repository_source: &str) -> (&'static str, Vec<String>) {
         let bind = |source: &str, target: &str, read_only: bool| {
             let suffix = if read_only { ",readonly" } else { "" };
             format!("type=bind,src={source},dst={target}{suffix}")
         };
-        let workspace = bind(workspace_source, "/workspace", false);
+        let workspace = bind(repository_source, "/repos", false);
         match self {
             Self::Export => ("1000:1000", vec![bind(REPO, REPO, true)]),
             Self::Receive => (
@@ -117,7 +117,7 @@ impl Action {
         }
     }
 
-    fn uses_workspace(self) -> bool {
+    fn uses_checkout(self) -> bool {
         matches!(
             self,
             Self::Checkout | Self::Fetch | Self::Bundle | Self::Inspect
@@ -166,12 +166,12 @@ async fn run(action: Action, input: Vec<u8>, commit: &str) -> Result<Vec<u8>> {
             format!("{:x}", Sha256::digest(fs::read(HOOK)?)),
         ),
     };
-    let workspace_source = if action.uses_workspace() {
-        crate::sandbox::workspace_source(matches!(action, Action::Checkout | Action::Fetch)).await?
+    let repository_source = if action.uses_checkout() {
+        crate::sandbox::repository_source().await?
     } else {
         String::new()
     };
-    let (user, mounts) = action.mounts(&workspace_source);
+    let (user, mounts) = action.mounts(&repository_source);
     let mut cmd = docker();
     cmd.args([
         "run",
@@ -390,7 +390,7 @@ mod tests {
             let (uid, mounts) = action.mounts("test-workspace");
             assert_eq!(uid, "1000:1000");
             assert_eq!(mounts.len(), 1);
-            assert!(mounts[0].contains("test-workspace"));
+            assert!(mounts[0].contains("src=test-workspace,dst=/repos"));
         }
         for action in [Action::Export, Action::Receive, Action::Status] {
             let (uid, mounts) = action.mounts("test-workspace");

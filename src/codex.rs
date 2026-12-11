@@ -245,7 +245,7 @@ fn dynamic_tools() -> Value {
             "type":"object","properties":{"command":{"type":"string"},"workdir":{"type":["string","null"]},"timeout_seconds":{"type":"integer","minimum":0,"maximum":4294967295u32,"description":"Command deadline in seconds; default 120. Choose a longer timeout for builds and tests, or 0 for no deadline."}},
             "additionalProperties":false,"required":["command"]
         }},
-        {"type":"function","name":"repo_checkout","description":"Create the managed offline Docker checkout at /workspace/repos/docker.","inputSchema":{"type":"object","properties":{},"additionalProperties":false}},
+        {"type":"function","name":"repo_checkout","description":"Create the managed offline Docker checkout at /repos/docker.","inputSchema":{"type":"object","properties":{},"additionalProperties":false}},
         {"type":"function","name":"repo_fetch","description":"Update origin/master in the managed Docker checkout without modifying working files.","inputSchema":{"type":"object","properties":{},"additionalProperties":false}},
         {"type":"function","name":"repo_push","description":"Request Slack approval for pushing the exact clean committed HEAD to Docker master. Does not push until approved.","inputSchema":{"type":"object","properties":{"commit":{"type":"string"}},"required":["commit"],"additionalProperties":false}},
         {"type":"function","name":"deployment_status","description":"Read Big's deployment status for an exact Docker commit.","inputSchema":{"type":"object","properties":{"commit":{"type":"string"}},"required":["commit"],"additionalProperties":false}},
