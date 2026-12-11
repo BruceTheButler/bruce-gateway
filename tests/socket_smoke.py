@@ -94,16 +94,15 @@ class Fixture(http.server.BaseHTTPRequestHandler):
                 working_statuses.put(data)
             self.reply({"ok": True})
             return
-        assert self.path in ("/api/chat.postMessage", "/api/chat.postEphemeral", "/api/chat.update"), self.path
+        assert self.path in ("/api/chat.postMessage", "/api/chat.update"), self.path
         auth = self.headers["Authorization"]
         assert auth in ("Bearer fake", "Bearer secondary-bot"), auth
         if "ABCD-1234" in data["text"]:
-            assert self.path == "/api/chat.postEphemeral" and data["user"] == "U1"
+            assert self.path == "/api/chat.postMessage" and data["thread_ts"] == "17.0"
         (secondary_sent if auth == "Bearer secondary-bot" else sent).put(data)
         if data["text"] == "echo: <@U98> Tagged public post":
             assert finish_first_reply.wait(timeout=8), "test did not release reply"
-        self.reply({"ok": True, "message_ts": "10.1"} if self.path.endswith("postEphemeral")
-                   else {"ok": True, "ts": "10.1"})
+        self.reply({"ok": True, "ts": "10.1"})
 
     def reply(self, result):
         body = json.dumps(result).encode()
@@ -310,7 +309,7 @@ time.sleep(30)
                 send(frame("g", "D1", "im", "1.0", "private owner context", user="U1"))
                 seen = result("D1", "1.0", "private owner context")
                 calls = [json.loads(line) for line in codex_log.read_text().splitlines()]
-                assert all("Workspace skill catalog" not in call["instructions"] for call in calls[:-1])
+                assert all("Workspace skill catalog" in call["instructions"] for call in calls)
                 instructions = calls[-1]["instructions"]
                 catalog = json.loads(instructions.split("Workspace skill catalog (JSON): ")[1])
                 assert catalog == {"skills": {
@@ -326,7 +325,7 @@ time.sleep(30)
                 send(frame("github-question", "C1", "channel", "16.0", question, user="U2"))
                 seen = result("C1", "16.0", question)
                 phrase = "Could you get my GitHub account connected so you can work with my repos?"
-                send(frame("github-login", "C1", "channel", "17.0", phrase, user="U1"))
+                send(frame("github-login", "C1", "channel", "17.0", phrase, user="U2"))
                 github_reply = sent.get(timeout=8)
                 assert github_reply["channel"] == "C1" and github_reply["thread_ts"] == "17.0"
                 assert github_reply["text"].startswith("Which GitHub username should I use?")
@@ -334,7 +333,7 @@ time.sleep(30)
                 latest = json.loads(codex_log.read_text().splitlines()[-1])
                 assert "Updated local description" in latest["instructions"]
                 send(frame("github-username", "C1", "channel", "17.3", "BruceTheButler",
-                           user="U1", thread_ts="17.0"))
+                           user="U2", thread_ts="17.0"))
                 github_card = sent.get(timeout=8)
                 assert github_card["thread_ts"] == "17.0"
                 assert github_card["text"].startswith("Approval requested: change GitHub username")
@@ -363,16 +362,13 @@ time.sleep(30)
                 assert "brucethebutler" in resumed["text"].lower()
                 assert resumed["blocks"][1]["elements"][0]["url"] == "https://github.com/login/device"
                 send(frame("github-disconnect", "C1", "channel", "17.4", "github disconnect",
-                           user="U1", thread_ts="17.0"))
+                           user="U2", thread_ts="17.0"))
                 assert sent.get(timeout=8)["text"] == "GitHub disconnected from Bruce."
                 send(frame("get", "D1", "im", "8.0", GET_MODEL, user="U1"))
                 seen = result("D1", "8.0", GET_MODEL, answer="current model: " + DEFAULT_MODEL)
                 send(frame("list", "D1", "im", "9.0", LIST_MODELS, user="U1"))
                 seen = result("D1", "9.0", LIST_MODELS,
                               answer=f"available models: {DEFAULT_MODEL}, {NEXT_MODEL}")
-                send(frame("deny", "C1", "channel", "10.0", SET_MODEL))
-                seen = result("C1", "10.0", SET_MODEL, answer="model change refused: not operator")
-                assert saved_model() is None
                 send(frame("unknown", "D1", "im", "11.0", UNKNOWN_MODEL, user="U1"))
                 seen = result("D1", "11.0", UNKNOWN_MODEL, answer="model change refused: unknown model")
                 assert saved_model() is None
@@ -408,9 +404,9 @@ time.sleep(30)
                 approval_id = card["blocks"][1]["elements"][0]["value"]
                 seen = result("D1", "16.0", SET_MODEL, answer="approval requested: " + NEXT_MODEL)
 
-                click("U2", "guest-click", thread="16.0")
+                click("U5", "unlisted-click", thread="16.0")
                 assert saved_model() is None
-                click("U1", "owner-click", thread="16.0")
+                click("U2", "allowed-click", thread="16.0")
                 check_update("Approved. The default model is now " + NEXT_MODEL + ".")
                 click("U1", "owner-replayed-click", thread="16.0")
                 assert saved_model() == (NEXT_MODEL,)
@@ -480,7 +476,7 @@ time.sleep(30)
                        ["<@U98> Tagged public post", "echo: <@U98> Tagged public post"], model=NEXT_MODEL)
                 assert json.loads(docker_log.with_name("bruce-sandbox.json").read_text())["State"]["Running"]
                 assert not docker_log.exists(), "plain model turns must not execute a command"
-                send(frame("i", "C1", "channel", "7.0", TOOL_TURN, user="U1"))
+                send(frame("i", "C1", "channel", "7.0", TOOL_TURN, user="U2"))
                 seen = result("C1", "7.0", TOOL_TURN, model=NEXT_MODEL)
                 invocations = [json.loads(line) for line in docker_log.read_text().splitlines()]
                 assert invocations == [
@@ -651,6 +647,6 @@ time.sleep(30)
     assert rejected.returncode != 0 and "agent secondary: agent needs distinct state" in rejected.stderr
     fixture.shutdown()
 
-print("PASS: native Socket Mode ack and reconnect, public/private messages, redelivery, thread isolation, restart, Agent Sessions Stop, Codex turns, owner-only model configuration and fake Docker exec")
+print("PASS: native Socket Mode ack and reconnect, public/private messages, redelivery, thread isolation, restart, Agent Sessions Stop, Codex turns, allowlisted model configuration and fake Docker exec")
 
-print("PASS: configured Slack agents use separate app and bot tokens, operators, inboxes and settings")
+print("PASS: configured Slack agents use separate app and bot tokens, member lists, inboxes and settings")

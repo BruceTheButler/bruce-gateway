@@ -1,4 +1,4 @@
-//! Approved operator settings register trusted stdio MCP runtimes.
+//! Approved agent settings register trusted stdio MCP runtimes.
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
@@ -238,11 +238,7 @@ pub fn encode_options(value: Value, _: &[String]) -> Result<String, &'static str
     Ok(raw)
 }
 
-pub async fn catalog(db: &crate::Db, operator: bool) -> Vec<Server> {
-    if !operator {
-        crate::diagnostics::event("mcp", "catalog", "operator_required");
-        return Vec::new();
-    }
+pub async fn catalog(db: &crate::Db) -> Vec<Server> {
     let options = crate::model::mcp_options(&db.lock().expect("db lock"));
     let servers = match options.and_then(configured_servers) {
         Ok(servers) => servers,
@@ -520,8 +516,7 @@ mod tests {
         let conn = rusqlite::Connection::open_in_memory().unwrap();
         crate::init(&conn).unwrap();
         let db = std::sync::Arc::new(std::sync::Mutex::new(conn));
-        assert!(rt.block_on(catalog(&db, false)).is_empty());
-        assert!(rt.block_on(catalog(&db, true)).is_empty());
+        assert!(rt.block_on(catalog(&db)).is_empty());
         let allowed = grafana().allow_tools.unwrap();
         for name in [
             "query_loki_logs",

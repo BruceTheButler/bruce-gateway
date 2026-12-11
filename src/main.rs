@@ -111,7 +111,6 @@ fn init(conn: &Connection) -> rusqlite::Result<()> {
         ("blocks", "TEXT"),
         ("text_format", "TEXT"),
         ("progress_post", "INTEGER"),
-        ("operator_only", "INTEGER NOT NULL DEFAULT 0"),
     ] {
         let exists: bool = conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM pragma_table_info('outbox') WHERE name=?1)",
@@ -191,7 +190,7 @@ fn enqueue(app: &App, msg: Envelope) -> rusqlite::Result<()> {
 }
 
 type Job = (String, String, String, String, Option<String>, Option<bool>);
-fn process(conn: &mut Connection, operator: &str) -> rusqlite::Result<bool> {
+fn process(conn: &mut Connection, bootstrap_user: &str) -> rusqlite::Result<bool> {
     let tx = conn.transaction()?;
     let job: Option<Job> = tx
         .query_row(
@@ -205,15 +204,13 @@ fn process(conn: &mut Connection, operator: &str) -> rusqlite::Result<bool> {
     };
     let answer = if github::command(
         &tx,
-        sender.as_deref() == Some(operator),
+        sender.as_deref().unwrap_or(bootstrap_user),
         &channel,
         &thread,
         text.trim(),
     )? {
         String::new()
-    } else if let Some(reply) =
-        model::setting(&tx, text.trim(), sender.as_deref() == Some(operator))?
-    {
+    } else if let Some(reply) = model::setting(&tx, text.trim())? {
         reply
     } else {
         match text.trim() {
@@ -241,7 +238,6 @@ type OutboxMessage = (
     Option<String>,
     Option<String>,
     Option<String>,
-    bool,
 );
 
 fn claim(conn: &mut Connection) -> rusqlite::Result<Option<OutboxMessage>> {
@@ -257,16 +253,16 @@ fn claim(conn: &mut Connection) -> rusqlite::Result<Option<OutboxMessage>> {
     let row = tx
         .query_row(
             "SELECT message.id,message.channel,message.thread,message.text,
-                    COALESCE(message.update_ts, original.receipt),message.blocks,message.text_format,message.operator_only
+                    COALESCE(message.update_ts, original.receipt),message.blocks,message.text_format
              FROM outbox AS message LEFT JOIN outbox AS original ON original.id=message.progress_post
              WHERE message.state='pending'
                  AND (message.progress_post IS NULL OR original.receipt IS NOT NULL)
              ORDER BY message.id LIMIT 1",
             [],
-            |r| Ok((r.get::<_, i64>(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?)),
+            |r| Ok((r.get::<_, i64>(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)),
         )
         .optional()?;
-    if let Some((id, _, _, _, update_ts, _, _, _)) = row.as_ref() {
+    if let Some((id, _, _, _, update_ts, _, _)) = row.as_ref() {
         tx.execute(
             "UPDATE outbox SET state='sending',update_ts=?2 WHERE id=?1",
             params![id, update_ts],
@@ -309,7 +305,7 @@ fn slack_endpoint() -> Result<String, std::num::ParseIntError> {
 async fn worker(
     db: Db,
     token: String,
-    operator: String,
+    bootstrap_user: String,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(15))
@@ -318,16 +314,14 @@ async fn worker(
     let endpoint = slack_endpoint()?;
     loop {
         let d = db.clone();
-        let owner = operator.clone();
+        let bootstrap_user = bootstrap_user.clone();
         let next = tokio::task::spawn_blocking(move || {
             let mut c = d.lock().expect("db lock");
-            process(&mut c, &owner)?;
+            process(&mut c, &bootstrap_user)?;
             claim(&mut c)
         })
         .await??;
-        if let Some((id, channel, thread, text, update_ts, blocks, text_format, operator_only)) =
-            next
-        {
+        if let Some((id, channel, thread, text, update_ts, blocks, text_format)) = next {
             let mut body = json!({"channel":channel,"thread_ts":thread,"text":text,"mrkdwn":false,"unfurl_links":false,"unfurl_media":false});
             let method = if let Some(ts) = update_ts {
                 body = json!({"channel":channel,"ts":ts,"text":text,"blocks":[],"mrkdwn":false});
@@ -340,12 +334,7 @@ async fn worker(
                 {
                     body["blocks"] = blocks;
                 }
-                if operator_only {
-                    body["user"] = json!(operator);
-                    "chat.postEphemeral"
-                } else {
-                    "chat.postMessage"
-                }
+                "chat.postMessage"
             };
             slack_format::apply(&mut body, &text, text_format.as_deref());
             let result = client
@@ -359,7 +348,7 @@ async fn worker(
                     let status = Some(r.status().as_u16());
                     if r.status().is_success() {
                         match r.json::<Value>().await {
-                            Ok(v) if v["ok"] == true && (operator_only || v["ts"].is_string()) => (
+                            Ok(v) if v["ok"] == true && v["ts"].is_string() => (
                                 "sent",
                                 v["ts"].as_str().map(str::to_owned),
                                 "accepted",
