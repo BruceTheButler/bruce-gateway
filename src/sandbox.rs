@@ -6,7 +6,7 @@ use std::{
     io::{self, Read},
     os::{
         fd::{AsRawFd, FromRawFd},
-        unix::fs::OpenOptionsExt,
+        unix::fs::{DirBuilderExt, OpenOptionsExt},
     },
     path::Path,
     process::Stdio,
@@ -16,6 +16,7 @@ use tokio::{process::Command, sync::Mutex, time::timeout};
 
 const OWNER: &str = "org.bruce.gateway.sandbox-agent";
 const VERSION: &str = "org.bruce.gateway.sandbox-version";
+const REPOS_TARGET: &str = "/repos";
 const IMAGE: &str = "big-bruce-gateway-sandbox:latest";
 
 static PROVISION: Mutex<()> = Mutex::const_new(());
@@ -111,7 +112,11 @@ struct SandboxConfig {
 impl SandboxConfig {
     fn validate(&self) -> Result<(), &'static str> {
         let mut targets = BTreeSet::new();
+        let repos = env::var("BRUCE_REPOS_ROOT").ok();
         for mount in &self.mounts {
+            if reserved_repo_mount(mount, repos.as_deref()) {
+                return Err("the repository bind is managed by the deployment");
+            }
             if !valid_mount_path(&mount.source)
                 || !valid_mount_path(&mount.target)
                 || !targets.insert(&mount.target)
@@ -134,6 +139,67 @@ impl SandboxConfig {
         }
         Ok(())
     }
+}
+
+fn reserved_repo_mount(mount: &Bind, root: Option<&str>) -> bool {
+    let source = Path::new(&mount.source);
+    Path::new(&mount.target).starts_with(REPOS_TARGET)
+        || root.is_some_and(|root| {
+            let root = Path::new(root);
+            source.starts_with(root) || root.starts_with(source)
+        })
+}
+
+fn repo_bind() -> io::Result<Option<Bind>> {
+    let Some(root) = env::var_os("BRUCE_REPOS_ROOT") else {
+        return Ok(None);
+    };
+    let root = std::path::PathBuf::from(root);
+    if !root.to_str().is_some_and(valid_mount_path)
+        || root.canonicalize().ok().as_ref() != Some(&root)
+    {
+        return Err(invalid(
+            "repos",
+            "invalid_root",
+            "repository root must be an existing canonical gateway bind path",
+        ));
+    }
+    let agent = agent_id();
+    if agent.is_empty()
+        || !agent
+            .bytes()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, b'-' | b'_'))
+    {
+        return Err(invalid(
+            "repos",
+            "invalid_agent",
+            "invalid repository agent ID",
+        ));
+    }
+    let source = root.join(agent);
+    match fs::DirBuilder::new().mode(0o700).create(&source) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(error) => {
+            crate::diagnostics::io_error("sandbox", "repos_create", &error);
+            return Err(error);
+        }
+    }
+    if !fs::symlink_metadata(&source).is_ok_and(|metadata| metadata.is_dir()) {
+        return Err(invalid(
+            "repos",
+            "invalid_directory",
+            "agent repository source must be a directory, not a symlink",
+        ));
+    }
+    Ok(Some(Bind {
+        source: source
+            .into_os_string()
+            .into_string()
+            .expect("validated UTF-8 repository path"),
+        target: REPOS_TARGET.into(),
+        read_only: false,
+    }))
 }
 
 pub fn encode_settings(value: Value, _: &[String]) -> Result<String, &'static str> {
@@ -341,20 +407,15 @@ pub async fn container() -> io::Result<String> {
     provision().await
 }
 
-pub async fn workspace_source(writable: bool) -> io::Result<String> {
-    let workspace = sandbox_config()?
-        .mounts
-        .into_iter()
-        .find(|mount| mount.target == "/workspace")
-        .filter(|mount| !writable || !mount.read_only)
-        .ok_or_else(|| {
-            invalid(
-                "repository_workspace",
-                "missing_compatible_mount",
-                "this repository operation needs a compatible /workspace bind mount",
-            )
-        })?;
-    let mut mounts = resolve_mounts(vec![workspace]).await?;
+pub async fn repository_source() -> io::Result<String> {
+    let mount = repo_bind()?.ok_or_else(|| {
+        invalid(
+            "repos",
+            "missing_root",
+            "repository storage is not configured for this deployment",
+        )
+    })?;
+    let mut mounts = resolve_mounts(vec![mount]).await?;
     Ok(mounts.remove(0).source)
 }
 
@@ -394,7 +455,9 @@ async fn provision() -> io::Result<String> {
             .into();
     }
 
-    let mounts = resolve_mounts(config.mounts).await?;
+    let mut configured = config.mounts;
+    configured.extend(repo_bind()?);
+    let mounts = resolve_mounts(configured).await?;
     let inspected = docker(&["container", "inspect", &name]).await?;
     if inspected.status.success() {
         let details: Value = serde_json::from_slice(&inspected.stdout)?;
@@ -492,6 +555,30 @@ fn matching_mounts(actual: &Value, expected: &[Bind]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repository_root_and_target_cannot_be_remapped() {
+        for (source, target) in [
+            ("/data", "/elsewhere"),
+            ("/data/repos", "/elsewhere"),
+            ("/data/repos/secondary", "/elsewhere"),
+            ("/data/workspaces/bruce", "/repos"),
+            ("/data/workspaces/bruce", "/repos/nested"),
+        ] {
+            let mount = Bind {
+                source: source.into(),
+                target: target.into(),
+                read_only: true,
+            };
+            assert!(reserved_repo_mount(&mount, Some("/data/repos")));
+        }
+        let mount = Bind {
+            source: "/data/workspaces/bruce".into(),
+            target: "/workspace".into(),
+            read_only: false,
+        };
+        assert!(!reserved_repo_mount(&mount, Some("/data/repos")));
+    }
 
     #[test]
     fn network_accepts_names_and_rejects_namespace_sharing() {

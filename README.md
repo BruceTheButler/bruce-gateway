@@ -82,7 +82,13 @@ mounts change. A local image tag that resolves to a new image ID also triggers
 replacement. Bind-mounted data persists across replacements.
 
 Managed Docker repository operations use the bundled sandbox image tag for
-their offline workers. Checkout and fetch require a writable `/workspace` bind.
+their offline workers. Set `BRUCE_REPOS_ROOT` to an existing writable gateway
+bind mount owned by UID 1000. The gateway creates a directory per agent and
+mounts only that directory at `/repos`. The managed checkout is `/repos/docker`;
+it does not depend on the agent's configurable `/workspace` bind. The checkout
+workers see only the agent's repo directory; the receiver still sees only the
+deployment repository and queue. GitHub MCP operates on remote GitHub resources,
+not local checkouts.
 Mount the installed Big `post-receive` hook reference read-only at
 `/opt/repository/post-receive` in the gateway.
 
