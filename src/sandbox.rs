@@ -170,7 +170,11 @@ fn repo_bind() -> io::Result<Option<Bind>> {
             .bytes()
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, b'-' | b'_'))
     {
-        return Err(invalid("repos", "invalid_agent", "invalid repository agent ID"));
+        return Err(invalid(
+            "repos",
+            "invalid_agent",
+            "invalid repository agent ID",
+        ));
     }
     let source = root.join(agent);
     match fs::DirBuilder::new().mode(0o700).create(&source) {
@@ -405,9 +409,11 @@ pub async fn container() -> io::Result<String> {
 
 pub async fn repository_source() -> io::Result<String> {
     let mount = repo_bind()?.ok_or_else(|| {
-        invalid("repos",
+        invalid(
+            "repos",
             "missing_root",
-            "repository storage is not configured for this deployment",)
+            "repository storage is not configured for this deployment",
+        )
     })?;
     let mut mounts = resolve_mounts(vec![mount]).await?;
     Ok(mounts.remove(0).source)
