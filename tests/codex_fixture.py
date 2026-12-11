@@ -2,6 +2,7 @@
 import itertools
 import json
 import os
+import time
 from pathlib import Path
 import sys
 
@@ -177,6 +178,29 @@ def serve():
                                       "stdout": f"fake stdout: {workdir}\n",
                                       "stderr": "fake stderr\n", "truncated": False}, result
             item = {"id": f"fixture-message-{next(ids)}", "type": "agentMessage", "text": answer}
+            if prompt == "Exercise live progress":
+                item["phase"] = "final_answer"
+                progress = {"id": "progress-empty", "type": "agentMessage",
+                            "text": " ", "phase": "commentary"}
+                for event_item in (
+                    {"id": "reasoning", "type": "reasoning", "content": ["private"]},
+                    progress,
+                ):
+                    message(method="item/completed",
+                            params={"threadId": thread_id, "turnId": turn_id, "item": event_item})
+                for index, text in enumerate((
+                    "Found the relevant Slack event.",
+                    "Verified the update timestamp.",
+                    "Confirmed the final reply uses a separate post.",
+                )):
+                    update = dict(progress, id=f"progress-{index}", text=text)
+                    message(method="item/completed",
+                            params={"threadId": thread_id, "turnId": turn_id, "item": update})
+                    marker = Path(os.environ["FIXTURE_CODEX_LOG"]).with_suffix(f".progress-{index}")
+                    deadline = time.monotonic() + 8
+                    while not marker.exists():
+                        assert time.monotonic() < deadline, "progress did not arrive during the turn"
+                        time.sleep(.02)
             message(method="item/completed",
                     params={"threadId": thread_id, "turnId": turn_id, "item": item})
             message(method="turn/completed", params={"threadId": thread_id,

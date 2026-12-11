@@ -362,6 +362,7 @@ async fn run(
         Ok(_) | Err(std::env::VarError::NotPresent) => {}
         Err(error) => return Err(error.into()),
     }
+    instructions.push_str("\n\nUse user-facing commentary for meaningful progress on longer tasks. Share a concrete finding, blocker, or change of direction when it helps the user follow the work. Skip generic working messages, routine tool narration, and progress updates for quick replies. Send the completed result as the final answer.");
     if operator {
         instructions.push_str(&crate::skills::instructions().await);
     }
@@ -407,6 +408,9 @@ async fn run(
     let mut start_ack = false;
     let mut seen = HashSet::new();
     let mut answer = String::new();
+    let mut progress_post = None;
+    let mut last_progress = String::new();
+    let mut progress_history = String::new();
     let mut sandbox_available = true;
     loop {
         let frame = crate::diagnostics::check("codex", "turn_read", server.read().await)?;
@@ -539,8 +543,55 @@ async fn run(
                 match item["type"].as_str() {
                     Some("agentMessage") if method == Some("item/completed") => {
                         let msg = item["text"].as_str().unwrap_or("").trim();
-                        if !msg.is_empty() {
-                            answer = msg.chars().take(3000).collect();
+                        if msg.is_empty() {
+                            continue;
+                        }
+                        let text: String = msg.chars().take(3000).collect();
+                        match item["phase"].as_str() {
+                            Some("commentary") if text != last_progress => {
+                                if let Ok(turn) = crate::diagnostics::TURN.try_with(|id| *id) {
+                                    // Leave room for a notice if the next update cannot fit.
+                                    const SLACK_TEXT_LIMIT: usize = 40_000;
+                                    const OMITTED: &str = "\n\nFurther progress updates were omitted because of Slack’s message length limit.";
+                                    if progress_history.ends_with(OMITTED) {
+                                        continue;
+                                    }
+                                    let mut history = progress_history.clone();
+                                    if history.chars().count() + 2 + text.chars().count()
+                                        > SLACK_TEXT_LIMIT - OMITTED.chars().count()
+                                    {
+                                        history.push_str(OMITTED);
+                                    } else {
+                                        if !history.is_empty() {
+                                            history.push_str("\n\n");
+                                        }
+                                        history.push_str(&text);
+                                    }
+                                    let result = crate::turns::queue_progress(
+                                        &db.lock().expect("db lock"),
+                                        turn,
+                                        progress_post,
+                                        &history,
+                                    );
+                                    match result {
+                                        Ok(Some(id)) => {
+                                            progress_post.get_or_insert(id);
+                                            last_progress = text;
+                                            progress_history = history;
+                                        }
+                                        Ok(None) => {}
+                                        Err(_) => crate::diagnostics::event(
+                                            "codex",
+                                            "queue_progress",
+                                            "failed",
+                                        ),
+                                    }
+                                }
+                            }
+                            Some("final_answer") | None => {
+                                answer = text;
+                            }
+                            _ => {}
                         }
                     }
                     Some("sleep") => {
