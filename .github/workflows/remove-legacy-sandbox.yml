@@ -1,0 +1,23 @@
+name: Remove legacy sandbox files
+on:
+  push:
+    branches: [remove-legacy-sandbox]
+permissions:
+  contents: write
+jobs:
+  cleanup:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: main
+      - name: Remove retired sandbox build files
+        run: |
+          set -eu
+          if git grep -n -E 'COPY .*sandbox/|--target[ =]sandbox' -- Dockerfile .github; then
+            exit 1
+          fi
+          git rm -- sandbox/entrypoint.py sandbox/package-lock.json sandbox/package.json sandbox/requirements-media.txt sandbox/smoke-media.sh
+          git -c user.name=github-actions -c user.email=41898282+github-actions[bot]@users.noreply.github.com commit -m "Remove retired sandbox build files"
+          git push origin HEAD:refs/heads/main
