@@ -360,6 +360,13 @@ impl Drop for CliConfig {
     }
 }
 
+// OAuth scopes declared by github-mcp-server v2.3.0, using parent scopes
+// where they include narrower grants.
+const GITHUB_MCP_SCOPES: &str = concat!(
+    "repo,delete_repo,admin:org,admin:enterprise,read:user,user:email,",
+    "write:packages,project,gist,notifications,workflow,codespace",
+);
+
 struct Pending {
     child: Child,
     output: Lines<BufReader<ChildStderr>>,
@@ -410,7 +417,7 @@ impl Pending {
                 "github.com",
                 "--web",
                 "--scopes",
-                "workflow",
+                GITHUB_MCP_SCOPES,
                 "--git-protocol",
                 "https",
             ])
