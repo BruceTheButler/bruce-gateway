@@ -1,0 +1,178 @@
+"""Fake Codex app-server: JSON-RPC over stdin/stdout, no network or credentials."""
+import itertools
+import json
+import os
+from pathlib import Path
+import sys
+
+DEFAULT_MODEL = "gpt-6.2-sol"
+NEXT_MODEL = "fixture-alternate"
+TOOL_TURN = "Exercise sandbox workdirs"
+GET_MODEL = "Which model are you using by default?"
+LIST_MODELS = "Which Codex models can I choose from?"
+SET_MODEL = f"Could you use {NEXT_MODEL} as your default for future turns?"
+UNKNOWN_MODEL = "Could you use not-in-the-catalog as your default for future turns?"
+TOOL_CASES = [
+    ({"command": "pwd"}, "/workspace", 0),
+    ({"command": "pwd", "workdir": None}, "/workspace", 0),
+    ({"command": "printf '%s' 'two words'; exit 7", "workdir": "sub dir"},
+     "/workspace/sub dir", 7),
+    ({"command": "pwd", "workdir": "/tmp", "timeout_seconds": 600}, "/tmp", 0),
+    ({"command": "pwd", "timeout_seconds": 0}, "/workspace", 0),
+] + [({"command": f"echo step {i}"}, "/workspace", 0) for i in range(5)]
+
+
+def message(**fields):
+    print(json.dumps(fields), flush=True)
+
+
+def reply(request, **result):
+    message(id=request["id"], result=result)
+
+
+def serve():
+    assert "app-server" in sys.argv[1:], sys.argv
+    assert not any(os.environ.get(key) for key in ("OPENAI_API_KEY", "CODEX_API_KEY")), (
+        "fixture must not receive API credentials"
+    )
+    requests = iter(sys.stdin)
+    threads = {}
+    ids = itertools.count(1)
+    initialized = False
+    catalog_read = False
+
+    def catalog(request):
+        nonlocal catalog_read
+        catalog_read = True
+        reply(request, data=[{"id": name, "model": name} for name in (DEFAULT_MODEL, NEXT_MODEL)],
+              nextCursor=None)
+
+    for line in requests:
+        request = json.loads(line)
+        method = request["method"]
+        params = request.get("params") or {}
+        if method == "initialize":
+            assert params["capabilities"]["experimentalApi"] is True, request
+            reply(request, userAgent="codex-fixture/1", codexHome=os.environ["CODEX_HOME"],
+                  platformFamily="unix", platformOs="linux")
+        elif method == "initialized":
+            initialized = True
+        elif method == "account/read":
+            assert initialized
+            reply(request, account={"type": "chatgpt", "email": "example@example.invalid",
+                                    "planType": "plus"}, requiresOpenaiAuth=True)
+        elif method == "model/list":
+            assert initialized
+            catalog(request)
+        elif method == "config/read":
+            assert initialized
+            reply(request, config={"chatgpt_base_url": "https://chatgpt.com/backend-api/"},
+                  origins={}, layers=None)
+        elif method == "thread/start":
+            assert initialized
+            thread_id = f"fixture-thread-{next(ids)}"
+            threads[thread_id] = params
+            assert params["environments"] == [] and params["ephemeral"] is True, params
+            assert params["sandbox"] == "read-only" and params["approvalPolicy"] == "never", params
+            reply(request, thread={"id": thread_id, "environments": []}, model=params["model"],
+                  modelProvider="openai", approvalPolicy="never",
+                  sandbox={"type": "readOnly", "networkAccess": False})
+        elif method == "turn/start":
+            assert params["environments"] == [] and params["approvalPolicy"] == "never", params
+            assert params["sandboxPolicy"] == {"type": "readOnly", "networkAccess": False}, params
+            thread_id = params["threadId"]
+            turn_id = f"fixture-turn-{next(ids)}"
+            thread = threads[thread_id]
+            model = params.get("model") or thread.get("model")
+            assert model in (DEFAULT_MODEL, NEXT_MODEL), (params, thread)
+            prompt = "\n".join(item["text"] for item in params["input"] if item["type"] == "text")
+            with Path(os.environ["FIXTURE_CODEX_LOG"]).open("a") as log:
+                log.write(json.dumps({"model": model, "prompt": prompt}) + "\n")
+            reply(request, turn={"id": turn_id, "items": [], "status": "inProgress"})
+            if prompt == "Wait for Slack Stop":
+                continue
+            tools = {item["name"]: item for item in thread.get("dynamicTools", [])}
+
+            def call(tool, arguments):
+                assert tool in tools, tools
+                call_id = f"fixture-call-{next(ids)}"
+                message(id=call_id, method="item/tool/call",
+                        params={"threadId": thread_id, "turnId": turn_id,
+                                "callId": call_id, "namespace": None, "tool": tool,
+                                "arguments": arguments})
+                for reply_line in requests:
+                    response = json.loads(reply_line)
+                    if response.get("method") == "model/list":
+                        catalog(response)
+                        continue
+                    assert response["id"] == call_id, response
+                    break
+                else:
+                    raise EOFError(f"gateway did not reply to {tool}")
+                content, = response["result"]["contentItems"]
+                assert content["type"] == "inputText", response
+                return json.loads(content["text"])
+
+            answer = "echo: " + prompt
+            # Identify the user request without conflating it with any injected history.
+            for text in (GET_MODEL, LIST_MODELS, SET_MODEL, UNKNOWN_MODEL, TOOL_TURN,
+                         "Unmentioned public post", "Sibling post", "Private channel",
+                         "private owner context", "First turn with the new model", "Follow up"):
+                if text in prompt:
+                    answer = "echo: " + text
+                    break
+            if "Follow up" in prompt:
+                answer = "echo: Follow up"
+            if prompt == "Could you get my GitHub account connected so you can work with my repos?":
+                result = call("github_sign_in", {})
+                assert result["status"] == "queued", result
+                answer = "I'll start GitHub sign-in here."
+            elif prompt == "How does GitHub device sign-in work?":
+                assert "github_sign_in" not in tools, tools
+                answer = "echo: " + prompt
+            elif GET_MODEL in prompt:
+                result = call("configuration", {"action": "get", "key": "model"})
+                assert result["key"] == "model" and result["value"] == DEFAULT_MODEL, result
+                answer = "current model: " + result["value"]
+            elif LIST_MODELS in prompt:
+                result = call("configuration", {"action": "list"})
+                setting = next(setting for setting in result["settings"] if setting["key"] == "model")
+                values = setting["value_schema"]
+                assert catalog_read and values == {"type": "string", "enum": [DEFAULT_MODEL, NEXT_MODEL]}, result
+                answer = "available models: " + ", ".join(values["enum"])
+            elif SET_MODEL in prompt or UNKNOWN_MODEL in prompt:
+                unknown = UNKNOWN_MODEL in prompt
+                result = call("configuration", {"action": "propose", "key": "model",
+                                                     "value": "not-in-the-catalog" if unknown else NEXT_MODEL})
+                if "error" in result:
+                    if unknown:
+                        assert "exact model ID" in result["error"], result
+                        answer = "model change refused: unknown model"
+                    else:
+                        assert "operator" in result["error"], result
+                        answer = "model change refused: not operator"
+                else:
+                    assert not unknown and catalog_read and result["value"] == NEXT_MODEL, result
+                    assert result["status"].startswith("pending Slack approval"), result
+                    answer = "approval requested: " + NEXT_MODEL
+            elif TOOL_TURN in prompt:
+                schema = tools["sandbox_exec"]["inputSchema"]
+                assert set(schema["properties"]) == {"command", "workdir", "timeout_seconds"}, schema
+                assert schema["properties"]["command"]["type"] == "string", schema
+                assert schema["additionalProperties"] is False, schema
+                for args, workdir, code in TOOL_CASES:
+                    result = call("sandbox_exec", args)
+                    assert result == {"ok": code == 0, "exit_code": code,
+                                      "stdout": f"fake stdout: {workdir}\n",
+                                      "stderr": "fake stderr\n", "truncated": False}, result
+            item = {"id": f"fixture-message-{next(ids)}", "type": "agentMessage", "text": answer}
+            message(method="item/completed",
+                    params={"threadId": thread_id, "turnId": turn_id, "item": item})
+            message(method="turn/completed", params={"threadId": thread_id,
+                    "turn": {"id": turn_id, "items": [], "status": "completed", "error": None}})
+        else:
+            raise AssertionError(f"unexpected Codex request: {request}")
+
+
+if __name__ == "__main__":
+    serve()

@@ -1,0 +1,217 @@
+use crate::Db;
+use rusqlite::{Connection, params};
+use serde_json::{Value, json};
+use std::time::Duration;
+
+const METHOD: &str = "agents.sessions.setStatus";
+
+pub fn init(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS working_sessions(
+            channel TEXT NOT NULL, thread TEXT NOT NULL, confirmed INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY(channel,thread)
+        );",
+    )
+}
+
+fn changes(conn: &Connection) -> rusqlite::Result<Vec<(String, String, bool)>> {
+    let mut statement = conn.prepare(
+        "WITH active AS (
+            SELECT channel,thread FROM inbox WHERE done=0
+            UNION SELECT channel,thread FROM updates WHERE state IN ('queued','running','cancelling')
+            UNION SELECT channel,thread FROM outbox WHERE state IN ('pending','sending')
+            UNION SELECT channel,thread FROM config_approvals WHERE status IN ('authorized','pushing')
+        )
+        SELECT channel,thread,1 FROM active
+        EXCEPT SELECT channel,thread,1 FROM working_sessions WHERE confirmed=1
+        UNION ALL
+        SELECT channel,thread,0 FROM working_sessions
+        EXCEPT SELECT channel,thread,0 FROM active",
+    )?;
+    statement
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+        .collect()
+}
+
+pub fn stop(
+    app: &crate::App,
+    id: &str,
+    channel: &str,
+    thread: &str,
+    user: &str,
+) -> rusqlite::Result<()> {
+    if user.is_empty() || (channel == app.channel && user != app.user) {
+        return Ok(());
+    }
+    let mut conn = app.db.lock().expect("db lock");
+    let tx = conn.transaction()?;
+    // Slack authorizes access to the channel. Only accept stops for sessions
+    // this gateway is tracking, and process each delivery once.
+    let inserted = tx.execute(
+        "INSERT OR IGNORE INTO inbox(id,channel,thread,text,done)
+         SELECT ?1,?2,?3,'',1 FROM working_sessions WHERE channel=?2 AND thread=?3",
+        params![id, channel, thread],
+    )?;
+    if inserted == 1 {
+        let inbox = tx.execute(
+            "UPDATE inbox SET done=1 WHERE channel=?1 AND thread=?2 AND done=0",
+            params![channel, thread],
+        )?;
+        let turns = tx.execute(
+            "UPDATE updates SET state=CASE state WHEN 'running' THEN 'cancelling' ELSE 'cancelled' END
+             WHERE channel=?1 AND thread=?2 AND state IN ('queued','running')",
+            params![channel, thread],
+        )?;
+        if inbox + turns > 0 {
+            tx.execute(
+                "INSERT INTO outbox(channel,thread,text) VALUES (?1,?2,'Stopped the requested work.')",
+                params![channel, thread],
+            )?;
+        }
+    }
+    tx.commit()
+}
+
+pub async fn run(db: Db, token: String) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(3))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()?;
+    let api = match std::env::var("BRUCE_TEST_SLACK_PORT") {
+        Ok(port) => format!("http://127.0.0.1:{}/api", port.parse::<u16>()?),
+        Err(_) => "https://slack.com/api".into(),
+    };
+
+    loop {
+        let pending = changes(&db.lock().expect("db lock"))?;
+        let mut delay = Duration::from_millis(200);
+        for (channel, thread, active) in pending {
+            if active {
+                // Record intent so a restart can clear an ambiguous Slack write.
+                db.lock().expect("db lock").execute(
+                    "INSERT OR IGNORE INTO working_sessions(channel,thread) VALUES (?1,?2)",
+                    params![channel, thread],
+                )?;
+            }
+            let status = if active { "processing" } else { "active" };
+            let response = client
+                .post(format!("{api}/{METHOD}"))
+                .bearer_auth(&token)
+                .json(&json!({"channel_id":channel,"thread_ts":thread,"status":status}))
+                .send()
+                .await;
+            let context = format!("{METHOD} channel={channel} thread_ts={thread} status={status}");
+            let response = match response {
+                Ok(response) => response,
+                Err(error) => {
+                    eprintln!(
+                        "{context} result=request_failed error={}",
+                        error.without_url()
+                    );
+                    delay = Duration::from_secs(5);
+                    continue;
+                }
+            };
+            let http_status = response.status();
+            let request_id = response
+                .headers()
+                .get("x-slack-req-id")
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or("unknown");
+            let context = format!(
+                "{context} http_status={} slack_request_id={request_id}",
+                http_status.as_u16()
+            );
+            if http_status.as_u16() == 429 {
+                delay = Duration::from_secs(
+                    response
+                        .headers()
+                        .get("retry-after")
+                        .and_then(|value| value.to_str().ok())
+                        .and_then(|value| value.parse().ok())
+                        .unwrap_or(5),
+                );
+                eprintln!(
+                    "{context} result=rate_limited retry_after_seconds={}",
+                    delay.as_secs()
+                );
+                break;
+            }
+            let body = match response.json::<Value>().await {
+                Ok(body) => body,
+                Err(error) => {
+                    eprintln!(
+                        "{context} result=response_failed error={}",
+                        error.without_url()
+                    );
+                    delay = Duration::from_secs(5);
+                    continue;
+                }
+            };
+            let error = body["error"].as_str();
+            let already_cleared =
+                !active && matches!(error, Some("channel_not_found" | "thread_not_found"));
+            if !(http_status.is_success() && body["ok"] == true || already_cleared) {
+                eprintln!(
+                    "{context} result=rejected slack_error={:?}",
+                    error.unwrap_or("invalid Slack response")
+                );
+                delay = Duration::from_secs(5);
+                continue;
+            }
+
+            if body["warning"] == "missing_agent_session_stopped_event_subscription" {
+                eprintln!("{context} warning=missing_agent_session_stopped_event_subscription");
+            }
+            if already_cleared {
+                eprintln!("{context} result=already_cleared slack_error={error:?}");
+            } else {
+                eprintln!("{context} result=accepted");
+            }
+            let sql = if active {
+                "UPDATE working_sessions SET confirmed=1 WHERE channel=?1 AND thread=?2"
+            } else {
+                "DELETE FROM working_sessions WHERE channel=?1 AND thread=?2"
+            };
+            db.lock()
+                .expect("db lock")
+                .execute(sql, params![channel, thread])?;
+        }
+        tokio::time::sleep(delay).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn session_stays_until_all_work_in_the_thread_finishes() {
+        let db = Connection::open_in_memory().unwrap();
+        crate::init(&db).unwrap();
+        db.execute_batch(
+            "INSERT INTO inbox(id,channel,thread,text) VALUES ('event','D1','1.0','request');
+             INSERT INTO updates(channel,thread,request,state) VALUES
+                 ('D1','1.0','request','running'), ('C1','1.0','other request','queued');",
+        )
+        .unwrap();
+
+        let dm = ("D1".into(), "1.0".into(), true);
+        let channel = ("C1".into(), "1.0".into(), true);
+        assert_eq!(changes(&db).unwrap(), vec![channel.clone(), dm]);
+        db.execute_batch(
+            "INSERT INTO working_sessions VALUES ('D1','1.0',1);
+             UPDATE inbox SET done=1;
+             UPDATE updates SET state='answered' WHERE channel='D1';
+             INSERT INTO outbox(channel,thread,text,state) VALUES ('D1','1.0','answer','sending');",
+        )
+        .unwrap();
+        assert_eq!(changes(&db).unwrap(), vec![channel.clone()]);
+
+        db.execute("UPDATE outbox SET state='sent'", []).unwrap();
+        assert_eq!(
+            changes(&db).unwrap(),
+            vec![channel, ("D1".into(), "1.0".into(), false)]
+        );
+    }
+}

@@ -1,0 +1,214 @@
+use rusqlite::{Connection, OptionalExtension, params};
+use serde_json::json;
+
+pub fn init(c: &Connection) -> rusqlite::Result<()> {
+    c.execute_batch("BEGIN IMMEDIATE;
+CREATE TABLE IF NOT EXISTS updates(id INTEGER PRIMARY KEY AUTOINCREMENT, channel TEXT NOT NULL, thread TEXT NOT NULL, request TEXT NOT NULL, state TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS updates_thread_state ON updates(channel,thread,state);
+CREATE TABLE IF NOT EXISTS update_senders(id INTEGER PRIMARY KEY REFERENCES updates(id), sender TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS turn_replies(id INTEGER PRIMARY KEY, answer TEXT NOT NULL);
+INSERT INTO outbox(channel,thread,text) SELECT channel,thread,'The previous turn was interrupted; its result is unknown. Check the workspace before retrying.' FROM updates WHERE state='running';
+UPDATE updates SET state='cancelled' WHERE state='cancelling';
+UPDATE updates SET state='interrupted' WHERE state IN ('running','building','approved','deploying','staged');
+COMMIT;")
+}
+
+pub fn enqueue(
+    c: &Connection,
+    channel: &str,
+    thread: &str,
+    task: &str,
+    sender: Option<&str>,
+) -> rusqlite::Result<Option<String>> {
+    if task.trim().is_empty() || task.len() > 4000 {
+        return Ok(Some("Send a message of 1 to 4,000 bytes.".into()));
+    }
+    c.execute(
+        "INSERT INTO updates(channel,thread,request,state) VALUES (?1,?2,?3,'queued')",
+        params![channel, thread, task],
+    )?;
+    if let Some(sender) = sender {
+        c.execute(
+            "INSERT INTO update_senders(id,sender) VALUES (?1,?2)",
+            params![c.last_insert_rowid(), sender],
+        )?;
+    }
+    Ok(None)
+}
+
+type Job = (i64, String, String, String, Option<String>);
+
+fn claim(c: &mut Connection) -> rusqlite::Result<Option<Job>> {
+    let tx = c.transaction()?;
+    let row = tx.query_row(
+                "SELECT id,channel,thread,request,(SELECT sender FROM update_senders WHERE id=queued.id) FROM updates AS queued WHERE state='queued' AND NOT EXISTS (SELECT 1 FROM updates AS active WHERE active.channel=queued.channel AND active.thread=queued.thread AND active.state='running') ORDER BY id LIMIT 1",
+                [], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?, r.get::<_, Option<String>>(4)?)),
+            ).optional()?;
+    if let Some((id, ..)) = &row {
+        tx.execute("UPDATE updates SET state='running' WHERE id=?1", [id])?;
+    }
+    tx.commit()?;
+    Ok(row)
+}
+
+pub async fn run(
+    db: super::Db,
+    owner: String,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    tokio::try_join!(
+        worker(db.clone(), &owner),
+        worker(db.clone(), &owner),
+        worker(db.clone(), &owner),
+        worker(db, &owner),
+    )?;
+    Ok(())
+}
+
+async fn worker(
+    db: super::Db,
+    owner: &str,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    loop {
+        let job = claim(&mut db.lock().expect("db lock"))?;
+        if let Some((id, channel, thread, task, sender)) = job {
+            let (history, model_name) = {
+                let c = db.lock().expect("db lock");
+                let mut statement = c.prepare("SELECT request,answer FROM (SELECT u.id,u.request,COALESCE(t.answer, CASE u.state WHEN 'interrupted' THEN 'Turn interrupted; workspace changes may be partial. Inspect existing work before retrying.' ELSE 'Turn failed; workspace changes may be partial. Inspect existing work before retrying.' END) AS answer FROM updates u LEFT JOIN turn_replies t USING(id) WHERE u.channel=?1 AND u.thread=?2 AND u.id<?3 AND (t.answer IS NOT NULL OR u.state IN ('failed','interrupted')) ORDER BY u.id DESC LIMIT 6) ORDER BY id")?;
+                let history = statement
+                    .query_map(params![channel, thread, id], |r| {
+                        Ok([
+                            json!({"role":"user","content":r.get::<_,String>(0)?}),
+                            json!({"role":"assistant","content":r.get::<_,String>(1)?}),
+                        ])
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()?
+                    .into_iter()
+                    .flatten()
+                    .collect::<Vec<_>>();
+                (history, crate::model::selected(&c)?)
+            };
+            let cancelled = async {
+                loop {
+                    let running = db.lock().expect("db lock").query_row(
+                        "SELECT state='running' FROM updates WHERE id=?1",
+                        [id],
+                        |r| r.get::<_, bool>(0),
+                    )?;
+                    if !running {
+                        return Ok::<_, rusqlite::Error>(());
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                }
+            };
+            let started = std::time::Instant::now();
+            let reply = tokio::select! {
+                biased;
+                result = cancelled => {
+                    result?;
+                    None
+                }
+                reply = crate::diagnostics::TURN.scope(id, crate::codex::turn(
+                    &model_name,
+                    &task,
+                    history,
+                    db.clone(),
+                    sender.as_deref() == Some(owner),
+                    (&channel, &thread),
+                )) => Some(reply),
+            };
+            let mut c = db.lock().expect("db lock");
+            let tx = c.transaction()?;
+            // A stop may commit just before the turn produces a result.
+            if tx.execute(
+                "UPDATE updates SET state='cancelled' WHERE id=?1 AND state='cancelling'",
+                [id],
+            )? == 1
+            {
+                tx.commit()?;
+                continue;
+            }
+            let reply = reply.expect("cancelled turn must be marked cancelling");
+            let (state, body) = match &reply {
+                Ok(answer) => ("answered", answer.as_str()),
+                Err(_) => {
+                    eprintln!(
+                        "component=turn outcome=failed turn={id} elapsed_ms={}",
+                        crate::diagnostics::elapsed(started)
+                    );
+                    (
+                        "failed",
+                        "The turn failed or its result is unknown. Check before retrying any action.",
+                    )
+                }
+            };
+            tx.execute(
+                "UPDATE updates SET state=?1 WHERE id=?2 AND state='running'",
+                params![state, id],
+            )?;
+            if state == "answered" {
+                tx.execute(
+                    "INSERT INTO turn_replies(id,answer) VALUES (?1,?2)",
+                    params![id, body],
+                )?;
+            }
+            let body = if state == "failed" {
+                format!("{body} (Turn {id}.)")
+            } else {
+                body.to_owned()
+            };
+            tx.execute(
+                "INSERT INTO outbox(channel,thread,text) VALUES (?1,?2,?3)",
+                params![channel, thread, body],
+            )?;
+            tx.commit()?;
+        } else {
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn claims_other_threads_while_preserving_order_in_each_thread() {
+        let mut db = Connection::open_in_memory().unwrap();
+        crate::init(&db).unwrap();
+        enqueue(&db, "C1", "t1", "first", None).unwrap();
+        enqueue(&db, "C1", "t1", "second", None).unwrap();
+        enqueue(&db, "C1", "t2", "independent", None).unwrap();
+        assert_eq!(claim(&mut db).unwrap().unwrap().3, "first");
+        assert_eq!(claim(&mut db).unwrap().unwrap().3, "independent");
+        assert!(claim(&mut db).unwrap().is_none());
+        db.execute("UPDATE updates SET state='answered' WHERE id=1", [])
+            .unwrap();
+        assert_eq!(claim(&mut db).unwrap().unwrap().3, "second");
+    }
+
+    #[test]
+    fn restart_never_replays_shell_work_or_old_releases() {
+        let db = Connection::open_in_memory().unwrap();
+        crate::init(&db).unwrap();
+        db.execute_batch(
+            "INSERT INTO updates(channel,thread,request,state) VALUES
+            ('C1','t1','shell action','running'),
+            ('C1','t2','legacy deploy','approved'),
+            ('C1','t3','fresh turn','queued');",
+        )
+        .unwrap();
+        crate::init(&db).unwrap();
+        crate::init(&db).unwrap();
+        let count = |sql| db.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap();
+        assert_eq!(
+            count("SELECT count(*) FROM updates WHERE state='interrupted'"),
+            2
+        );
+        assert_eq!(
+            count("SELECT count(*) FROM updates WHERE state='queued'"),
+            1
+        );
+        assert_eq!(count("SELECT count(*) FROM outbox WHERE thread='t1'"), 1);
+    }
+}

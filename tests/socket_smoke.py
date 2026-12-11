@@ -1,0 +1,389 @@
+"""Exercise native Socket Mode, Codex App Server turns and sandbox exec through local fixtures."""
+import base64
+import hashlib
+import http.server
+import json
+import os
+from pathlib import Path
+import queue
+import socket
+import sqlite3
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.request
+
+from codex_fixture import (
+    DEFAULT_MODEL, NEXT_MODEL, TOOL_TURN, TOOL_CASES,
+    GET_MODEL, LIST_MODELS, SET_MODEL, UNKNOWN_MODEL,
+)
+
+
+def install_fake_docker(gateway_cwd):
+    path = gateway_cwd / "docker"
+    path.write_text(f"#!{sys.executable}\n" + """
+import json
+import os
+from pathlib import Path
+import sys
+
+# Never evaluate the model command or call Docker. Record argv as received.
+args = sys.argv[1:]
+assert "bruce-gateway-sandbox-adrian" in args, args
+with Path(os.environ["FIXTURE_DOCKER_LOG"]).open("a") as log:
+    log.write(json.dumps({"argv": args, "cwd": os.getcwd(),
+                          "context": os.environ.get("DOCKER_CONTEXT")}) + "\\n")
+workdir = args[args.index("--workdir") + 1]
+print(f"fake stdout: {workdir}")
+print("fake stderr", file=sys.stderr)
+sys.exit(7 if args[-1].endswith("exit 7") else 0)
+""")
+    path.chmod(0o700)
+
+
+sent = queue.Queue()
+working_statuses = queue.Queue()
+finish_first_reply = threading.Event()
+frames = queue.Queue()
+acks = queue.Queue()
+connections = queue.Queue()
+
+
+class Fixture(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def do_GET(self):
+        key = self.headers["Sec-WebSocket-Key"]
+        accept = base64.b64encode(hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()).decode()
+        self.send_response(101)
+        self.send_header("Upgrade", "websocket")
+        self.send_header("Connection", "Upgrade")
+        self.send_header("Sec-WebSocket-Accept", accept)
+        self.end_headers()
+        self.close_connection = True
+        connections.put(True)
+        while True:
+            raw = frames.get(timeout=20)
+            if raw is None:
+                return
+            body = json.dumps(raw).encode()
+            self.wfile.write(bytes([0x81, 126]) + struct.pack("!H", len(body)) + body
+                             if len(body) > 125 else bytes([0x81, len(body)]) + body)
+            self.wfile.flush()
+            if raw["type"] == "disconnect":
+                return
+            head = self.rfile.read(2)
+            assert head[0] == 0x81 and head[1] & 128
+            mask = self.rfile.read(4)
+            encoded = self.rfile.read(head[1] & 127)
+            reply = bytes(b ^ mask[i % 4] for i, b in enumerate(encoded))
+            acks.put(json.loads(reply)["envelope_id"])
+
+    def do_POST(self):
+        if self.path == "/api/apps.connections.open":
+            assert self.headers["Authorization"] == "Bearer xapp-mock"
+            self.reply({"ok": True, "url": f"ws://127.0.0.1:{self.server.server_port}/socket"})
+            return
+        data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        if self.path == "/api/agents.sessions.setStatus":
+            assert self.headers["Authorization"] == "Bearer fake"
+            if (data["channel_id"], data["thread_ts"]) in (("C1", "1.0"), ("D1", "14.0")):
+                working_statuses.put(data)
+            self.reply({"ok": True})
+            return
+        assert self.path in ("/api/chat.postMessage", "/api/chat.update"), self.path
+        assert self.headers["Authorization"] == "Bearer fake"
+        sent.put(data)
+        if data["text"] == "echo: Unmentioned public post":
+            assert finish_first_reply.wait(timeout=8), "test did not release reply"
+        self.reply({"ok": True, "ts": "10.1"})
+
+    def reply(self, result):
+        body = json.dumps(result).encode()
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.close_connection = True
+        self.wfile.write(body)
+
+
+with tempfile.TemporaryDirectory() as tmp:
+    state = Path(tmp)
+    db = str(state / "state.sqlite")
+    codex_log = state / "codex.jsonl"
+    codex_home = state / "codex-home"
+    codex_home.mkdir()
+    fake_codex = Path(__file__).with_name("codex_fixture.py").resolve()
+    executable = state / "codex"
+    executable.write_text(f"#!{sys.executable}\n"
+                          "import os, sys\n"
+                          "assert set(os.environ) <= {'HOME', 'PATH', 'CODEX_HOME', 'LC_CTYPE'}\n"
+                          "assert os.getcwd() == '/tmp'\n"
+                          "assert sys.argv[-3:] == ['app-server', '--listen', 'stdio://']\n"
+                          "assert 'forced_login_method=\"chatgpt\"' in sys.argv\n"
+                          "assert all(flag in sys.argv for flag in ('shell_tool', 'unified_exec', 'hooks'))\n"
+                          f"os.environ['FIXTURE_CODEX_LOG'] = {str(codex_log)!r}\n"
+                          + fake_codex.read_text())
+    executable.chmod(0o700)
+    docker_log = state / "docker.jsonl"
+    gateway_cwd = state / "gateway"
+    gateway_cwd.mkdir()
+    install_fake_docker(gateway_cwd)
+    fake_gh = gateway_cwd / "gh"
+    fake_gh.write_text(f"#!{sys.executable}\n" + """
+import os
+import sys
+import time
+
+assert sys.argv[1:] == [
+    "auth", "login", "--hostname", "github.com", "--web",
+    "--git-protocol", "https",
+]
+assert "GH_TOKEN" not in os.environ and "GITHUB_TOKEN" not in os.environ
+print("! First copy your one-time code: ABCD-1234", file=sys.stderr, flush=True)
+time.sleep(30)
+""")
+    fake_gh.chmod(0o700)
+    binary = Path(sys.argv[1]).resolve()
+    fixture = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Fixture)
+    threading.Thread(target=fixture.serve_forever, daemon=True).start()
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    base = f"http://127.0.0.1:{port}"
+    env = dict(os.environ, SLACK_APP_TOKEN="xapp-mock", SLACK_BOT_TOKEN="fake",
+               BRUCE_TEST_SOCKET_PORT=str(fixture.server_port),
+               SLACK_TEAM_ID="T1", SLACK_USER_ID="U1", SLACK_CHANNEL_ID="D1",
+               BRUCE_GITHUB_STATE_DIR=str(state),
+               BRUCE_DB=db, BRUCE_BIND=f"127.0.0.1:{port}",
+               NO_PROXY="127.0.0.1", no_proxy="127.0.0.1",
+               BRUCE_TEST_SLACK_PORT=str(fixture.server_port),
+               BRUCE_TEST_CODEX_PATH=str(executable), BRUCE_TEST_CODEX_HOME=str(codex_home),
+               BRUCE_TEST_DOCKER_PATH=str(gateway_cwd),
+               PATH=str(gateway_cwd), FIXTURE_DOCKER_LOG=str(docker_log),
+               DOCKER_CONTEXT="fixture-must-not-leak")
+    for key in ("OPENAI_API_KEY", "CODEX_API_KEY", "BRUCE_OPENAI_KEY_FILE", "BRUCE_OPENAI_URL"):
+        env.pop(key, None)
+    http = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+    def frame(id_, channel, kind, ts, text, user="U2", **event):
+        return {"envelope_id": "socket-" + id_, "type": "events_api",
+            "payload": {"type": "event_callback", "team_id": "T1", "event_id": id_,
+                     "event": {"type": "message", "channel": channel, "channel_type": kind,
+                               "ts": ts, "text": text, "user": user, **event}}}
+
+    def send(f, ignored=False):
+        frames.put(f)
+        assert acks.get(timeout=8) == f["envelope_id"]
+        with sqlite3.connect(db) as conn:
+            assert bool(conn.execute("SELECT 1 FROM inbox WHERE id=?", (f["payload"]["event_id"],)).fetchone()) != ignored
+
+    seen = 0
+
+    def result(channel, thread, text, history=(), *, model=DEFAULT_MODEL, answer=None):
+        reply = sent.get(timeout=8)
+        assert (reply["channel"], reply["thread_ts"], reply["text"]) == (
+            channel, thread, answer if answer is not None else "echo: " + text), reply
+        assert codex_log.exists(), "gateway did not launch the Codex fixture"
+        calls = [json.loads(line) for line in codex_log.read_text().splitlines()]
+        assert len(calls) == seen + 1, calls
+        call = calls[-1]
+        assert call["model"] == model, call
+        assert text in call["prompt"], call
+        if history:
+            positions = [call["prompt"].index(part) for part in [*history, text]]
+            assert positions == sorted(set(positions)), call
+        for other in ("Unmentioned public post", "Sibling post", "Private channel",
+                      "private owner context"):
+            if other not in history and other != text:
+                assert other not in call["prompt"], call
+        return len(calls)
+
+    def saved_model():
+        with sqlite3.connect(db) as conn:
+            return conn.execute("SELECT value FROM settings WHERE key='model'").fetchone()
+
+    for restarted in (False, True):
+        proc = subprocess.Popen([binary], env=env, cwd=gateway_cwd)
+        try:
+            for _ in range(100):
+                try:
+                    with http.open(base + "/healthz", timeout=.5):
+                        break
+                except OSError:
+                    assert proc.poll() is None
+                    time.sleep(.03)
+            else:
+                raise AssertionError("gateway not healthy")
+            assert connections.get(timeout=8)
+            if not restarted:
+                f = frame("a", "C1", "channel", "1.0", "Unmentioned public post")
+                send(f)
+                seen = result("C1", "1.0", "Unmentioned public post")
+                session = {"channel_id": "C1", "thread_ts": "1.0"}
+                assert working_statuses.get(timeout=8) == dict(session, status="processing")
+                assert working_statuses.empty()
+                finish_first_reply.set()
+                assert working_statuses.get(timeout=8) == dict(session, status="active")
+                frames.put({"type": "disconnect"})
+                assert connections.get(timeout=8)
+                send(f)
+                send(frame("b", "C1", "channel", "2.0", "Sibling post"))
+                seen = result("C1", "2.0", "Sibling post")
+                send(frame("c", "G1", "group", "1.0", "Private channel"))
+                seen = result("G1", "1.0", "Private channel")
+                send(frame("d", "C1", "channel", "3.0", "bot", bot_id="B1"), ignored=True)
+                send(frame("e", "D2", "im", "4.0", "wrong DM"), ignored=True)
+                wrong_team = frame("f", "C1", "channel", "5.0", "wrong team")
+                wrong_team["payload"]["team_id"] = "T2"
+                send(wrong_team, ignored=True)
+                send(frame("g", "D1", "im", "1.0", "private owner context", user="U1"))
+                seen = result("D1", "1.0", "private owner context")
+                question = "How does GitHub device sign-in work?"
+                send(frame("github-question", "C1", "channel", "16.0", question))
+                seen = result("C1", "16.0", question)
+                phrase = "Could you get my GitHub account connected so you can work with my repos?"
+                send(frame("github-login", "D1", "im", "17.0", phrase, user="U1"))
+                github_reply = sent.get(timeout=8)
+                assert github_reply["channel"] == "D1" and github_reply["thread_ts"] == "17.0"
+                assert github_reply["text"].startswith("Which GitHub username should I use?")
+                seen = result("D1", "17.0", phrase, answer="I'll start GitHub sign-in here.")
+                send(frame("github-username", "D1", "im", "17.3", "BruceTheButler",
+                           user="U1", thread_ts="17.0"))
+                github_card = sent.get(timeout=8)
+                assert github_card["thread_ts"] == "17.0"
+                assert github_card["text"].startswith("Approval requested: change GitHub username")
+                github_approval = github_card["blocks"][1]["elements"][0]["value"]
+                # Slack can only click the card once its receipt has been saved.
+                for _ in range(100):
+                    with sqlite3.connect(db) as conn:
+                        receipt = conn.execute(
+                            "SELECT o.receipt FROM config_approvals a JOIN outbox o "
+                            "ON o.id=a.outbox_id WHERE a.id=?", (github_approval,)
+                        ).fetchone()[0]
+                    if receipt:
+                        break
+                    time.sleep(.02)
+                else:
+                    raise AssertionError("GitHub approval receipt was not saved")
+                frames.put({"type": "interactive", "envelope_id": "github-approve", "payload": {
+                    "type": "block_actions", "team": {"id": "T1"}, "user": {"id": "U1"},
+                    "channel": {"id": "D1"}, "message": {"thread_ts": "17.0", "ts": receipt},
+                    "actions": [{"action_id": "bruce_approve", "value": github_approval}]}})
+                assert acks.get(timeout=8) == "github-approve"
+                assert sent.get(timeout=8)["text"].startswith("Approved. The GitHub username")
+                resumed = sent.get(timeout=8)
+                assert resumed["thread_ts"] == "17.0"
+                assert "ABCD-1234" in resumed["text"]
+                assert "brucethebutler" in resumed["text"].lower()
+                assert resumed["blocks"][1]["elements"][0]["url"] == "https://github.com/login/device"
+                send(frame("github-disconnect", "D1", "im", "17.4", "github disconnect",
+                           user="U1", thread_ts="17.0"))
+                assert sent.get(timeout=8)["text"] == "GitHub disconnected from Bruce."
+                send(frame("get", "D1", "im", "8.0", GET_MODEL, user="U1"))
+                seen = result("D1", "8.0", GET_MODEL, answer="current model: " + DEFAULT_MODEL)
+                send(frame("list", "D1", "im", "9.0", LIST_MODELS, user="U1"))
+                seen = result("D1", "9.0", LIST_MODELS,
+                              answer=f"available models: {DEFAULT_MODEL}, {NEXT_MODEL}")
+                send(frame("deny", "C1", "channel", "10.0", SET_MODEL))
+                seen = result("C1", "10.0", SET_MODEL, answer="model change refused: not operator")
+                assert saved_model() is None
+                send(frame("unknown", "D1", "im", "11.0", UNKNOWN_MODEL, user="U1"))
+                seen = result("D1", "11.0", UNKNOWN_MODEL, answer="model change refused: unknown model")
+                assert saved_model() is None
+                send(frame("set", "D1", "im", "12.0", SET_MODEL, user="U1"))
+                card = sent.get(timeout=8)
+                assert card["channel"] == "D1" and card["thread_ts"] == "12.0", card
+                buttons = card["blocks"][1]["elements"]
+                assert [b["action_id"] for b in buttons] == ["bruce_approve", "bruce_deny"]
+                approval_id = buttons[0]["value"]
+                seen = result("D1", "12.0", SET_MODEL, answer="approval requested: " + NEXT_MODEL)
+                assert saved_model() is None
+
+                def click(user, uid, action="bruce_approve", thread="12.0"):
+                    frames.put({"type":"interactive", "envelope_id":uid, "payload":{
+                        "type":"block_actions", "team":{"id":"T1"}, "user":{"id":user},
+                        "channel":{"id":"D1"}, "message":{"thread_ts":thread,"ts":"10.1"},
+                        "actions":[{"action_id":action,"value":approval_id}]}})
+                    assert acks.get(timeout=8) == uid
+
+                def check_update(result_text):
+                    update = sent.get(timeout=8)
+                    assert update == {"channel": "D1", "ts": "10.1", "blocks": [],
+                                      "mrkdwn": False, "text": result_text + "\n\n" +
+                                      card["text"].removeprefix("Approval requested: ")}, update
+
+                click("U1", "owner-deny", "bruce_deny")
+                check_update(f"Denied approval {approval_id}. No change was applied.")
+                assert saved_model() is None
+
+                send(frame("set-again", "D1", "im", "16.0", SET_MODEL, user="U1"))
+                card = sent.get(timeout=8)
+                assert card["channel"] == "D1" and card["thread_ts"] == "16.0", card
+                approval_id = card["blocks"][1]["elements"][0]["value"]
+                seen = result("D1", "16.0", SET_MODEL, answer="approval requested: " + NEXT_MODEL)
+
+                click("U2", "guest-click", thread="16.0")
+                assert saved_model() is None
+                click("U1", "owner-click", thread="16.0")
+                check_update("Approved. The default model is now " + NEXT_MODEL + ".")
+                click("U1", "owner-replayed-click", thread="16.0")
+                assert saved_model() == (NEXT_MODEL,)
+                send(frame("next", "C1", "channel", "13.0", "First turn with the new model"))
+                seen = result("C1", "13.0", "First turn with the new model", model=NEXT_MODEL)
+
+                send(frame("wait", "D1", "im", "14.0", "Wait for Slack Stop", user="U1"))
+                session = {"channel_id": "D1", "thread_ts": "14.0"}
+                assert working_statuses.get(timeout=8) == dict(session, status="processing")
+                deadline = time.monotonic() + 8
+                while "Wait for Slack Stop" not in codex_log.read_text():
+                    assert time.monotonic() < deadline, "Codex did not start"
+                    time.sleep(.03)
+                seen += 1
+                send(frame("queued", "D1", "im", "15.0", "Skip this request",
+                           user="U1", thread_ts="14.0"))
+                stop = frame("stop", "D1", "im", "16.0", "", user="U1")
+                stop["payload"]["event"] = {
+                    "type": "agent_session_stopped", "channel": "D1",
+                    "thread_ts": "14.0", "event_ts": "16.0",
+                    "user": "U1", "streaming_message_ts": [],
+                }
+                send(stop)
+                stopped = sent.get(timeout=8)
+                assert (stopped["thread_ts"], stopped["text"]) == ("14.0", "Stopped the requested work.")
+                assert working_statuses.get(timeout=8) == dict(session, status="active")
+                send(stop)
+                assert sent.empty()
+                with sqlite3.connect(db) as conn:
+                    states = conn.execute("SELECT state FROM updates WHERE channel='D1' AND thread='14.0'").fetchall()
+                    assert states and all(state == "cancelled" for (state,) in states), states
+            else:
+                assert saved_model() == (NEXT_MODEL,)
+                send(frame("h", "C1", "channel", "6.0", "Follow up", thread_ts="1.0"))
+                seen = result("C1", "1.0", "Follow up",
+                       ["Unmentioned public post", "echo: Unmentioned public post"], model=NEXT_MODEL)
+                assert not docker_log.exists(), "plain model turns must not run Docker"
+                send(frame("i", "C1", "channel", "7.0", TOOL_TURN, user="U1"))
+                seen = result("C1", "7.0", TOOL_TURN, model=NEXT_MODEL)
+                invocations = [json.loads(line) for line in docker_log.read_text().splitlines()]
+                assert invocations == [
+                    {"argv": [
+                        "--host", "unix:///var/run/docker.sock", "exec", "--user", "1000:1000",
+                        "--workdir", workdir, "bruce-gateway-sandbox-adrian",
+                        *(["/usr/bin/timeout", "--kill-after=5s", f"{args.get('timeout_seconds', 120)}s"]
+                          if args.get("timeout_seconds", 120) else []),
+                        "/bin/sh", "-c", args["command"],
+                    ], "cwd": str(gateway_cwd.resolve()), "context": None}
+                    for args, workdir, _ in TOOL_CASES
+                ], invocations
+        finally:
+            frames.put(None)
+            proc.terminate()
+            proc.wait(timeout=5)
+    fixture.shutdown()
+
+print("PASS: native Socket Mode ack and reconnect, public/private messages, redelivery, thread isolation, restart, Agent Sessions Stop, Codex turns, owner-only model configuration and fake Docker exec")
