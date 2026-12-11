@@ -497,6 +497,11 @@ async fn run(
                             answer = msg.chars().take(3000).collect();
                         }
                     }
+                    Some("sleep") => {
+                        if method == Some("item/started") {
+                            crate::diagnostics::event("codex", "sleep", "started");
+                        }
+                    }
                     Some(
                         "agentMessage" | "userMessage" | "reasoning" | "dynamicToolCall"
                         | "contextCompaction",
@@ -512,6 +517,12 @@ async fn run(
                             Some("plan") => "plan",
                             Some("webSearch") => "web_search",
                             Some("hookPrompt") => "hook_prompt",
+                            Some("imageView") => "image_view",
+                            Some("imageGeneration") => "image_generation",
+                            Some("enteredReviewMode") => "entered_review_mode",
+                            Some("exitedReviewMode") => "exited_review_mode",
+                            None if item.get("type").is_none() => "missing_item_type",
+                            None => "invalid_item_type",
                             Some("collabAgentToolCall" | "subAgentActivity") => "subagent",
                             _ => "unknown",
                         };

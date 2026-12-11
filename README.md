@@ -38,3 +38,11 @@ The worker uses it to verify the installed hook before a receive. The queue
 is mounted at its host path when the installed hook runs in a worker.
 `BRUCE_REPOSITORY_GIT_EMAIL` optionally sets the Git identity for new
 managed workspace checkouts.
+
+## Codex activity diagnostics
+
+The gateway accepts Codex timer notifications and logs timer starts as
+`stage=sleep outcome=started`. Rejected item notifications log
+`outcome=blocked_native_activity` with the gateway turn number and a stage
+identifying the known protocol item, an unknown item, or a missing or invalid
+type. These diagnostics exclude item payloads.
