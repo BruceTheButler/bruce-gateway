@@ -1,0 +1,260 @@
+use rusqlite::{Connection, OptionalExtension};
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+pub const DEFAULT_MODEL: &str = "gpt-6.2-sol";
+
+struct Setting {
+    key: &'static str,
+    label: &'static str,
+    description: &'static str,
+    value_schema: fn(&[String]) -> Value,
+    default_raw: &'static str,
+    // Each setting owns its storage codec and validation. New settings can
+    // encode typed values as JSON text without changing the approval workflow.
+    decode: fn(String) -> serde_json::Result<Value>,
+    encode: fn(Value, &[String]) -> Result<String, &'static str>,
+}
+
+const MODEL: Setting = Setting {
+    key: "model",
+    label: "default model",
+    description: "Codex model used for future turns after Slack approval.",
+    value_schema: |models| json!({"type":"string","enum":models}),
+    default_raw: DEFAULT_MODEL,
+    // Keep legacy SQLite rows as bare model IDs, not JSON strings.
+    decode: |raw| Ok(Value::String(raw)),
+    encode: |value, models| match value {
+        Value::String(name) if models.contains(&name) => Ok(name),
+        _ => Err("choose an exact model ID from the authenticated Codex model catalog"),
+    },
+};
+
+const MCP_SERVERS: Setting = Setting {
+    key: "mcp_servers",
+    label: "MCP server settings",
+    description: "Overrides for deployed MCP connectors. Omit fields to use deployment defaults. An empty object resets all overrides.",
+    value_schema: crate::mcp::settings_schema,
+    default_raw: "{}",
+    decode: |raw| serde_json::from_str(&raw),
+    encode: crate::mcp::encode_options,
+};
+
+const GITHUB_USERNAME: Setting = Setting {
+    key: "github_username",
+    label: "GitHub username",
+    description: "GitHub account Bruce should use for device sign-in.",
+    value_schema: |_| {
+        json!({"type":["string","null"],"minLength":1,"maxLength":39,
+            "pattern":"^[A-Za-z0-9]+(-[A-Za-z0-9]+)*$"})
+    },
+    default_raw: "null",
+    decode: |raw| serde_json::from_str(&raw),
+    encode: |value, _| match value {
+        Value::Null => Ok("null".into()),
+        Value::String(login)
+            if login.len() <= 39
+                && login.split('-').all(|part| {
+                    !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_alphanumeric())
+                }) =>
+        {
+            Ok(json!(login.to_ascii_lowercase()).to_string())
+        }
+        _ => Err("provide a GitHub username, or null to clear it"),
+    },
+};
+
+pub fn encode_github_username(login: &str) -> Option<String> {
+    (GITHUB_USERNAME.encode)(json!(login), &[]).ok()
+}
+
+pub fn github_username(db: &Connection) -> Option<String> {
+    serde_json::from_str(&GITHUB_USERNAME.read(db).ok()??).ok()?
+}
+
+const SETTINGS: &[Setting] = &[MODEL, MCP_SERVERS, GITHUB_USERNAME];
+
+pub fn default_raw(key: &str) -> Option<&'static str> {
+    SETTINGS
+        .iter()
+        .find(|setting| setting.key == key)
+        .map(|setting| setting.default_raw)
+}
+
+pub fn mcp_options(db: &Connection) -> Result<Value, &'static str> {
+    match MCP_SERVERS.read(db).map_err(|_| "settings_read_failed")? {
+        Some(raw) => (MCP_SERVERS.decode)(raw).map_err(|_| "settings_decode_failed"),
+        None => Ok(MCP_SERVERS.default()),
+    }
+}
+
+impl Setting {
+    fn read(&self, db: &Connection) -> rusqlite::Result<Option<String>> {
+        db.query_row(
+            "SELECT value FROM settings WHERE key=?1",
+            [self.key],
+            |row| row.get(0),
+        )
+        .optional()
+    }
+
+    fn default(&self) -> Value {
+        (self.decode)(self.default_raw.into()).expect("valid setting registry default")
+    }
+
+    fn metadata(&self, models: &[String]) -> Value {
+        json!({
+            "key":self.key,"label":self.label,"description":self.description,
+            "value_schema":(self.value_schema)(models),"default":self.default()
+        })
+    }
+}
+
+pub fn selected(db: &Connection) -> rusqlite::Result<String> {
+    Ok(MODEL.read(db)?.unwrap_or_else(|| MODEL.default_raw.into()))
+}
+
+pub fn setting(db: &Connection, text: &str, _: bool) -> rusqlite::Result<Option<String>> {
+    if text == MODEL.key {
+        return selected(db).map(|name| Some(format!("Current model: {name}")));
+    }
+    Ok(None)
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+enum ConfigArgs {
+    List {},
+    Get { key: String },
+    Propose { key: String, value: Value },
+}
+
+pub fn config_schema() -> Value {
+    json!({
+        "type":"object",
+        "properties":{
+            "action":{"type":"string","enum":["list","get","propose"]},
+            "key":{"type":"string"},
+            "value":{"type":["string","boolean","number","object","array","null"]}
+        },
+        "additionalProperties":false,
+        "required":["action"]
+    })
+}
+
+pub fn config_call(
+    db: &crate::Db,
+    operator: bool,
+    args: &Value,
+    available_models: &[String],
+    origin: (&str, &str),
+) -> Value {
+    let Ok(args) = serde_json::from_value::<ConfigArgs>(args.clone()) else {
+        return json!({"error":"invalid configuration operation; use list, get with key, or propose with key and value"});
+    };
+    let (key, proposal) = match args {
+        ConfigArgs::List {} => {
+            return json!({"settings": SETTINGS.iter().map(|setting| setting.metadata(available_models)).collect::<Vec<_>>()});
+        }
+        ConfigArgs::Get { key } => (key, None),
+        ConfigArgs::Propose { .. } if !operator => {
+            return json!({"error":"only the configured Slack operator can propose configuration changes"});
+        }
+        ConfigArgs::Propose { key, value } => (key, Some(value)),
+    };
+    let Some(setting) = SETTINGS.iter().find(|setting| setting.key == key) else {
+        return json!({"error":"unknown configuration key; use list to discover settings"});
+    };
+    if key == MCP_SERVERS.key && !crate::mcp::private_operator(operator, origin.0) {
+        return json!({"error":"MCP settings are available in the private operator DM"});
+    }
+    if key == GITHUB_USERNAME.key && !crate::mcp::private_operator(operator, origin.0) {
+        return json!({"error":"GitHub settings are available in the private operator DM"});
+    }
+    let mut db = db.lock().expect("db lock");
+    let Ok(stored) = setting.read(&db) else {
+        return json!({"error":"could not read configuration"});
+    };
+    if let Some(proposal) = proposal {
+        let next = match (setting.encode)(proposal.clone(), available_models) {
+            Ok(next) => next,
+            Err(error) => return json!({"error":error}),
+        };
+        let previous = stored.as_deref().unwrap_or(setting.default_raw);
+        let Ok(result) = crate::approvals::propose_config(
+            &mut db,
+            origin,
+            setting.key,
+            setting.label,
+            previous,
+            &next,
+        ) else {
+            return json!({"error":"could not request Slack approval"});
+        };
+        let mut response = json!({"key":setting.key,"value":proposal,"status":result["status"]});
+        if let Some(id) = result.get("approval_id") {
+            response["approval_id"] = id.clone();
+        }
+        return response;
+    }
+    let value = match stored {
+        Some(raw) => match (setting.decode)(raw) {
+            Ok(value) => value,
+            Err(_) => return json!({"error":"could not decode stored configuration"}),
+        },
+        None => setting.default(),
+    };
+    let mut result = setting.metadata(available_models);
+    result["value"] = value;
+    if key == MCP_SERVERS.key {
+        match crate::mcp::defaults() {
+            Ok(defaults) => result["deployment_defaults"] = defaults,
+            Err(_) => return json!({"error":"could not load MCP deployment defaults"}),
+        }
+    }
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_model_is_read_as_a_typed_string() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE settings(key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+            .unwrap();
+        assert_eq!(selected(&conn).unwrap(), DEFAULT_MODEL);
+        conn.execute("INSERT INTO settings VALUES ('model', 'legacy-model')", [])
+            .unwrap();
+        assert_eq!(selected(&conn).unwrap(), "legacy-model");
+        let db = std::sync::Arc::new(std::sync::Mutex::new(conn));
+        let result = config_call(
+            &db,
+            false,
+            &json!({"action":"get","key":"model"}),
+            &[],
+            ("channel", "thread"),
+        );
+        assert_eq!(result["value"], "legacy-model");
+    }
+
+    #[test]
+    fn configuration_arguments_reject_missing_fields_and_keep_json_types() {
+        assert!(serde_json::from_value::<ConfigArgs>(json!({"action":"get"})).is_err());
+        assert!(
+            serde_json::from_value::<ConfigArgs>(json!({"action":"list","key":"model"})).is_err()
+        );
+        assert!(
+            serde_json::from_value::<ConfigArgs>(json!({"action":"propose","key":"model"}))
+                .is_err()
+        );
+        for value in [json!(null), json!(false), json!(3), json!({"count":3})] {
+            let args = serde_json::from_value::<ConfigArgs>(
+                json!({"action":"propose","key":"future","value":value}),
+            )
+            .unwrap();
+            assert!(matches!(args, ConfigArgs::Propose { value: parsed, .. } if parsed == value));
+        }
+    }
+}
