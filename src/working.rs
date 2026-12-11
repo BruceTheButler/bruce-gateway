@@ -17,8 +17,8 @@ pub fn init(conn: &Connection) -> rusqlite::Result<()> {
 fn changes(conn: &Connection) -> rusqlite::Result<Vec<(String, String, bool)>> {
     let mut statement = conn.prepare(
         "WITH active AS (
-            SELECT channel,thread FROM inbox WHERE done=0
-            UNION SELECT channel,thread FROM updates WHERE state IN ('queued','running','cancelling')
+            SELECT channel,thread FROM inbox WHERE done=0 AND NOT EXISTS (SELECT 1 FROM inbox_shared WHERE id=inbox.id AND tagged=0)
+            UNION SELECT channel,thread FROM updates WHERE state IN ('queued','running','cancelling') AND NOT EXISTS (SELECT 1 FROM shared_updates WHERE id=updates.id AND tagged=0)
             UNION SELECT channel,thread FROM outbox WHERE state IN ('pending','sending')
             UNION SELECT channel,thread FROM config_approvals WHERE status IN ('authorized','pushing')
         )

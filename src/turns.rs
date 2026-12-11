@@ -5,6 +5,7 @@ pub fn init(c: &Connection) -> rusqlite::Result<()> {
     c.execute_batch("BEGIN IMMEDIATE;
 CREATE TABLE IF NOT EXISTS updates(id INTEGER PRIMARY KEY AUTOINCREMENT, channel TEXT NOT NULL, thread TEXT NOT NULL, request TEXT NOT NULL, state TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS updates_thread_state ON updates(channel,thread,state);
+CREATE TABLE IF NOT EXISTS shared_updates(id INTEGER PRIMARY KEY REFERENCES updates(id), tagged INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS update_senders(id INTEGER PRIMARY KEY REFERENCES updates(id), sender TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS turn_replies(id INTEGER PRIMARY KEY, answer TEXT NOT NULL);
@@ -20,6 +21,7 @@ pub fn enqueue(
     thread: &str,
     task: &str,
     sender: Option<&str>,
+    tagged: Option<bool>,
 ) -> rusqlite::Result<Option<String>> {
     if task.trim().is_empty() || task.len() > 4000 {
         return Ok(Some("Send a message of 1 to 4,000 bytes.".into()));
@@ -28,10 +30,17 @@ pub fn enqueue(
         "INSERT INTO updates(channel,thread,request,state) VALUES (?1,?2,?3,'queued')",
         params![channel, thread, task],
     )?;
+    let id = c.last_insert_rowid();
     if let Some(sender) = sender {
         c.execute(
             "INSERT INTO update_senders(id,sender) VALUES (?1,?2)",
-            params![c.last_insert_rowid(), sender],
+            params![id, sender],
+        )?;
+    }
+    if let Some(tagged) = tagged {
+        c.execute(
+            "INSERT INTO shared_updates(id,tagged) VALUES (?1,?2)",
+            params![id, tagged],
         )?;
     }
     Ok(None)
@@ -51,13 +60,13 @@ pub fn queue_progress(
     Ok((inserted == 1).then(|| c.last_insert_rowid()))
 }
 
-type Job = (i64, String, String, String, Option<String>);
+type Job = (i64, String, String, String, Option<String>, Option<bool>);
 
 fn claim(c: &mut Connection) -> rusqlite::Result<Option<Job>> {
     let tx = c.transaction()?;
     let row = tx.query_row(
-                "SELECT id,channel,thread,request,(SELECT sender FROM update_senders WHERE id=queued.id) FROM updates AS queued WHERE state='queued' AND NOT EXISTS (SELECT 1 FROM updates AS active WHERE active.channel=queued.channel AND active.thread=queued.thread AND active.state='running') ORDER BY id LIMIT 1",
-                [], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?, r.get::<_, Option<String>>(4)?)),
+                "SELECT id,channel,thread,request,(SELECT sender FROM update_senders WHERE id=queued.id),(SELECT tagged FROM shared_updates WHERE id=queued.id) FROM updates AS queued WHERE state='queued' AND NOT EXISTS (SELECT 1 FROM updates AS active WHERE active.channel=queued.channel AND active.thread=queued.thread AND active.state='running') ORDER BY id LIMIT 1",
+                [], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?, r.get::<_, Option<String>>(4)?, r.get::<_, Option<bool>>(5)?)),
             ).optional()?;
     if let Some((id, ..)) = &row {
         tx.execute("UPDATE updates SET state='running' WHERE id=?1", [id])?;
@@ -69,13 +78,13 @@ fn claim(c: &mut Connection) -> rusqlite::Result<Option<Job>> {
 pub async fn run(
     db: super::Db,
     owner: String,
-    reply_guidance: Option<&str>,
+    identity: &crate::behavior::SlackIdentity,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     tokio::try_join!(
-        worker(db.clone(), &owner, reply_guidance),
-        worker(db.clone(), &owner, reply_guidance),
-        worker(db.clone(), &owner, reply_guidance),
-        worker(db, &owner, reply_guidance),
+        worker(db.clone(), &owner, identity),
+        worker(db.clone(), &owner, identity),
+        worker(db.clone(), &owner, identity),
+        worker(db, &owner, identity),
     )?;
     Ok(())
 }
@@ -83,20 +92,22 @@ pub async fn run(
 async fn worker(
     db: super::Db,
     owner: &str,
-    reply_guidance: Option<&str>,
+    identity: &crate::behavior::SlackIdentity,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     loop {
         let job = claim(&mut db.lock().expect("db lock"))?;
-        if let Some((id, channel, thread, task, sender)) = job {
+        if let Some((id, channel, thread, task, sender, tagged)) = job {
             let (history, model_name) = {
                 let c = db.lock().expect("db lock");
-                let mut statement = c.prepare("SELECT request,answer FROM (SELECT u.id,u.request,COALESCE(t.answer, CASE u.state WHEN 'interrupted' THEN 'Turn interrupted; workspace changes may be partial. Inspect existing work before retrying.' ELSE 'Turn failed; workspace changes may be partial. Inspect existing work before retrying.' END) AS answer FROM updates u LEFT JOIN turn_replies t USING(id) WHERE u.channel=?1 AND u.thread=?2 AND u.id<?3 AND (t.answer IS NOT NULL OR u.state IN ('failed','interrupted')) ORDER BY u.id DESC LIMIT 6) ORDER BY id")?;
+                let mut statement = c.prepare("SELECT request,answer FROM (SELECT u.id,u.request,COALESCE(t.answer, CASE u.state WHEN 'silent' THEN NULL WHEN 'interrupted' THEN 'Turn interrupted; workspace changes may be partial. Inspect existing work before retrying.' ELSE 'Turn failed; workspace changes may be partial. Inspect existing work before retrying.' END) AS answer FROM updates u LEFT JOIN turn_replies t USING(id) WHERE u.channel=?1 AND u.thread=?2 AND u.id<?3 AND (t.answer IS NOT NULL OR u.state IN ('failed','interrupted','silent')) ORDER BY u.id DESC LIMIT 6) ORDER BY id")?;
                 let history = statement
                     .query_map(params![channel, thread, id], |r| {
-                        Ok([
-                            json!({"role":"user","content":r.get::<_,String>(0)?}),
-                            json!({"role":"assistant","content":r.get::<_,String>(1)?}),
-                        ])
+                        let mut messages =
+                            vec![json!({"role":"user","content":r.get::<_,String>(0)?})];
+                        if let Some(answer) = r.get::<_, Option<String>>(1)? {
+                            messages.push(json!({"role":"assistant","content":answer}));
+                        }
+                        Ok(messages)
                     })?
                     .collect::<rusqlite::Result<Vec<_>>>()?
                     .into_iter()
@@ -131,7 +142,7 @@ async fn worker(
                     db.clone(),
                     sender.as_deref() == Some(owner),
                     (&channel, &thread),
-                    reply_guidance,
+                    crate::behavior::SlackTurn { identity, tagged },
                 )) => Some(reply),
             };
             let mut c = db.lock().expect("db lock");
@@ -147,7 +158,8 @@ async fn worker(
             }
             let reply = reply.expect("cancelled turn must be marked cancelling");
             let (state, body) = match &reply {
-                Ok(answer) => ("answered", answer.as_str()),
+                Ok(crate::behavior::TurnReply::Silent) => ("silent", ""),
+                Ok(crate::behavior::TurnReply::Answer(answer)) => ("answered", answer.as_str()),
                 Err(_) => {
                     eprintln!(
                         "component=turn outcome=failed turn={id} elapsed_ms={}",
@@ -163,6 +175,10 @@ async fn worker(
                 "UPDATE updates SET state=?1 WHERE id=?2 AND state='running'",
                 params![state, id],
             )?;
+            if state == "silent" {
+                tx.commit()?;
+                continue;
+            }
             if state == "answered" {
                 tx.execute(
                     "INSERT INTO turn_replies(id,answer) VALUES (?1,?2)",
@@ -198,9 +214,9 @@ mod tests {
     fn claims_other_threads_while_preserving_order_in_each_thread() {
         let mut db = Connection::open_in_memory().unwrap();
         crate::init(&db).unwrap();
-        enqueue(&db, "C1", "t1", "first", None).unwrap();
-        enqueue(&db, "C1", "t1", "second", None).unwrap();
-        enqueue(&db, "C1", "t2", "independent", None).unwrap();
+        enqueue(&db, "C1", "t1", "first", None, None).unwrap();
+        enqueue(&db, "C1", "t1", "second", None, None).unwrap();
+        enqueue(&db, "C1", "t2", "independent", None, None).unwrap();
         assert_eq!(claim(&mut db).unwrap().unwrap().3, "first");
         assert_eq!(claim(&mut db).unwrap().unwrap().3, "independent");
         assert!(claim(&mut db).unwrap().is_none());
