@@ -1,7 +1,7 @@
 use serde::Deserialize;
 use serde_json::Value;
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeSet,
     env, fs,
     io::{self, Read},
     os::{
@@ -99,13 +99,6 @@ fn invalid(stage: &str, reason: &str, message: &str) -> io::Error {
     io::Error::other(message)
 }
 
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum AgentConfig {
-    Mounts(Vec<Bind>),
-    Settings(SandboxConfig),
-}
-
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SandboxConfig {
@@ -115,42 +108,79 @@ struct SandboxConfig {
     image: Option<String>,
 }
 
+impl SandboxConfig {
+    fn validate(&self) -> Result<(), &'static str> {
+        let mut targets = BTreeSet::new();
+        for mount in &self.mounts {
+            if !valid_mount_path(&mount.source)
+                || !valid_mount_path(&mount.target)
+                || !targets.insert(&mount.target)
+            {
+                return Err(
+                    "sandbox mount paths must be canonical absolute paths with unique targets",
+                );
+            }
+        }
+        if let Some(network) = &self.network {
+            validate_network(network)
+                .map_err(|_| "provide a supported Docker network name or ID")?;
+        }
+        if self.image.as_deref().is_some_and(|image| {
+            image.is_empty()
+                || image.starts_with('-')
+                || image.chars().any(|c| c.is_whitespace() || c.is_control())
+        }) {
+            return Err("provide a valid local Docker image reference");
+        }
+        Ok(())
+    }
+}
+
+pub fn encode_settings(value: Value, _: &[String]) -> Result<String, &'static str> {
+    let config: SandboxConfig = serde_json::from_value(value.clone())
+        .map_err(|_| "provide a sandbox settings object with optional mounts, network and image")?;
+    config.validate()?;
+    Ok(value.to_string())
+}
+
 fn sandbox_config() -> io::Result<SandboxConfig> {
-    let Some(path) = env::var_os("BRUCE_SANDBOX_MOUNTS_FILE") else {
-        return Ok(SandboxConfig::default());
-    };
-    let file = fs::File::open(path).inspect_err(|e| {
-        crate::diagnostics::io_error("sandbox", "mount_config_open", e);
+    // Each gateway process has a separate database and uses the same setting key.
+    let db = env::var_os("BRUCE_DB").ok_or_else(|| {
+        invalid(
+            "settings",
+            "missing_db_path",
+            "gateway database path is missing",
+        )
     })?;
-    let mut agents: BTreeMap<String, AgentConfig> =
-        serde_json::from_reader(io::BufReader::new(file)).map_err(|_| {
+    let db = rusqlite::Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .and_then(|db| {
+            db.busy_timeout(Duration::from_millis(750))?;
+            Ok(db)
+        })
+        .map_err(|_| {
             invalid(
-                "mount_config",
-                "invalid_json",
-                "invalid sandbox mounts file",
+                "settings",
+                "db_open_failed",
+                "could not open gateway database",
             )
         })?;
-    let config = match agents.remove(&agent_id()) {
-        Some(AgentConfig::Settings(config)) => config,
-        Some(AgentConfig::Mounts(mounts)) => SandboxConfig {
-            mounts,
-            ..SandboxConfig::default()
-        },
-        None => SandboxConfig::default(),
-    };
-    let mut targets = BTreeSet::new();
-    for mount in &config.mounts {
-        if !valid_mount_path(&mount.source)
-            || !valid_mount_path(&mount.target)
-            || !targets.insert(&mount.target)
-        {
-            return Err(invalid(
-                "mount_config",
-                "invalid_path_or_duplicate_target",
-                "sandbox mount paths must be canonical absolute paths with unique targets",
-            ));
-        }
-    }
+    let raw = crate::model::sandbox_settings(&db).map_err(|_| {
+        invalid(
+            "settings",
+            "db_read_failed",
+            "could not read sandbox settings",
+        )
+    })?;
+    let config: SandboxConfig = serde_json::from_str(&raw).map_err(|_| {
+        invalid(
+            "settings",
+            "invalid_json",
+            "invalid stored sandbox settings",
+        )
+    })?;
+    config
+        .validate()
+        .map_err(|message| invalid("settings", "invalid_value", message))?;
     Ok(config)
 }
 
@@ -333,22 +363,8 @@ async fn provision() -> io::Result<String> {
     let name = format!("bruce-managed-sandbox-{agent}");
     let _guard = PROVISION.lock().await;
     let config = sandbox_config()?;
-    let network = config
-        .network
-        .unwrap_or_else(|| env::var("BRUCE_SANDBOX_NETWORK").unwrap_or_else(|_| "none".into()));
-    validate_network(&network).inspect_err(|_| {
-        crate::diagnostics::event("sandbox", "network_config", "invalid_network");
-    })?;
-    let image = config
-        .image
-        .unwrap_or_else(|| env::var("BRUCE_SANDBOX_IMAGE").unwrap_or_else(|_| IMAGE.into()));
-    if image.is_empty() || image.starts_with('-') || image.chars().any(char::is_whitespace) {
-        return Err(invalid(
-            "image_config",
-            "invalid_image",
-            "invalid sandbox image reference",
-        ));
-    }
+    let network = config.network.unwrap_or_else(|| "none".into());
+    let image = config.image.unwrap_or_else(|| IMAGE.into());
 
     let image_id = checked(
         docker(&["image", "inspect", "--format", "{{.Id}}", &image]).await?,

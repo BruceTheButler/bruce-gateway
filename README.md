@@ -48,61 +48,43 @@ operator DM comes from `SLACK_CHANNEL_ID`. Each secondary agent authorises
 only its deployment-configured `user_id` and the members in its SQLite
 allowlist. Its private operator DM comes from its configured `channel_id`.
 
-Each agent gets a sandbox on first use. All threads for an agent share its
-container and workspace. A stopped container is started on the next use.
-Set `BRUCE_SANDBOX_IMAGE` to the locally available default image for all agents.
-It defaults to `big-bruce-gateway-sandbox:latest`. The image must provide
-`/bin/sh` and a GNU-compatible `/usr/bin/timeout`. The main agent uses
-`BRUCE_SANDBOX_NETWORK` (default `none`).
-
-Use `none` for an offline sandbox, `bridge` for Docker's default bridge, or
-the name or ID of an existing Docker network. Host and container namespace
-sharing are rejected. Docker network membership controls network reachability.
-Enforce any domain-level egress policy separately through network infrastructure.
-
-The optional Big Docker repository operations also use this image for offline
-workers. If enabled, the image must provide Python 3 and Git on PATH.
-Those workers mount the workspace and Big's repository or deployment queue
-as required by the operation. Mount the installed Big `post-receive` hook
-reference read-only at `/opt/repository/post-receive` in the gateway.
-
 ## Per-agent sandbox configuration
 
-Set `BRUCE_SANDBOX_MOUNTS_FILE` to a deployment-owned JSON file to configure
-sandbox settings. The file maps agent IDs to settings objects. Existing mount
-list entries are also supported.
+In the agent's private operator DM, use the `configuration` tool to read or
+propose the `sandbox` setting. Slack approval stores the full settings object
+in that agent's SQLite database. Include any existing fields you want to keep
+when proposing a replacement.
 
 ```json
 {
-  "bruce": {
-    "image": "big-bruce-gateway-sandbox:latest",
-    "network": "none",
-    "mounts": [
-      {"source": "/data/workspaces/bruce", "target": "/workspace"},
-      {"source": "/run/sandbox-proxy", "target": "/proxy", "read_only": true}
-    ]
-  }
+  "image": "big-bruce-gateway-sandbox:latest",
+  "network": "none",
+  "mounts": [
+    {"source": "/data/workspaces/bruce", "target": "/workspace"},
+    {"source": "/run/bruce-sandbox-proxy", "target": "/proxy", "read_only": true}
+  ]
 }
 ```
 
-Sources are existing absolute paths inside the gateway, backed by Docker bind
-mounts. The gateway translates them to Docker-host paths, including paths below
-a bind mount. Targets are absolute paths inside the sandbox. Mounts are writable
-by default and a read-only gateway bind can only be passed through read-only.
-Keep the config outside the agent's writable mounts.
+Mount sources are existing absolute paths backed by the gateway's Docker bind
+mounts. The gateway translates them to host paths. Mount targets are absolute
+sandbox paths. A read-only gateway bind can only be passed through read-only.
 
-An omitted file setting or agent entry gives the agent no binds. The writable
-container filesystem survives commands while the container is reused and is
-discarded on replacement. The sandbox runs the image entrypoint, command and
-environment. Its image needs a long-running default command. Network selection
-is independent of mounts. Omitted per-agent image and network settings use
-the gateway environment defaults. The gateway re-reads the file without
-restarting and replaces the sandbox on next use if its resolved image ID,
-Docker network mode or bind mounts change. Updating a locally tagged image
-also triggers replacement when the tag resolves to a new image ID.
-Bind-mount its containing directory so atomic file replacements are visible
-inside the gateway. Configure a writable `/workspace` bind for managed
-repository checkout and fetch to persist their output.
+Defaults are no bind mounts, network `none`, and image
+`big-bruce-gateway-sandbox:latest`. Use an existing local image with `/bin/sh`,
+a GNU-compatible `/usr/bin/timeout`, and a long-running default command.
+Network choices include `none`, `bridge`, and a supported Docker network name
+or ID. Domain-level egress policy belongs in the network infrastructure.
+
+Each agent's threads share one sandbox. The gateway reads approved settings on
+next use and replaces the container if its resolved image ID, network mode, or
+mounts change. A local image tag that resolves to a new image ID also triggers
+replacement. Bind-mounted data persists across replacements.
+
+Managed Docker repository operations use the bundled sandbox image tag for
+their offline workers. Checkout and fetch require a writable `/workspace` bind.
+Mount the installed Big `post-receive` hook reference read-only at
+`/opt/repository/post-receive` in the gateway.
 
 ## Additional Slack agents
 
@@ -124,7 +106,6 @@ Restart it after changing the file or rotating a Slack token.
         "bot_token_file": "/run/bruce-agents/family/slack_bot"
       },
       "state_dir": "/state/agents/family",
-      "sandbox": { "network": "none" },
       "instructions_file": "/etc/bruce-agents/family.txt",
       "mcp_deployment": "/etc/bruce-agents/family-mcp.json"
     }
@@ -141,8 +122,8 @@ Restart it after changing the file or rotating a Slack token.
   distinct writable state directory for each agent. Use paths as seen inside
   the gateway. Agent IDs must be unique and contain 1–63 lowercase letters,
   digits or hyphens. The ID `bruce` is reserved.
-- The optional `sandbox.network` defaults to `none`. If upgrading a config
-  that used `sandbox_container`, remove that field. To carry over existing
+- Use the configuration tool to set the agent's sandbox network. If upgrading a config
+  that used `sandbox_container` or `sandbox`, remove those fields. To carry over existing
   files, configure that agent's existing workspace directory as a
   `/workspace` bind and preserve UID/GID 1000:1000.
 - All agents use the existing ChatGPT OAuth login in the main Codex home

@@ -20,15 +20,8 @@ struct Agent {
     id: String,
     slack: Slack,
     state_dir: PathBuf,
-    sandbox: Option<Sandbox>,
     instructions_file: Option<PathBuf>,
     mcp_deployment: Option<PathBuf>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Sandbox {
-    network: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -107,12 +100,6 @@ pub fn start(
             )));
         }
         let mut prepare = || -> io::Result<Command> {
-            let network = agent
-                .sandbox
-                .as_ref()
-                .and_then(|sandbox| sandbox.network.as_deref())
-                .unwrap_or("none");
-            crate::sandbox::validate_network(network)?;
             let state = directory(&agent.state_dir)?;
             let db = state.join("gateway.sqlite");
             let app = token(&agent.slack.app_token_file)?;
@@ -151,7 +138,6 @@ pub fn start(
                 .env("SLACK_APP_TOKEN", app)
                 .env("SLACK_BOT_TOKEN", bot)
                 .env("BRUCE_DB", db)
-                .env("BRUCE_SANDBOX_NETWORK", network)
                 .env("BRUCE_GITHUB_STATE_DIR", state)
                 .env_remove("BRUCE_AGENTS_CONFIG")
                 .env_remove("SLACK_SIGNING_SECRET");

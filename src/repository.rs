@@ -166,10 +166,6 @@ async fn run(action: Action, input: Vec<u8>, commit: &str) -> Result<Vec<u8>> {
             format!("{:x}", Sha256::digest(fs::read(HOOK)?)),
         ),
     };
-    let image = std::env::var("BRUCE_SANDBOX_IMAGE").unwrap_or_else(|_| IMAGE.into());
-    if image.is_empty() || image.starts_with('-') {
-        return Err("invalid BRUCE_SANDBOX_IMAGE".into());
-    }
     let workspace_source = if action.uses_workspace() {
         crate::sandbox::workspace_source(matches!(action, Action::Checkout | Action::Fetch)).await?
     } else {
@@ -212,7 +208,7 @@ async fn run(action: Action, input: Vec<u8>, commit: &str) -> Result<Vec<u8>> {
         .args([
             "--entrypoint",
             "python3",
-            &image,
+            IMAGE,
             "-c",
             &script,
             action.name(),
