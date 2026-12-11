@@ -438,8 +438,8 @@ time.sleep(30)
                 with sqlite3.connect(db) as conn:
                     raw, = conn.execute("SELECT value FROM settings WHERE key='sandbox'").fetchone()
                 workspace, proxy = json.loads(raw)["mounts"]
-                alternate = existing_workspace / "alternate"
-                alternate.mkdir()
+                alternate = gateway_cwd / "host-workspaces/bruce/alternate"
+                assert not alternate.exists()
                 changes = [
                     ([proxy, workspace], False),
                     ([workspace], True),

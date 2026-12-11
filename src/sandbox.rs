@@ -1,15 +1,7 @@
 use serde::Deserialize;
 use serde_json::Value;
 use std::{
-    collections::BTreeSet,
-    env, fs,
-    io::{self, Read},
-    os::{
-        fd::{AsRawFd, FromRawFd},
-        unix::fs::{DirBuilderExt, OpenOptionsExt},
-    },
-    path::Path,
-    process::Stdio,
+    collections::BTreeSet, env, fs, io, os::unix::fs::DirBuilderExt, path::Path, process::Stdio,
     time::Duration,
 };
 use tokio::{process::Command, sync::Mutex, time::timeout};
@@ -260,60 +252,6 @@ fn valid_mount_path(value: &str) -> bool {
             .any(|c| c.is_control() || matches!(c, ',' | '"'))
 }
 
-pub fn workspace_instructions() -> io::Result<String> {
-    let Some(workspace) = sandbox_config()?
-        .mounts
-        .into_iter()
-        .find(|m| m.target == "/workspace")
-    else {
-        return Ok(String::new());
-    };
-    let source = Path::new(&workspace.source);
-    match source.canonicalize() {
-        Ok(path) if path == source => {}
-        Ok(_) => {
-            return Err(io::Error::other(
-                "sandbox workspace source contains a symlink",
-            ));
-        }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(String::new()),
-        Err(error) => return Err(error),
-    }
-    match read_workspace_instructions(source) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(String::new()),
-        result => result,
-    }
-}
-
-fn read_workspace_instructions(workspace: &Path) -> io::Result<String> {
-    const MAX_BYTES: u64 = 64 * 1024;
-    let directory = fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
-        .open(workspace)?;
-    // Anchor the lookup to the opened directory and reject symlinks and FIFOs.
-    let fd = unsafe {
-        libc::openat(
-            directory.as_raw_fd(),
-            c"AGENTS.md".as_ptr(),
-            libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK,
-        )
-    };
-    if fd < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let file = unsafe { fs::File::from_raw_fd(fd) };
-    if !file.metadata()?.is_file() {
-        return Err(io::Error::other("AGENTS.md must be a regular file"));
-    }
-    let mut instructions = String::new();
-    file.take(MAX_BYTES + 1).read_to_string(&mut instructions)?;
-    if instructions.len() as u64 > MAX_BYTES {
-        return Err(io::Error::other("AGENTS.md exceeds 64 KiB"));
-    }
-    Ok(instructions)
-}
-
 async fn resolve_mounts(mounts: Vec<Bind>) -> io::Result<Vec<Bind>> {
     if mounts.is_empty() {
         return Ok(mounts);
@@ -455,9 +393,9 @@ async fn provision() -> io::Result<String> {
             .into();
     }
 
-    let mut configured = config.mounts;
-    configured.extend(repo_bind()?);
-    let mounts = resolve_mounts(configured).await?;
+    // SQLite sources are literal paths on the Docker daemon's host.
+    let mut mounts = config.mounts;
+    mounts.extend(resolve_mounts(repo_bind()?.into_iter().collect()).await?);
     let inspected = docker(&["container", "inspect", &name]).await?;
     if inspected.status.success() {
         let details: Value = serde_json::from_slice(&inspected.stdout)?;
