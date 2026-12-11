@@ -121,7 +121,7 @@ def serve():
             answer = "echo: " + prompt
             # Identify the user request without conflating it with any injected history.
             for text in (GET_MODEL, LIST_MODELS, SET_MODEL, UNKNOWN_MODEL, TOOL_TURN,
-                         "Unmentioned public post", "Sibling post", "Private channel",
+                         "<@U98> Tagged public post", "Bruce, please help", "Sibling post", "Private channel",
                          "private owner context", "First turn with the new model", "Follow up"):
                 if text in prompt:
                     answer = "echo: " + text
@@ -178,7 +178,16 @@ def serve():
                                       "stdout": f"fake stdout: {workdir}\n",
                                       "stderr": "fake stderr\n", "truncated": False}, result
             item = {"id": f"fixture-message-{next(ids)}", "type": "agentMessage", "text": answer}
-            if prompt == "Exercise live progress":
+            if prompt == "Unrelated chatter":
+                assert '"explicitly_mentioned_bot":false' in thread["developerInstructions"]
+                item.update(text="NO_REPLY", phase="final_answer")
+                message(method="item/completed", params={"threadId": thread_id, "turnId": turn_id,
+                        "item": dict(item, id="quiet-commentary", text="Do not send", phase="commentary")})
+            if prompt == "<@U98> Exercise live progress":
+                guidance = thread["developerInstructions"]
+                assert '"handle":"bruce-test"' in guidance
+                assert '"user_id":"U98"' in guidance
+                assert '"explicitly_mentioned_bot":true' in guidance
                 item["phase"] = "final_answer"
                 progress = {"id": "progress-empty", "type": "agentMessage",
                             "text": " ", "phase": "commentary"}

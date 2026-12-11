@@ -40,6 +40,7 @@ struct App {
     workspace: String,
     user: String,
     channel: String,
+    identity: behavior::SlackIdentity,
 }
 #[derive(Deserialize)]
 struct Envelope {
@@ -62,6 +63,7 @@ struct Event {
     ts: Option<String>,
     thread_ts: Option<String>,
     text: Option<String>,
+    blocks: Option<Value>,
 }
 
 fn unix() -> u64 {
@@ -102,6 +104,7 @@ fn init(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;
     CREATE TABLE IF NOT EXISTS inbox(id TEXT PRIMARY KEY, channel TEXT NOT NULL, thread TEXT NOT NULL, text TEXT NOT NULL, done INTEGER NOT NULL DEFAULT 0);
     CREATE TABLE IF NOT EXISTS inbox_senders(id TEXT PRIMARY KEY REFERENCES inbox(id), sender TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS inbox_shared(id TEXT PRIMARY KEY REFERENCES inbox(id), tagged INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS outbox(id INTEGER PRIMARY KEY, channel TEXT NOT NULL, thread TEXT NOT NULL, text TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'pending', receipt TEXT);
     UPDATE outbox SET state='unknown' WHERE state='sending';")?;
     for (column, sql_type) in [
@@ -181,22 +184,28 @@ fn enqueue(app: &App, msg: Envelope) -> rusqlite::Result<()> {
             "INSERT INTO inbox_senders(id,sender) VALUES (?1,?2)",
             params![id, user],
         )?;
+        if is_channel || e.channel_type.as_deref() == Some("mpim") {
+            tx.execute(
+                "INSERT INTO inbox_shared(id,tagged) VALUES (?1,?2)",
+                params![id, app.identity.tagged(&text, e.blocks.as_ref())],
+            )?;
+        }
     }
     tx.commit()?;
     Ok(())
 }
 
-type Job = (String, String, String, String, Option<String>);
+type Job = (String, String, String, String, Option<String>, Option<bool>);
 fn process(conn: &mut Connection, operator: &str) -> rusqlite::Result<bool> {
     let tx = conn.transaction()?;
     let job: Option<Job> = tx
         .query_row(
-            "SELECT i.id,i.channel,i.thread,i.text,s.sender FROM inbox i LEFT JOIN inbox_senders s USING(id) WHERE i.done=0 ORDER BY i.rowid LIMIT 1",
+            "SELECT i.id,i.channel,i.thread,i.text,s.sender,g.tagged FROM inbox i LEFT JOIN inbox_senders s USING(id) LEFT JOIN inbox_shared g USING(id) WHERE i.done=0 ORDER BY i.rowid LIMIT 1",
             [],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
         )
         .optional()?;
-    let Some((id, channel, thread, text, sender)) = job else {
+    let Some((id, channel, thread, text, sender, tagged)) = job else {
         return Ok(false);
     };
     let answer = if github::command(
@@ -214,7 +223,8 @@ fn process(conn: &mut Connection, operator: &str) -> rusqlite::Result<bool> {
     } else {
         match text.trim() {
             "ping" => behavior::PING.to_owned(),
-            t => turns::enqueue(&tx, &channel, &thread, t, sender.as_deref())?.unwrap_or_default(),
+            t => turns::enqueue(&tx, &channel, &thread, t, sender.as_deref(), tagged)?
+                .unwrap_or_default(),
         }
     };
     if !answer.is_empty() {
@@ -293,6 +303,13 @@ async fn events(State(app): State<Arc<App>>, headers: HeaderMap, body: Bytes) ->
     }
 }
 
+fn slack_endpoint() -> Result<String, std::num::ParseIntError> {
+    Ok(match std::env::var("BRUCE_TEST_SLACK_PORT") {
+        Ok(port) => format!("http://127.0.0.1:{}/api", port.parse::<u16>()?),
+        Err(_) => "https://slack.com/api".into(),
+    })
+}
+
 async fn worker(
     db: Db,
     token: String,
@@ -302,10 +319,7 @@ async fn worker(
         .timeout(Duration::from_secs(15))
         .redirect(reqwest::redirect::Policy::none())
         .build()?;
-    let endpoint = match std::env::var("BRUCE_TEST_SLACK_PORT") {
-        Ok(port) => format!("http://127.0.0.1:{}/api", port.parse::<u16>()?),
-        Err(_) => "https://slack.com/api".into(),
-    };
+    let endpoint = slack_endpoint()?;
     loop {
         let d = db.clone();
         let owner = operator.clone();
@@ -440,12 +454,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     conn.busy_timeout(Duration::from_millis(750))?;
     init(&conn)?;
     let db = Arc::new(Mutex::new(conn));
+    let identity = behavior::SlackIdentity::resolve(&slack_endpoint()?, &token, &workspace).await;
     let app = Arc::new(App {
         db: db.clone(),
         secret: secret.clone().unwrap_or_default(),
         workspace,
         user: user.clone(),
         channel: channel.clone(),
+        identity: identity.clone(),
     });
     let mut router = Router::new()
         .route("/healthz", get(|| async { "ok" }))
@@ -478,7 +494,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             r=working::run(db.clone(),token)=>diagnostics::check("gateway","working",r)?,
             r=async { match socket_token { Some(token)=>socket::run(app,token).await, None=>std::future::pending().await } }=>diagnostics::check("gateway","socket",r)?,
             r=github::run(db.clone())=>diagnostics::check("gateway","github",r)?,
-            r=turns::run(db.clone(),user,Some(slack_format::REPLY_GUIDANCE))=>diagnostics::check("gateway","turns",r)?,
+            r=turns::run(db.clone(),user,&identity)=>diagnostics::check("gateway","turns",r)?,
             r=async { if secondary { std::future::pending().await } else { approvals::run_pushes(db.clone()).await } }=>diagnostics::check("gateway","pushes",r)?,
             r=async { if secondary { std::future::pending().await } else { approvals::watch_deployments(db.clone()).await } }=>diagnostics::check("gateway","deployment_watcher",r)?,
             r=tokio::signal::ctrl_c()=>r?,
@@ -507,6 +523,7 @@ mod tests {
             workspace: "T1".into(),
             user: "U1".into(),
             channel: "D1".into(),
+            identity: behavior::SlackIdentity::default(),
         }
     }
     fn event(id: &str, user: &str, thread: &str, text: &str) -> Envelope {

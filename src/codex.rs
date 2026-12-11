@@ -279,9 +279,9 @@ pub async fn turn(
     db: crate::Db,
     operator: bool,
     origin: (&str, &str),
-    reply_guidance: Option<&str>,
-) -> Result<String> {
-    run(name, request, history, db, operator, origin, reply_guidance).await
+    slack: crate::behavior::SlackTurn<'_>,
+) -> Result<crate::behavior::TurnReply> {
+    run(name, request, history, db, operator, origin, slack).await
 }
 
 async fn run(
@@ -291,8 +291,8 @@ async fn run(
     db: crate::Db,
     operator: bool,
     origin: (&str, &str),
-    reply_guidance: Option<&str>,
-) -> Result<String> {
+    slack: crate::behavior::SlackTurn<'_>,
+) -> Result<crate::behavior::TurnReply> {
     let mut server =
         Server::spawn().inspect_err(|_| crate::diagnostics::event("codex", "spawn", "failed"))?;
     server
@@ -342,10 +342,6 @@ async fn run(
         instructions.push_str("\n\n");
         instructions.push_str(&std::fs::read_to_string(path)?);
     }
-    if let Some(guidance) = reply_guidance {
-        instructions.push_str("\n\n");
-        instructions.push_str(guidance);
-    }
     match crate::sandbox::workspace_instructions() {
         Ok(workspace) if !workspace.trim().is_empty() => {
             instructions.push_str("\n\nWorkspace instructions from /workspace/AGENTS.md:\n");
@@ -363,6 +359,9 @@ async fn run(
         Err(error) => return Err(error.into()),
     }
     instructions.push_str("\n\nUse user-facing commentary for meaningful progress on longer tasks. Share a concrete finding, blocker, or change of direction when it helps the user follow the work. Skip generic working messages, routine tool narration, and progress updates for quick replies. Send the completed result as the final answer.");
+    instructions.push_str("\n\n");
+    instructions.push_str(crate::slack_format::REPLY_GUIDANCE);
+    slack.add_instructions(&mut instructions);
     if operator {
         instructions.push_str(&crate::skills::instructions().await);
     }
@@ -530,11 +529,7 @@ async fn run(
                         "codex_turn outcome=completed gateway_tool_calls={}",
                         seen.len()
                     );
-                    return Ok(if answer.is_empty() {
-                        "No reply from the model.".into()
-                    } else {
-                        answer
-                    });
+                    return Ok(slack.finish(answer));
                 }
             }
             Some("item/started" | "item/completed") if p["threadId"] == thread => {
@@ -548,7 +543,7 @@ async fn run(
                         }
                         let text: String = msg.chars().take(3000).collect();
                         match item["phase"].as_str() {
-                            Some("commentary") if text != last_progress => {
+                            Some("commentary") if !slack.optional() && text != last_progress => {
                                 if let Ok(turn) = crate::diagnostics::TURN.try_with(|id| *id) {
                                     // Leave room for a notice if the next update cannot fit.
                                     const SLACK_TEXT_LIMIT: usize = 40_000;

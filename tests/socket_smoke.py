@@ -78,6 +78,13 @@ class Fixture(http.server.BaseHTTPRequestHandler):
             route = "secondary" if auth == "Bearer xapp-secondary" else "socket"
             self.reply({"ok": True, "url": f"ws://127.0.0.1:{self.server.server_port}/{route}"})
             return
+        if self.path == "/api/auth.test":
+            auth = self.headers["Authorization"]
+            assert auth in ("Bearer fake", "Bearer secondary-bot"), auth
+            user_id, handle = (("U99", "bruce-secondary") if auth == "Bearer secondary-bot"
+                               else ("U98", "bruce-test"))
+            self.reply({"ok": True, "team_id": "T1", "user_id": user_id, "user": handle})
+            return
         data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         if self.path == "/api/agents.sessions.setStatus":
             secondary = data["channel_id"] in ("D2", "D3", "G2", "C2")
@@ -91,7 +98,7 @@ class Fixture(http.server.BaseHTTPRequestHandler):
         auth = self.headers["Authorization"]
         assert auth in ("Bearer fake", "Bearer secondary-bot"), auth
         (secondary_sent if auth == "Bearer secondary-bot" else sent).put(data)
-        if data["text"] == "echo: Unmentioned public post":
+        if data["text"] == "echo: <@U98> Tagged public post":
             assert finish_first_reply.wait(timeout=8), "test did not release reply"
         self.reply({"ok": True, "ts": "10.1"})
 
@@ -217,7 +224,7 @@ time.sleep(30)
         if history:
             positions = [call["prompt"].index(part) for part in [*history, text]]
             assert positions == sorted(set(positions)), call
-        for other in ("Unmentioned public post", "Sibling post", "Private channel",
+        for other in ("<@U98> Tagged public post", "Sibling post", "Private channel",
                       "private owner context"):
             if other not in history and other != text:
                 assert other not in call["prompt"], call
@@ -241,9 +248,9 @@ time.sleep(30)
                 raise AssertionError("gateway not healthy")
             assert connections.get(timeout=8)
             if not restarted:
-                f = frame("a", "C1", "channel", "1.0", "Unmentioned public post")
+                f = frame("a", "C1", "channel", "1.0", "<@U98> Tagged public post")
                 send(f)
-                seen = result("C1", "1.0", "Unmentioned public post")
+                seen = result("C1", "1.0", "<@U98> Tagged public post")
                 session = {"channel_id": "C1", "thread_ts": "1.0"}
                 assert working_statuses.get(timeout=8) == dict(session, status="processing")
                 assert working_statuses.empty()
@@ -256,7 +263,22 @@ time.sleep(30)
                 seen = result("C1", "2.0", "Sibling post")
                 send(frame("c", "G1", "group", "1.0", "Private channel"))
                 seen = result("G1", "1.0", "Private channel")
-                send(frame("progress", "C1", "channel", "31.0", "Exercise live progress"))
+                send(frame("quiet", "C1", "channel", "32.0", "Unrelated chatter"))
+                deadline = time.monotonic() + 8
+                while True:
+                    with sqlite3.connect(db) as conn:
+                        quiet = conn.execute("SELECT state FROM updates WHERE thread='32.0'").fetchone()
+                        posts = conn.execute("SELECT count(*) FROM outbox WHERE thread='32.0'").fetchone()[0]
+                    if quiet == ("silent",):
+                        assert posts == 0
+                        break
+                    assert time.monotonic() < deadline, quiet
+                    time.sleep(.02)
+                send(frame("direct-followup", "C1", "channel", "33.0", "Bruce, please help",
+                           thread_ts="32.0"))
+                seen += 1
+                seen = result("C1", "32.0", "Bruce, please help", ["Unrelated chatter"])
+                send(frame("progress", "C1", "channel", "31.0", "<@U98> Exercise live progress"))
                 first = sent.get(timeout=8)
                 assert (first["channel"], first["thread_ts"], first["text"]) == (
                     "C1", "31.0", "Found the relevant Slack event."), first
@@ -273,7 +295,7 @@ time.sleep(30)
                 ), second_edit
                 assert "thread_ts" not in second_edit, second_edit
                 codex_log.with_suffix(".progress-2").touch()
-                seen = result("C1", "31.0", "Exercise live progress")
+                seen = result("C1", "31.0", "<@U98> Exercise live progress")
                 send(frame("d", "C1", "channel", "3.0", "bot", bot_id="B1"), ignored=True)
                 send(frame("e", "D2", "im", "4.0", "wrong DM"), ignored=True)
                 wrong_team = frame("f", "C1", "channel", "5.0", "wrong team")
@@ -418,7 +440,7 @@ time.sleep(30)
                 assert saved_model() == (NEXT_MODEL,)
                 send(frame("h", "C1", "channel", "6.0", "Follow up", thread_ts="1.0"))
                 seen = result("C1", "1.0", "Follow up",
-                       ["Unmentioned public post", "echo: Unmentioned public post"], model=NEXT_MODEL)
+                       ["<@U98> Tagged public post", "echo: <@U98> Tagged public post"], model=NEXT_MODEL)
                 assert json.loads(docker_log.with_name("bruce-sandbox.json").read_text())["State"]["Running"]
                 assert not docker_log.exists(), "plain model turns must not execute a command"
                 send(frame("i", "C1", "channel", "7.0", TOOL_TURN, user="U1"))
