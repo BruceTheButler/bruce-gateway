@@ -1,14 +1,27 @@
 //! Stable, content-free diagnostics. Do not log error Display/Debug from remote
 //! clients or workers: it can include URLs, credentials or user content.
-use std::time::Instant;
+use std::{fmt, io, time::Instant};
 
 tokio::task_local! { pub static TURN: i64; }
 
 pub fn event(component: &str, stage: &str, outcome: &str) {
+    detail(component, stage, outcome, format_args!(""));
+}
+
+pub fn detail(component: &str, stage: &str, outcome: &str, detail: fmt::Arguments<'_>) {
     let turn = TURN
         .try_with(|id| id.to_string())
         .unwrap_or_else(|_| "-".into());
-    eprintln!("component={component} stage={stage} outcome={outcome} turn={turn}");
+    eprintln!("component={component} stage={stage} outcome={outcome} turn={turn} {detail}");
+}
+
+pub fn io_error(component: &str, stage: &str, error: &io::Error) {
+    detail(
+        component,
+        stage,
+        "io_error",
+        format_args!("kind={:?} errno={:?}", error.kind(), error.raw_os_error()),
+    );
 }
 
 pub fn check<T, E>(component: &str, stage: &str, result: Result<T, E>) -> Result<T, E> {

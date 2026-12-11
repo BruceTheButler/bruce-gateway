@@ -27,7 +27,8 @@ with tempfile.TemporaryDirectory() as tmp:
                SLACK_TEAM_ID="T1", SLACK_USER_ID="U1", SLACK_CHANNEL_ID="D1",
                PATH=tmp, FIXTURE_DOCKER_LOG=str(pathlib.Path(tmp) / "docker.jsonl"),
                HOSTNAME="fixture-gateway",
-               BRUCE_SANDBOX_IMAGE="fixture-sandbox:custom", BRUCE_SANDBOX_NETWORK="none",
+               BRUCE_SANDBOX_IMAGE="fixture-sandbox:custom",
+               BRUCE_SANDBOX_MOUNTS_FILE=str(pathlib.Path(tmp) / "sandbox-mounts.json"), BRUCE_SANDBOX_NETWORK="none",
                BRUCE_DB=db, BRUCE_BIND=f"127.0.0.1:{port}")
 
     def request(data, key=b"smoke-secret"):

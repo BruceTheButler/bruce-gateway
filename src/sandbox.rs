@@ -1,5 +1,7 @@
+use serde::Deserialize;
 use serde_json::Value;
 use std::{
+    collections::{BTreeMap, BTreeSet},
     env, fs,
     io::{self, Read},
     os::{
@@ -13,6 +15,7 @@ use std::{
 use tokio::{process::Command, sync::Mutex, time::timeout};
 
 const OWNER: &str = "org.bruce.gateway.sandbox-agent";
+const VERSION: &str = "org.bruce.gateway.sandbox-version";
 const IMAGE: &str = "big-bruce-gateway-sandbox:latest";
 
 static PROVISION: Mutex<()> = Mutex::const_new(());
@@ -35,7 +38,7 @@ pub fn validate_network(network: &str) -> io::Result<()> {
 }
 
 async fn docker(args: &[&str]) -> io::Result<std::process::Output> {
-    timeout(
+    let result = timeout(
         Duration::from_secs(30),
         Command::new("docker")
             .args(["--host", "unix:///var/run/docker.sock"])
@@ -45,13 +48,32 @@ async fn docker(args: &[&str]) -> io::Result<std::process::Output> {
             .kill_on_drop(true)
             .output(),
     )
-    .await?
+    .await
+    .map_err(|_| {
+        crate::diagnostics::detail(
+            "sandbox",
+            args[0],
+            "docker_timeout",
+            format_args!("timeout_s=30"),
+        );
+        io::Error::new(
+            io::ErrorKind::TimedOut,
+            "Docker sandbox operation timed out",
+        )
+    })?;
+    result.inspect_err(|e| crate::diagnostics::io_error("sandbox", args[0], e))
 }
 
 fn checked(output: std::process::Output, operation: &str) -> io::Result<Vec<u8>> {
     if output.status.success() {
         Ok(output.stdout)
     } else {
+        crate::diagnostics::detail(
+            "sandbox",
+            operation,
+            "docker_rejected",
+            format_args!("exit_code={:?}", output.status.code()),
+        );
         Err(io::Error::other(format!(
             "Docker sandbox {operation} failed: {}",
             String::from_utf8_lossy(&output.stderr).trim()
@@ -63,9 +85,105 @@ fn agent_id() -> String {
     env::var("BRUCE_INTERNAL_AGENT_ID").unwrap_or_else(|_| crate::agents::DEFAULT_AGENT_ID.into())
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Bind {
+    source: String,
+    target: String,
+    #[serde(default)]
+    read_only: bool,
+}
+
+fn invalid(stage: &str, reason: &str, message: &str) -> io::Error {
+    crate::diagnostics::event("sandbox", stage, reason);
+    io::Error::other(message)
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum AgentConfig {
+    Mounts(Vec<Bind>),
+    Settings(SandboxConfig),
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SandboxConfig {
+    #[serde(default)]
+    mounts: Vec<Bind>,
+    network: Option<String>,
+    image: Option<String>,
+}
+
+fn sandbox_config() -> io::Result<SandboxConfig> {
+    let Some(path) = env::var_os("BRUCE_SANDBOX_MOUNTS_FILE") else {
+        return Ok(SandboxConfig::default());
+    };
+    let file = fs::File::open(path).inspect_err(|e| {
+        crate::diagnostics::io_error("sandbox", "mount_config_open", e);
+    })?;
+    let mut agents: BTreeMap<String, AgentConfig> =
+        serde_json::from_reader(io::BufReader::new(file)).map_err(|_| {
+            invalid(
+                "mount_config",
+                "invalid_json",
+                "invalid sandbox mounts file",
+            )
+        })?;
+    let config = match agents.remove(&agent_id()) {
+        Some(AgentConfig::Settings(config)) => config,
+        Some(AgentConfig::Mounts(mounts)) => SandboxConfig {
+            mounts,
+            ..SandboxConfig::default()
+        },
+        None => SandboxConfig::default(),
+    };
+    let mut targets = BTreeSet::new();
+    for mount in &config.mounts {
+        if !valid_mount_path(&mount.source)
+            || !valid_mount_path(&mount.target)
+            || !targets.insert(&mount.target)
+        {
+            return Err(invalid(
+                "mount_config",
+                "invalid_path_or_duplicate_target",
+                "sandbox mount paths must be canonical absolute paths with unique targets",
+            ));
+        }
+    }
+    Ok(config)
+}
+
+fn valid_mount_path(value: &str) -> bool {
+    value.starts_with('/')
+        && value[1..]
+            .split('/')
+            .all(|part| !matches!(part, "" | "." | ".."))
+        && !value
+            .chars()
+            .any(|c| c.is_control() || matches!(c, ',' | '"'))
+}
+
 pub fn workspace_instructions() -> io::Result<String> {
-    let root = env::current_dir()?.join("data/workspaces");
-    match read_workspace_instructions(&root.join(agent_id())) {
+    let Some(workspace) = sandbox_config()?
+        .mounts
+        .into_iter()
+        .find(|m| m.target == "/workspace")
+    else {
+        return Ok(String::new());
+    };
+    let source = Path::new(&workspace.source);
+    match source.canonicalize() {
+        Ok(path) if path == source => {}
+        Ok(_) => {
+            return Err(io::Error::other(
+                "sandbox workspace source contains a symlink",
+            ));
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(String::new()),
+        Err(error) => return Err(error),
+    }
+    match read_workspace_instructions(source) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(String::new()),
         result => result,
     }
@@ -100,60 +218,138 @@ fn read_workspace_instructions(workspace: &Path) -> io::Result<String> {
     Ok(instructions)
 }
 
-async fn workspace_path(agent: &str) -> io::Result<String> {
-    let root = env::current_dir()?.join("data/workspaces");
-    // Docker uses host paths for sibling containers. Compose resolves the
-    // relative workspace source when it creates this gateway container.
-    let gateway =
-        env::var("HOSTNAME").map_err(|_| io::Error::other("gateway Docker hostname is missing"))?;
+async fn resolve_mounts(mounts: Vec<Bind>) -> io::Result<Vec<Bind>> {
+    if mounts.is_empty() {
+        return Ok(mounts);
+    }
+    let gateway = env::var("HOSTNAME").map_err(|_| {
+        invalid(
+            "mount_lookup",
+            "missing_hostname",
+            "gateway Docker hostname is missing",
+        )
+    })?;
     let details = checked(
         docker(&["container", "inspect", "--", &gateway]).await?,
-        "gateway mount lookup",
+        "gateway_mount_lookup",
     )?;
-    let details: Value = serde_json::from_slice(&details)?;
-    let source = details[0]["Mounts"]
-        .as_array()
-        .and_then(|mounts| {
-            mounts.iter().find(|mount| {
-                mount["Destination"].as_str() == root.to_str()
-                    && mount["Type"] == "bind"
-                    && mount["RW"] == true
-            })
+    let details: Value = serde_json::from_slice(&details).map_err(|_| {
+        invalid(
+            "mount_lookup",
+            "invalid_inspect_json",
+            "invalid gateway Docker inspection",
+        )
+    })?;
+    let gateway_mounts = details[0]["Mounts"].as_array().ok_or_else(|| {
+        invalid(
+            "mount_lookup",
+            "missing_mounts",
+            "gateway Docker inspection has no mounts",
+        )
+    })?;
+    mounts
+        .into_iter()
+        .map(|mut mount| {
+            let source = Path::new(&mount.source);
+            let canonical = source.canonicalize().inspect_err(|e| {
+                crate::diagnostics::io_error("sandbox", "mount_source", e);
+            })?;
+            if canonical != source {
+                return Err(invalid(
+                    "mount_source",
+                    "path_alias",
+                    "sandbox mount source must be canonical",
+                ));
+            }
+            // The most specific gateway mount determines which filesystem backs the source.
+            let backing = gateway_mounts
+                .iter()
+                .filter_map(|entry| {
+                    let destination = Path::new(entry["Destination"].as_str()?);
+                    let suffix = source.strip_prefix(destination).ok()?;
+                    Some((destination.components().count(), entry, suffix))
+                })
+                .max_by_key(|(depth, _, _)| *depth);
+            let Some((_, entry, suffix)) = backing else {
+                return Err(invalid(
+                    "mount_source",
+                    "no_backing_mount",
+                    "sandbox mount source must be under a gateway bind mount",
+                ));
+            };
+            if entry["Type"] != "bind" || (!mount.read_only && entry["RW"] != true) {
+                return Err(invalid(
+                    "mount_source",
+                    "incompatible_backing_mount",
+                    "sandbox mount requires a gateway bind with compatible access",
+                ));
+            }
+            mount.source = entry["Source"]
+                .as_str()
+                .map(|root| {
+                    if suffix.as_os_str().is_empty() {
+                        Path::new(root).to_owned()
+                    } else {
+                        Path::new(root).join(suffix)
+                    }
+                })
+                .and_then(|path| path.into_os_string().into_string().ok())
+                .filter(|path| valid_mount_path(path))
+                .ok_or_else(|| {
+                    invalid(
+                        "mount_source",
+                        "invalid_host_path",
+                        "invalid Docker host mount path",
+                    )
+                })?;
+            Ok(mount)
         })
-        .and_then(|mount| mount["Source"].as_str())
-        .filter(|source| Path::new(source).is_absolute() && !source.contains([',', '"']))
-        .ok_or_else(|| io::Error::other("gateway needs a writable ./data/workspaces bind mount"))?;
-    let workspace = root.join(agent);
-    match fs::create_dir(&workspace) {
-        Ok(()) => {}
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-        Err(error) => return Err(error),
-    }
-    if !fs::symlink_metadata(&workspace)?.is_dir() {
-        return Err(io::Error::other("sandbox workspace must be a directory"));
-    }
-    Ok(Path::new(source).join(agent).to_string_lossy().into_owned())
+        .collect()
 }
 
 pub async fn container() -> io::Result<String> {
-    provision().await.map(|(id, _)| id)
+    provision().await
 }
 
-pub async fn workspace_source() -> io::Result<String> {
-    provision().await.map(|(_, source)| source)
+pub async fn workspace_source(writable: bool) -> io::Result<String> {
+    let workspace = sandbox_config()?
+        .mounts
+        .into_iter()
+        .find(|mount| mount.target == "/workspace")
+        .filter(|mount| !writable || !mount.read_only)
+        .ok_or_else(|| {
+            invalid(
+                "repository_workspace",
+                "missing_compatible_mount",
+                "this repository operation needs a compatible /workspace bind mount",
+            )
+        })?;
+    let mut mounts = resolve_mounts(vec![workspace]).await?;
+    Ok(mounts.remove(0).source)
 }
 
-async fn provision() -> io::Result<(String, String)> {
+async fn provision() -> io::Result<String> {
     let agent = agent_id();
     let name = format!("bruce-managed-sandbox-{agent}");
-    let network = env::var("BRUCE_SANDBOX_NETWORK").unwrap_or_else(|_| "none".into());
-    validate_network(&network)?;
-    let image = env::var("BRUCE_SANDBOX_IMAGE").unwrap_or_else(|_| IMAGE.into());
-    if image.is_empty() || image.starts_with('-') {
-        return Err(io::Error::other("invalid BRUCE_SANDBOX_IMAGE"));
+    let _guard = PROVISION.lock().await;
+    let config = sandbox_config()?;
+    let network = config
+        .network
+        .unwrap_or_else(|| env::var("BRUCE_SANDBOX_NETWORK").unwrap_or_else(|_| "none".into()));
+    validate_network(&network).inspect_err(|_| {
+        crate::diagnostics::event("sandbox", "network_config", "invalid_network");
+    })?;
+    let image = config
+        .image
+        .unwrap_or_else(|| env::var("BRUCE_SANDBOX_IMAGE").unwrap_or_else(|_| IMAGE.into()));
+    if image.is_empty() || image.starts_with('-') || image.chars().any(char::is_whitespace) {
+        return Err(invalid(
+            "image_config",
+            "invalid_image",
+            "invalid sandbox image reference",
+        ));
     }
 
-    let _guard = PROVISION.lock().await;
     let image_id = checked(
         docker(&["image", "inspect", "--format", "{{.Id}}", &image]).await?,
         "image lookup",
@@ -182,8 +378,7 @@ async fn provision() -> io::Result<(String, String)> {
             .into();
     }
 
-    let source = workspace_path(&agent).await?;
-    let workspace = format!("type=bind,source={source},target=/workspace");
+    let mounts = resolve_mounts(config.mounts).await?;
     let inspected = docker(&["container", "inspect", &name]).await?;
     if inspected.status.success() {
         let details: Value = serde_json::from_slice(&inspected.stdout)?;
@@ -196,20 +391,15 @@ async fn provision() -> io::Result<(String, String)> {
         let id = sandbox["Id"]
             .as_str()
             .ok_or_else(|| io::Error::other("Docker sandbox has no container ID"))?;
-        if sandbox["Mounts"].as_array().is_some_and(|mounts| {
-            mounts.iter().any(|mount| {
-                mount["Destination"] == "/workspace"
-                    && mount["Type"] == "bind"
-                    && mount["Source"].as_str() == Some(source.as_str())
-                    && mount["RW"].as_bool() == Some(true)
-            })
-        }) && sandbox["Image"].as_str() == Some(image_id)
+        if sandbox["Config"]["Labels"][VERSION] == "1"
+            && matching_mounts(&sandbox["Mounts"], &mounts)
+            && sandbox["Image"].as_str() == Some(image_id)
             && sandbox["HostConfig"]["NetworkMode"].as_str() == Some(network_mode.as_str())
         {
             if sandbox["State"]["Running"].as_bool() != Some(true) {
                 checked(docker(&["start", id]).await?, "start")?;
             }
-            return Ok((id.into(), source));
+            return Ok(id.into());
         }
         // Remove any anonymous volumes left by older sandbox containers.
         checked(
@@ -220,49 +410,67 @@ async fn provision() -> io::Result<(String, String)> {
         checked(inspected, "container lookup")?;
     }
 
-    let created = checked(
-        docker(&[
-            "create",
-            "--name",
-            &name,
-            "--label",
-            &format!("{OWNER}={agent}"),
-            "--network",
-            &network_mode,
-            "--user",
-            "1000:1000",
-            "--workdir",
-            "/workspace",
-            "--mount",
-            &workspace,
-            "--cap-drop",
-            "ALL",
-            "--security-opt",
-            "no-new-privileges:true",
-            "--memory",
-            "2g",
-            "--pids-limit",
-            "128",
-            "--env",
-            "HTTP_PROXY=",
-            "--env",
-            "HTTPS_PROXY=",
-            "--env",
-            "http_proxy=",
-            "--env",
-            "https_proxy=",
-            "--init",
-            "--entrypoint",
-            "/bin/sleep",
-            image_id,
-            "infinity",
-        ])
-        .await?,
-        "creation",
-    )?;
+    let owner = format!("{OWNER}={agent}");
+    let version = format!("{VERSION}=1");
+    let mount_args: Vec<_> = mounts
+        .iter()
+        .map(|mount| {
+            let mode = if mount.read_only { ",readonly" } else { "" };
+            format!(
+                "type=bind,source={},target={}{mode}",
+                mount.source, mount.target
+            )
+        })
+        .collect();
+    let mut args = vec![
+        "create",
+        "--name",
+        &name,
+        "--label",
+        &owner,
+        "--label",
+        &version,
+        "--network",
+        &network_mode,
+        "--user",
+        "1000:1000",
+        "--workdir",
+        "/workspace",
+        "--cap-drop",
+        "ALL",
+        "--security-opt",
+        "no-new-privileges:true",
+        "--memory",
+        "2g",
+        "--pids-limit",
+        "128",
+        "--init",
+    ];
+    for mount in &mount_args {
+        args.extend(["--mount", mount]);
+    }
+    args.push(image_id);
+    let created = checked(docker(&args).await?, "creation")?;
     let id = String::from_utf8_lossy(&created).trim().to_owned();
     checked(docker(&["start", &id]).await?, "start")?;
-    Ok((id, source))
+    Ok(id)
+}
+
+fn matching_mounts(actual: &Value, expected: &[Bind]) -> bool {
+    let actual: Vec<_> = actual
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|mount| mount["Type"] == "bind")
+        .collect();
+    actual.len() == expected.len()
+        && expected.iter().all(|mount| {
+            actual.iter().any(|entry| {
+                entry["Destination"] == mount.target
+                    && entry["Source"] == mount.source
+                    && entry["RW"] == !mount.read_only
+            })
+        })
 }
 
 #[cfg(test)]

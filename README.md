@@ -50,17 +50,9 @@ allowlist. Its private operator DM comes from its configured `channel_id`.
 
 Each agent gets a sandbox on first use. All threads for an agent share its
 container and workspace. A stopped container is started on the next use.
-Compose bind-mounts the deployment's `./data/workspaces` at `/data/workspaces`
-and runs the gateway from `/`. The gateway reads the source of that mount
-from Docker, creates the agent directory if needed, and bind-mounts
-`./data/workspaces/<agent-id>` at `/workspace`. The default agent uses
-`./data/workspaces/bruce`.
-A change to the image or network replaces the container on next use.
-Workspace files follow the lifetime of the host directory.
-
 Set `BRUCE_SANDBOX_IMAGE` to the locally available default image for all agents.
 It defaults to `big-bruce-gateway-sandbox:latest`. The image must provide
-`/bin/sleep`, `/bin/sh`, and a GNU-compatible `/usr/bin/timeout`. The main agent uses
+`/bin/sh` and a GNU-compatible `/usr/bin/timeout`. The main agent uses
 `BRUCE_SANDBOX_NETWORK` (default `none`).
 
 Use `none` for an offline sandbox, `bridge` for Docker's default bridge, or
@@ -73,6 +65,44 @@ workers. If enabled, the image must provide Python 3 and Git on PATH.
 Those workers mount the workspace and Big's repository or deployment queue
 as required by the operation. Mount the installed Big `post-receive` hook
 reference read-only at `/opt/repository/post-receive` in the gateway.
+
+## Per-agent sandbox configuration
+
+Set `BRUCE_SANDBOX_MOUNTS_FILE` to a deployment-owned JSON file to configure
+sandbox settings. The file maps agent IDs to settings objects. Existing mount
+list entries are also supported.
+
+```json
+{
+  "bruce": {
+    "image": "big-bruce-gateway-sandbox:latest",
+    "network": "none",
+    "mounts": [
+      {"source": "/data/workspaces/bruce", "target": "/workspace"},
+      {"source": "/run/sandbox-proxy", "target": "/proxy", "read_only": true}
+    ]
+  }
+}
+```
+
+Sources are existing absolute paths inside the gateway, backed by Docker bind
+mounts. The gateway translates them to Docker-host paths, including paths below
+a bind mount. Targets are absolute paths inside the sandbox. Mounts are writable
+by default and a read-only gateway bind can only be passed through read-only.
+Keep the config outside the agent's writable mounts.
+
+An omitted file setting or agent entry gives the agent no binds. The writable
+container filesystem survives commands while the container is reused and is
+discarded on replacement. The sandbox runs the image entrypoint, command and
+environment. Its image needs a long-running default command. Network selection
+is independent of mounts. Omitted per-agent image and network settings use
+the gateway environment defaults. The gateway re-reads the file without
+restarting and replaces the sandbox on next use if its resolved image ID,
+Docker network mode or bind mounts change. Updating a locally tagged image
+also triggers replacement when the tag resolves to a new image ID.
+Bind-mount its containing directory so atomic file replacements are visible
+inside the gateway. Configure a writable `/workspace` bind for managed
+repository checkout and fetch to persist their output.
 
 ## Additional Slack agents
 
@@ -113,8 +143,8 @@ Restart it after changing the file or rotating a Slack token.
   digits or hyphens. The ID `bruce` is reserved.
 - The optional `sandbox.network` defaults to `none`. If upgrading a config
   that used `sandbox_container`, remove that field. To carry over existing
-  files, place them in that agent’s directory under the host workspace root
-  and preserve UID/GID 1000:1000.
+  files, configure that agent's existing workspace directory as a
+  `/workspace` bind and preserve UID/GID 1000:1000.
 - All agents use the existing ChatGPT OAuth login in the main Codex home
   (`/auth-secrets/agents/adrian/codex`). Remove `codex_home` from any
   agent config created from the previous example.

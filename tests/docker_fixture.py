@@ -1,12 +1,18 @@
 """Fake Docker CLI for gateway process smoke tests."""
+import json
 import sys
 
 
 def install_fake_docker(gateway_cwd):
-    host_root = gateway_cwd / "host-workspaces"
-    host_root.mkdir()
-    (gateway_cwd / "data").mkdir()
-    (gateway_cwd / "data/workspaces").symlink_to(host_root, target_is_directory=True)
+    workspace = gateway_cwd / "data/workspaces/bruce"
+    workspace.mkdir(parents=True)
+    proxy = gateway_cwd / "proxy-socket"
+    proxy.mkdir()
+    config = gateway_cwd / "sandbox-mounts.json"
+    config.write_text(json.dumps({"bruce": [
+        {"source": str(workspace), "target": "/workspace"},
+        {"source": str(proxy), "target": "/proxy", "read_only": True},
+    ]}))
     path = gateway_cwd / "docker"
     path.write_text(f"#!{sys.executable}\n" + """
 import json
@@ -18,23 +24,30 @@ import sys
 args = sys.argv[1:]
 assert args[:2] == ["--host", "unix:///var/run/docker.sock"], args
 verb = args[2]
+image_ids = {
+    "fixture-sandbox:custom": "sha256:sandbox-image",
+    "fixture-sandbox:updated": "sha256:updated-image",
+}
 if verb == "image":
-    assert args[3:] == ["inspect", "--format", "{{.Id}}", "fixture-sandbox:custom"], args
-    print("sha256:sandbox-image")
+    assert args[3:6] == ["inspect", "--format", "{{.Id}}"], args
+    print(image_ids[args[6]])
     sys.exit(0)
 if verb == "container" and args[3:5] == ["inspect", "--"]:
     assert args[5:] == [os.environ["HOSTNAME"]], args
     print(json.dumps([{"Mounts": [{
         "Destination": str(Path.cwd() / "data/workspaces"),
         "Type": "bind", "Source": str(Path.cwd() / "host-workspaces"), "RW": True,
+    }, {
+        "Destination": str(Path.cwd() / "proxy-socket"),
+        "Type": "bind", "Source": str(Path.cwd() / "host-proxy"), "RW": False,
     }]}]))
     sys.exit(0)
 if verb == "container":
     agent = args[4].removeprefix("bruce-managed-sandbox-")
 elif verb == "create":
     agent = args[args.index("--name") + 1].removeprefix("bruce-managed-sandbox-")
-elif verb == "start":
-    agent = args[3].removesuffix("-id")
+elif verb in ("start", "rm"):
+    agent = args[-1].removesuffix("-id")
 else:
     assert verb == "exec", args
     agent = args[args.index("--workdir") + 2].removesuffix("-id")
@@ -48,23 +61,49 @@ if verb == "container":
         sys.exit(f"Error: No such container: {name}")
     print(json.dumps([json.loads(sandbox_state.read_text())]))
     sys.exit(0)
+if verb == "rm":
+    assert args[3:] == ["--force", "--volumes", container], args
+    sandbox_state.unlink()
+    sys.exit(0)
 if verb == "create":
     assert not sandbox_state.exists(), args
     assert args[args.index("--name") + 1] == name
-    assert args[args.index("--network") + 1] == "none"
     source = Path.cwd() / "host-workspaces" / agent
-    assert source.is_dir(), source
+    proxy = Path.cwd() / "host-proxy"
+    mounts = [args[i + 1] for i, arg in enumerate(args) if arg == "--mount"]
+    assert "--entrypoint" not in args and "--env" not in args, args
+    config = json.loads(Path(os.environ["BRUCE_SANDBOX_MOUNTS_FILE"]).read_text())
+    settings = config.get(agent, {})
+    if isinstance(settings, list):
+        settings = {"mounts": settings}
+    network = settings.get("network", os.environ["BRUCE_SANDBOX_NETWORK"])
+    image_id = image_ids[settings.get("image", os.environ["BRUCE_SANDBOX_IMAGE"])]
+    assert args[args.index("--network") + 1] == network, args
+    assert args[-1] == image_id, args
+    host_sources = {
+        str(Path.cwd() / "data/workspaces" / agent): source,
+        str(Path.cwd() / "data/workspaces" / agent / "alternate"): source / "alternate",
+        str(Path.cwd() / "proxy-socket"): proxy,
+    }
+    expected = []
+    for mount in settings.get("mounts", []):
+        mode = ",readonly" if mount.get("read_only") else ""
+        expected.append(f"type=bind,source={host_sources[mount['source']]},target={mount['target']}{mode}")
+    assert mounts == expected, args
     if agent == "bruce" and os.environ.get("FIXTURE_EXISTING_WORKSPACE"):
-        assert (source / "existing.txt").read_text() == "existing workspace file"
-    assert args[args.index("--mount") + 1] == f"type=bind,source={source},target=/workspace"
+        existing = Path.cwd() / "data/workspaces/bruce/existing.txt"
+        assert existing.read_text() == "existing workspace file"
+    actual = []
+    for mount in mounts:
+        fields = dict(part.split("=", 1) for part in mount.split(",") if "=" in part)
+        actual.append({"Destination": fields["target"], "Type": fields["type"],
+                       "Source": fields["source"], "RW": not mount.endswith(",readonly")})
+    labels = dict(args[i + 1].split("=", 1) for i, arg in enumerate(args) if arg == "--label")
     assert args[args.index("--user") + 1] == "1000:1000"
     sandbox_state.write_text(json.dumps({
-        "Id": container, "Image": "sha256:sandbox-image",
-        "Config": {"Labels": {
-            "org.bruce.gateway.sandbox-agent": agent,
-        }},
-        "Mounts": [{"Destination": "/workspace", "Type": "bind", "Source": str(source), "RW": True}],
-        "HostConfig": {"NetworkMode": "none"}, "State": {"Running": False},
+        "Id": container, "Image": image_id,
+        "Config": {"Labels": labels}, "Mounts": actual,
+        "HostConfig": {"NetworkMode": network}, "State": {"Running": False},
     }))
     print(container)
     sys.exit(0)
