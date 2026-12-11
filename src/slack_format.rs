@@ -40,7 +40,11 @@ mod tests {
         let original = plain.clone();
         apply(&mut plain, "unchanged", None);
         apply(&mut plain, "", Some("markdown"));
-        apply(&mut plain, &"x".repeat(MARKDOWN_LIMIT + 1), Some("markdown"));
+        apply(
+            &mut plain,
+            &"x".repeat(MARKDOWN_LIMIT + 1),
+            Some("markdown"),
+        );
         assert_eq!(plain, original);
 
         let mut card = json!({"blocks":[{"type":"actions"}]});

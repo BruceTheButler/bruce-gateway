@@ -162,7 +162,12 @@ async fn worker(
             };
             tx.execute(
                 "INSERT INTO outbox(channel,thread,text,text_format) VALUES (?1,?2,?3,?4)",
-                params![channel, thread, body, (state == "answered").then_some("markdown")],
+                params![
+                    channel,
+                    thread,
+                    body,
+                    (state == "answered").then_some("markdown")
+                ],
             )?;
             tx.commit()?;
         } else {
