@@ -27,7 +27,7 @@ with tempfile.TemporaryDirectory() as tmp:
                SLACK_TEAM_ID="T1", SLACK_USER_ID="U1", SLACK_CHANNEL_ID="D1",
                PATH=tmp, FIXTURE_DOCKER_LOG=str(pathlib.Path(tmp) / "docker.jsonl"),
                HOSTNAME="fixture-gateway",
-               BRUCE_DB=db, BRUCE_BIND=f"127.0.0.1:{port}")
+               BRUCE_TEST_SLACK_PORT=str(port), BRUCE_DB=db, BRUCE_BIND=f"127.0.0.1:{port}")
 
     def request(data, key=b"smoke-secret"):
         body = json.dumps(data).encode()

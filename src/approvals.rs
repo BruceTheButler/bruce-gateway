@@ -345,6 +345,7 @@ mod tests {
         let db = Connection::open_in_memory().unwrap();
         crate::init(&db).unwrap();
         let app = crate::App {
+            identity: crate::behavior::SlackIdentity::default(),
             db: Arc::new(Mutex::new(db)),
             secret: "test".into(),
             workspace: "T1".into(),
