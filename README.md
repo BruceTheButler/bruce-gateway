@@ -194,29 +194,15 @@ through the existing global workspace skill catalogue.
 Configure connections with the existing `configuration` tool and Slack
 approval. The setting is stored in the current gateway worker's SQLite DB.
 Apply the same definition in another worker DB when that agent needs access.
-For example, the following value grants only Adrian access on that worker.
+For example, this setting grants one agent access to a status endpoint.
 
 ```json
 {
-  "woolworths": {
-    "origin": "https://www.woolworths.com.au",
-    "routes": [
-      {"method": "GET", "path": "/apis/ui/Trolley"},
-      {"method": "POST", "path": "/api/v3/ui/trolley/update"},
-      {"method": "POST", "path": "/apis/ui/Search/products"},
-      {"method": "GET", "path": "/apis/ui/product/detail/{id}"},
-      {"method": "GET", "path": "/api/v3/ui/ProductRecommendation/ReorderItems/DAAS-QuickReorder"}
-    ],
-    "accounts": {"adrian": "personal"},
-    "authentication": {
-      "kind": "cookies",
-      "check": {
-        "path": "/api/ui/v2/bootstrap",
-        "pointer": "/ShopperRequest/IsGuest",
-        "equals": false,
-        "renew_path": "/auth/heartbeat"
-      }
-    }
+  "status-api": {
+    "origin": "https://api.example.com",
+    "routes": [{"method": "GET", "path": "/v1/status"}],
+    "accounts": {"example-agent": "status-reader"},
+    "authentication": {"kind": "header", "name": "Authorization"}
   }
 }
 ```
@@ -230,8 +216,4 @@ authentication uses `{"kind":"header","name":"Authorization"}` or an
 Cookie authentication accepts a JSON array of Set-Cookie strings with their
 attributes. The worker saves cookie updates atomically in its cookie-store
 format. For checked sessions it treats the check as read-only and persists
-renewal updates. Provision Woolworths cookies outside the gateway through
-the interactive login flow.
-
-Put the Woolworths API skill under `.agents/global-skills/woolworths-shopping`
-in the shared workspace skill content available to the relevant workers.
+renewal updates.
