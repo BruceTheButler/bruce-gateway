@@ -381,6 +381,10 @@ async fn run(
     }
     let connectors = crate::mcp::catalog(&db).await;
     let mut tools = dynamic_tools();
+    tools
+        .as_array_mut()
+        .expect("tool array")
+        .push(crate::authenticated_http::tool());
     if crate::agents::secondary() {
         tools.as_array_mut().expect("tool array").retain(|tool| {
             !matches!(
@@ -537,6 +541,7 @@ async fn run(
                         Some(
                             "sandbox_exec"
                                 | "configuration"
+                                | "authenticated_http"
                                 | "repo_checkout"
                                 | "repo_fetch"
                                 | "repo_push"
@@ -554,6 +559,8 @@ async fn run(
                     server.call(&db, entry, args).await
                 } else if tool == Some("github_sign_in") {
                     crate::github::sign_in_tool(&db, sender, origin, args)
+                } else if tool == Some("authenticated_http") {
+                    crate::authenticated_http::call(&db, args).await
                 } else if tool == Some("configuration") {
                     crate::model::config_call(&db, args, &models, origin)
                 } else if matches!(

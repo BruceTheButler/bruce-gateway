@@ -182,3 +182,56 @@ when both scopes use the same directory name.
 Skill discovery uses /usr/bin/python3 in the workspace container. For deployments
 with separate agent workspaces, mount the same shared directory at
 `/workspace/.agents/global-skills` in each sandbox to share global skills.
+
+### Authenticated HTTP
+
+`authenticated_http` provides `list` and `request` actions. The list exposes
+the origin, methods and routes available to the current runtime agent.
+Requests take a connection name, method, relative path, optional string query
+parameters and optional JSON body. API skills can supply schemas and workflows
+through the existing global workspace skill catalogue.
+
+Configure connections with the existing `configuration` tool and Slack
+approval. The setting is stored in the current gateway worker's SQLite DB.
+Apply the same definition in another worker DB when that agent needs access.
+For example, the following value grants only Adrian access on that worker.
+
+```json
+{
+  "woolworths": {
+    "origin": "https://www.woolworths.com.au",
+    "routes": [
+      {"method": "GET", "path": "/apis/ui/Trolley"},
+      {"method": "POST", "path": "/api/v3/ui/trolley/update"},
+      {"method": "POST", "path": "/apis/ui/Search/products"},
+      {"method": "GET", "path": "/apis/ui/product/detail/{id}"},
+      {"method": "GET", "path": "/api/v3/ui/ProductRecommendation/ReorderItems/DAAS-QuickReorder"}
+    ],
+    "accounts": {"adrian": "personal"},
+    "authentication": {
+      "kind": "cookies",
+      "check": {
+        "path": "/api/ui/v2/bootstrap",
+        "pointer": "/ShopperRequest/IsGuest",
+        "equals": false,
+        "renew_path": "/auth/heartbeat"
+      }
+    }
+  }
+}
+```
+
+Provision the credential as a gateway-only file at
+`/auth-secrets/http-accounts/<agent-id>/<origin-host[:port]>/<account-name>`.
+The runtime identity and canonical origin are part of the credential path.
+Use gateway-owned directories and mode 0600 for each credential. Header
+authentication uses `{"kind":"header","name":"Authorization"}` or an
+`X-…` header name, with the complete header value as the file contents.
+Cookie authentication accepts a JSON array of Set-Cookie strings with their
+attributes. The worker saves cookie updates atomically in its cookie-store
+format. For checked sessions it treats the check as read-only and persists
+renewal updates. Provision Woolworths cookies outside the gateway through
+the interactive login flow.
+
+Put the Woolworths API skill under `.agents/global-skills/woolworths-shopping`
+in the shared workspace skill content available to the relevant workers.

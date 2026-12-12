@@ -152,9 +152,20 @@ const SANDBOX: Setting = Setting {
     encode: crate::sandbox::encode_settings,
 };
 
+const HTTP_CONNECTIONS: Setting = Setting {
+    key: "http_connections",
+    label: "authenticated HTTP connections",
+    description: "Allowed HTTPS routes and agent-to-account bindings. Supply credential names only. An empty object removes all connections.",
+    value_schema: crate::authenticated_http::schema,
+    default_raw: "{}",
+    decode: |raw| serde_json::from_str(&raw),
+    encode: crate::authenticated_http::encode,
+};
+
 const SETTINGS: &[Setting] = &[
     MODEL,
     MCP_SERVERS,
+    HTTP_CONNECTIONS,
     GITHUB_USERNAME,
     SLACK_ALLOWED_USERS,
     SANDBOX,
@@ -171,6 +182,12 @@ pub fn default_raw(key: &str) -> Option<&'static str> {
         .iter()
         .find(|setting| setting.key == key)
         .map(|setting| setting.default_raw)
+}
+
+pub fn http_connections(db: &Connection) -> rusqlite::Result<String> {
+    Ok(HTTP_CONNECTIONS
+        .read(db)?
+        .unwrap_or_else(|| HTTP_CONNECTIONS.default_raw.into()))
 }
 
 pub fn mcp_options(db: &Connection) -> Result<Value, &'static str> {
