@@ -18,6 +18,7 @@ use std::{
 
 mod agents;
 mod approvals;
+mod authenticated_http;
 mod behavior;
 mod codex;
 mod diagnostics;
