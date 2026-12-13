@@ -187,8 +187,7 @@ pub fn tool() -> Value {
 }
 
 pub async fn call(db: &crate::Db, args: &Value) -> Value {
-    let agent = std::env::var("BRUCE_INTERNAL_AGENT_ID")
-        .unwrap_or_else(|_| crate::agents::DEFAULT_AGENT_ID.to_owned());
+    let agent = crate::agents::id();
     match execute(db, &agent, args).await {
         Ok(result) => result,
         Err((stage, reason)) => {

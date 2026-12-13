@@ -9,7 +9,7 @@ use tokio::{process::Command, sync::Mutex, time::timeout};
 const OWNER: &str = "org.bruce.gateway.sandbox-agent";
 const VERSION: &str = "org.bruce.gateway.sandbox-version";
 const REPOS_TARGET: &str = "/repos";
-const IMAGE: &str = "big-bruce-gateway-sandbox:latest";
+const IMAGE: &str = "bruce-gateway-sandbox:latest";
 
 static PROVISION: Mutex<()> = Mutex::const_new(());
 
@@ -72,10 +72,6 @@ fn checked(output: std::process::Output, operation: &str) -> io::Result<Vec<u8>>
             String::from_utf8_lossy(&output.stderr).trim()
         )))
     }
-}
-
-fn agent_id() -> String {
-    env::var("BRUCE_INTERNAL_AGENT_ID").unwrap_or_else(|_| crate::agents::DEFAULT_AGENT_ID.into())
 }
 
 #[derive(Deserialize)]
@@ -156,7 +152,7 @@ fn repo_bind() -> io::Result<Option<Bind>> {
             "repository root must be an existing canonical gateway bind path",
         ));
     }
-    let agent = agent_id();
+    let agent = crate::agents::id();
     if agent.is_empty()
         || !agent
             .bytes()
@@ -345,8 +341,18 @@ pub async fn container() -> io::Result<String> {
     provision().await
 }
 
+fn resolve_image(override_image: Option<String>) -> String {
+    override_image
+        .or_else(|| {
+            env::var("BRUCE_SANDBOX_IMAGE")
+                .ok()
+                .filter(|image| !image.is_empty())
+        })
+        .unwrap_or_else(|| IMAGE.into())
+}
+
 pub fn repository_image() -> io::Result<String> {
-    Ok(sandbox_config()?.image.unwrap_or_else(|| IMAGE.into()))
+    Ok(resolve_image(sandbox_config()?.image))
 }
 
 pub async fn repository_source() -> io::Result<String> {
@@ -362,12 +368,12 @@ pub async fn repository_source() -> io::Result<String> {
 }
 
 async fn provision() -> io::Result<String> {
-    let agent = agent_id();
+    let agent = crate::agents::id();
     let name = format!("bruce-managed-sandbox-{agent}");
     let _guard = PROVISION.lock().await;
     let config = sandbox_config()?;
     let network = config.network.unwrap_or_else(|| "none".into());
-    let image = config.image.unwrap_or_else(|| IMAGE.into());
+    let image = resolve_image(config.image);
 
     let image_id = checked(
         docker(&["image", "inspect", "--format", "{{.Id}}", &image]).await?,

@@ -417,6 +417,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     if secondary != agents::secondary() {
         return Err(std::io::Error::other("invalid agent worker invocation").into());
     }
+    agents::validate_id()?;
     let socket_token = env("SLACK_APP_TOKEN").ok().or_else(|| {
         std::fs::read_to_string("/run/secrets/slack_app")
             .ok()
