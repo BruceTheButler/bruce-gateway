@@ -310,3 +310,34 @@ cursor pagination. Use `files.uploadWorkspace` with a workspace path to share
 a file up to 20 MiB. The gateway reads the file inside the agent's sandbox and
 uses Slack's external upload flow. Provide `channel_id` and optionally
 `thread_ts` to choose a destination. Slack's `files:write` scope is required.
+
+### Bruce Settings through Cloudflare Access
+
+The Settings site starts with account linking at `/settings/identities`. It runs
+on a separate optional listener. Give `BRUCE_SETTINGS_BIND` a private address
+reachable from cloudflared, and point a dedicated Cloudflare Tunnel hostname at
+that listener. Do not publish the listener port on the host. Configure a
+self-hosted Access application covering the entire hostname with Google as its
+only sign-in provider and an explicit user policy. Use the application's
+audience tag for tunnel origin Access validation and gateway validation.
+
+Set `web_settings` through the existing Slack-approved configuration tool:
+
+```json
+{
+  "team_hostname": "example.cloudflareaccess.com",
+  "audience": "<64-character Access application audience tag>",
+  "origin": "https://settings.example.com",
+  "admins": ["owner@example.com"]
+}
+```
+
+The Slack bot needs `users:read` to look up workspace members. No Slack email
+scope is required. Settings administrators can look up Google accounts that have
+visited the site and Slack members in the configured workspace. They can also
+enter a Google email and Slack username before either account is known. A
+pending Google email resolves on a matching Access sign-in. A pending Slack
+username resolves when it appears in the workspace directory. Bruce retains
+the Access issuer and subject and Slack workspace and member IDs once resolved.
+Links do not grant Slack, Cloudflare Access, agent, or connection permissions.
+Other signed-in users can see their own link status.

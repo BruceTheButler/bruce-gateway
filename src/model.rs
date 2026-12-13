@@ -221,7 +221,22 @@ pub fn slack_denied_methods(db: &Connection) -> Result<Vec<String>, &'static str
         .map_err(|_| "settings_decode_failed")
 }
 
+const WEB_SETTINGS: Setting = Setting {
+    key: "web_settings",
+    label: "Bruce Settings website",
+    description: "Cloudflare Access team hostname, application audience, HTTPS origin and Google emails allowed to manage identity links. Set null to disable.",
+    value_schema: crate::settings::schema,
+    default_raw: "null",
+    decode: |raw| serde_json::from_str(&raw),
+    encode: crate::settings::encode,
+};
+
+pub fn web_settings(db: &Connection) -> rusqlite::Result<Option<String>> {
+    WEB_SETTINGS.read(db)
+}
+
 const SETTINGS: &[Setting] = &[
+    WEB_SETTINGS,
     SLACK_DENIED_METHODS,
     MODEL,
     ADDITIONAL_INSTRUCTIONS,

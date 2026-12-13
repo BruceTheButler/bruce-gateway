@@ -7,6 +7,7 @@ const ALLOCATE_UPLOAD: &str = "files.getUploadURLExternal";
 const COMPLETE_UPLOAD: &str = "files.completeUploadExternal";
 const DENIED_METHODS: &[&str] = &["conversations.join", "channels.join"];
 
+#[derive(Clone)]
 pub struct SlackApi {
     client: reqwest::Client,
     endpoint: String,
