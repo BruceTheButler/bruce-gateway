@@ -16,6 +16,48 @@ const MAX_FRAME: u64 = 512 * 1024;
 
 const RUNTIMES: [&str; 3] = ["grafana", "github", "paprika"];
 
+const CONNECTOR_DIR: &str = "/opt/bruce-mcp";
+const LEGACY_GRAFANA_TOOLS: &[&str] = &[
+    "alerting_manage_routing",
+    "alerting_routing_write",
+    "alerting_rules_read",
+    "alerting_rules_write",
+    "alerting_silences_read",
+    "alerting_silences_write",
+    "analyze_loki_labels",
+    "check_datasources_health",
+    "create_annotation",
+    "create_folder",
+    "delete_annotation",
+    "generate_deeplink",
+    "get_annotation_tags",
+    "get_annotations",
+    "get_dashboard_by_uid",
+    "get_dashboard_panel_queries",
+    "get_dashboard_property",
+    "get_dashboard_summary",
+    "get_datasource",
+    "get_query_examples",
+    "list_dashboard_versions",
+    "list_datasources",
+    "list_loki_label_names",
+    "list_loki_label_values",
+    "list_prometheus_label_names",
+    "list_prometheus_label_values",
+    "list_prometheus_metric_metadata",
+    "list_prometheus_metric_names",
+    "query_loki_logs",
+    "query_loki_patterns",
+    "query_loki_stats",
+    "query_prometheus",
+    "query_prometheus_histogram",
+    "run_panel_query",
+    "search_dashboards",
+    "search_folders",
+    "update_annotation",
+    "update_dashboard",
+];
+
 #[derive(Default)]
 pub struct Server {
     name: String,
@@ -27,9 +69,10 @@ pub struct Server {
     editable_url: Option<String>,
     github_oauth: bool,
     tools: BTreeMap<String, Tool>,
+    stateful_connection: Option<tokio::sync::Mutex<Option<Connection>>>,
 }
 
-fn runtime(name: &str) -> Result<Server, &'static str> {
+fn builtin_runtime(name: &str) -> Result<Server, &'static str> {
     let mut server = Server {
         name: name.into(),
         ..Server::default()
@@ -50,51 +93,6 @@ fn runtime(name: &str) -> Result<Server, &'static str> {
             server.secret_files.insert(
                 "GRAFANA_SERVICE_ACCOUNT_TOKEN_FILE".into(),
                 "/run/bruce-mcp/grafana-token".into(),
-            );
-            server.allow_tools = Some(
-                [
-                    "alerting_manage_routing",
-                    "alerting_routing_write",
-                    "alerting_rules_read",
-                    "alerting_rules_write",
-                    "alerting_silences_read",
-                    "alerting_silences_write",
-                    "analyze_loki_labels",
-                    "check_datasources_health",
-                    "create_annotation",
-                    "create_folder",
-                    "delete_annotation",
-                    "generate_deeplink",
-                    "get_annotation_tags",
-                    "get_annotations",
-                    "get_dashboard_by_uid",
-                    "get_dashboard_panel_queries",
-                    "get_dashboard_property",
-                    "get_dashboard_summary",
-                    "get_datasource",
-                    "get_query_examples",
-                    "list_dashboard_versions",
-                    "list_datasources",
-                    "list_loki_label_names",
-                    "list_loki_label_values",
-                    "list_prometheus_label_names",
-                    "list_prometheus_label_values",
-                    "list_prometheus_metric_metadata",
-                    "list_prometheus_metric_names",
-                    "query_loki_logs",
-                    "query_loki_patterns",
-                    "query_loki_stats",
-                    "query_prometheus",
-                    "query_prometheus_histogram",
-                    "run_panel_query",
-                    "search_dashboards",
-                    "search_folders",
-                    "update_annotation",
-                    "update_dashboard",
-                ]
-                .into_iter()
-                .map(String::from)
-                .collect(),
             );
         }
         "github" => {
@@ -121,20 +119,7 @@ fn runtime(name: &str) -> Result<Server, &'static str> {
         }
         _ => return Err("unknown MCP runtime"),
     }
-    if crate::agents::secondary() && !server.secret_files.is_empty() {
-        let state =
-            std::env::var("BRUCE_GITHUB_STATE_DIR").map_err(|_| "agent_state_directory_missing")?;
-        for path in server.secret_files.values_mut() {
-            let filename = path.rsplit('/').next().expect("credential filename");
-            *path = format!("{state}/mcp/{filename}");
-        }
-        if name == "paprika" {
-            server.env.insert("HOME".into(), state.clone());
-            server
-                .env
-                .insert("PAPRIKA_STATE_ROOT".into(), format!("{state}/paprika"));
-        }
-    }
+
     Ok(server)
 }
 
@@ -151,14 +136,24 @@ pub struct Tool {
 struct Options {
     enabled: Option<bool>,
     url: Option<String>,
+    executable: Option<String>,
+    args: Option<Vec<String>>,
+    secret_files: Option<BTreeMap<String, String>>,
+    stateful: Option<bool>,
     allow_tools: Option<BTreeSet<String>>,
 }
 
 pub fn settings_schema(_: &[String]) -> Value {
-    json!({"type":"object","propertyNames":{"enum":RUNTIMES},"additionalProperties":{
+    json!({"type":"object","propertyNames":{"pattern":"^[A-Za-z0-9_-]{1,32}$"},"additionalProperties":{
         "type":"object","additionalProperties":false,
-        "properties":{"enabled":{"type":"boolean"},"url":{"type":"string"},
-        "allow_tools":{"type":"array","items":{"type":"string"}}}
+        "properties":{
+            "enabled":{"type":"boolean"},"url":{"type":"string"},
+            "executable":{"type":"string","description":"Filename of a trusted stdio executable installed in /opt/bruce-mcp"},
+            "args":{"type":"array","items":{"type":"string"}},
+            "secret_files":{"type":"object","additionalProperties":{"type":"string","description":"Credential filename from the agent's MCP credential directory"}},
+            "stateful":{"type":"boolean","description":"Reuse the tool-call connection within a turn"},
+            "allow_tools":{"type":"array","items":{"type":"string"},"description":"Omit to expose all discovered tools"}
+        }
     }})
 }
 
@@ -167,12 +162,11 @@ pub fn available_runtimes() -> Value {
         RUNTIMES
             .into_iter()
             .filter_map(|name| {
-                let server = runtime(name).ok()?;
+                let server = builtin_runtime(name).ok()?;
                 Some((
                     name.into(),
                     json!({
-                        "requires_url":server.editable_url.is_some(),
-                        "allow_tools":server.allow_tools
+                        "requires_url":server.editable_url.is_some()
                     }),
                 ))
             })
@@ -180,12 +174,98 @@ pub fn available_runtimes() -> Value {
     )
 }
 
-fn configured_servers(value: Value) -> Result<Vec<Server>, &'static str> {
+fn filename(value: &str) -> bool {
+    !value.is_empty()
+        && !matches!(value, "." | "..")
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
+}
+
+fn configured_runtime(
+    name: &str,
+    options: &Options,
+    connector_dir: &str,
+) -> Result<Server, &'static str> {
+    if RUNTIMES.contains(&name) {
+        if options.executable.is_some()
+            || options.args.is_some()
+            || options.secret_files.is_some()
+            || options.stateful.is_some()
+        {
+            return Err("builtin_runtime_launch_options");
+        }
+        return builtin_runtime(name);
+    }
+
+    let executable = options
+        .executable
+        .as_deref()
+        .filter(|value| filename(value))
+        .ok_or("invalid_connector_executable_filename")?;
+    let args = options.args.clone().unwrap_or_default();
+    if args.iter().any(|arg| arg.contains('\0')) {
+        return Err("invalid_connector_argument");
+    }
+    let mut secret_files = BTreeMap::new();
+    for (key, basename) in options.secret_files.iter().flatten() {
+        if !key.ends_with("_FILE")
+            || !key
+                .bytes()
+                .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit() || byte == b'_')
+            || !filename(basename)
+        {
+            return Err("invalid_connector_credential_reference");
+        }
+        secret_files.insert(key.clone(), format!("/run/bruce-mcp/{basename}"));
+    }
+    Ok(Server {
+        name: name.into(),
+        command: format!("{connector_dir}/{executable}"),
+        args,
+        secret_files,
+        stateful_connection: options
+            .stateful
+            .unwrap_or_default()
+            .then(|| tokio::sync::Mutex::new(None)),
+        ..Server::default()
+    })
+}
+
+fn scope_credentials(server: &mut Server) -> Result<(), &'static str> {
+    if crate::agents::secondary() && !server.secret_files.is_empty() {
+        let state =
+            std::env::var("BRUCE_GITHUB_STATE_DIR").map_err(|_| "agent_state_directory_missing")?;
+        for path in server.secret_files.values_mut() {
+            let filename = path.rsplit('/').next().expect("credential filename");
+            *path = format!("{state}/mcp/{filename}");
+        }
+        if server.name == "paprika" {
+            server.env.insert("HOME".into(), state.clone());
+            server
+                .env
+                .insert("PAPRIKA_STATE_ROOT".into(), format!("{state}/paprika"));
+        }
+    }
+    Ok(())
+}
+
+fn configured_servers(value: Value, connector_dir: &str) -> Result<Vec<Server>, &'static str> {
     let registrations: BTreeMap<String, Options> = serde_json::from_value(value)
-        .map_err(|_| "use an object keyed by MCP runtime name with enabled, url or allow_tools")?;
+        .map_err(|_| "use an object keyed by MCP runtime name with connector settings")?;
     let mut enabled = Vec::new();
     for (name, options) in registrations {
-        let mut server = runtime(&name)?;
+        if name.len() > 32
+            || name.is_empty()
+            || name.contains("__")
+            || !name
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"_-".contains(&byte))
+        {
+            return Err("invalid_mcp_runtime_name");
+        }
+        let mut server = configured_runtime(&name, &options, connector_dir)?;
+        scope_credentials(&mut server)?;
         if let Some(url) = options.url {
             let key = server
                 .editable_url
@@ -204,16 +284,7 @@ fn configured_servers(value: Value) -> Result<Vec<Server>, &'static str> {
             }
             server.env.insert(key.clone(), parsed.into());
         }
-        if let Some(tools) = options.allow_tools {
-            if server
-                .allow_tools
-                .as_ref()
-                .is_some_and(|allowed| !tools.is_subset(allowed))
-            {
-                return Err("allow_tools must be drawn from the runtime allowlist");
-            }
-            server.allow_tools = Some(tools);
-        }
+        server.allow_tools = options.allow_tools;
         if options.enabled.unwrap_or(true) {
             if server
                 .editable_url
@@ -228,19 +299,54 @@ fn configured_servers(value: Value) -> Result<Vec<Server>, &'static str> {
     Ok(enabled)
 }
 
+// Save the old Grafana filter as ordinary configuration on existing databases.
+pub fn migrate(db: &rusqlite::Connection) -> rusqlite::Result<()> {
+    let tx = db.unchecked_transaction()?;
+    if tx.execute(
+        "INSERT OR IGNORE INTO settings VALUES ('$mcp_explicit_allowlist', '1')",
+        [],
+    )? == 1
+    {
+        let tools = json!(LEGACY_GRAFANA_TOOLS).to_string();
+        tx.execute(
+            "UPDATE settings SET value=json_set(value, '$.grafana.allow_tools', json(?1))
+             WHERE key='mcp_servers' AND CASE WHEN json_valid(value) THEN
+                 json_type(value, '$.grafana')='object'
+                 AND coalesce(json_type(value, '$.grafana.allow_tools'), 'null')='null'
+             END",
+            [&tools],
+        )?;
+        // An old approval card did not disclose that omission would expose all tools.
+        tx.execute(
+            "UPDATE config_approvals SET status='stale'
+             WHERE setting_key='mcp_servers' AND status='pending'
+             AND CASE WHEN json_valid(proposed) THEN
+                 json_type(proposed, '$.grafana')='object'
+                 AND coalesce(json_type(proposed, '$.grafana.allow_tools'), 'null')='null'
+             END",
+            [],
+        )?;
+    }
+    tx.commit()
+}
+
 pub fn encode_options(value: Value, _: &[String]) -> Result<String, &'static str> {
     let raw = value.to_string();
-    // The Slack section must fit the full previous and proposed values.
-    if raw.len() > 1400 {
+    // Keep each registration list readable in the Slack approval message.
+    if raw.len() > 2800 {
         return Err("MCP settings exceed the size supported by the Slack approval card");
     }
-    configured_servers(value)?;
+    configured_servers(value, CONNECTOR_DIR)?;
     Ok(raw)
 }
 
 pub async fn catalog(db: &crate::Db) -> Vec<Server> {
+    catalog_in(db, CONNECTOR_DIR).await
+}
+
+async fn catalog_in(db: &crate::Db, connector_dir: &str) -> Vec<Server> {
     let options = crate::model::mcp_options(&db.lock().expect("db lock"));
-    let servers = match options.and_then(configured_servers) {
+    let servers = match options.and_then(|value| configured_servers(value, connector_dir)) {
         Ok(servers) => servers,
         Err(reason) => {
             crate::diagnostics::event("mcp", "mcp_config", reason);
@@ -348,10 +454,23 @@ impl Server {
         // holding its shared lease. Allow the sync to finish and release it.
         let timeout_seconds = if self.name == "paprika" { 240 } else { 60 };
         let result = tokio::time::timeout(Duration::from_secs(timeout_seconds), async {
-            let mut conn = Connection::initialize(self, db).await?;
-            let result = conn
-                .request(2, "tools/call", json!({"name":tool.name,"arguments":args}))
-                .await?;
+            let params = json!({"name":tool.name,"arguments":args});
+            let result = if let Some(connection) = &self.stateful_connection {
+                // State belongs to the connector process for this turn.
+                let mut slot = connection.lock().await;
+                let mut conn = match slot.take() {
+                    Some(conn) => conn,
+                    None => Connection::initialize(self, db).await?,
+                };
+                let result = conn.call_tool(params).await?;
+                *slot = Some(conn);
+                result
+            } else {
+                Connection::initialize(self, db)
+                    .await?
+                    .call_tool(params)
+                    .await?
+            };
             if result["isError"] == true {
                 crate::diagnostics::event(&self.name, &tool.name, "upstream_tool_error");
                 return None;
@@ -395,6 +514,7 @@ struct Connection {
     _child: Child,
     input: ChildStdin,
     output: BufReader<ChildStdout>,
+    next_call_id: u64,
 }
 
 impl Connection {
@@ -447,6 +567,7 @@ impl Connection {
         Ok(Self {
             input: child.stdin.take().expect("piped stdin"),
             output: BufReader::new(child.stdout.take().expect("piped stdout")),
+            next_call_id: 2,
             _child: child,
         })
     }
@@ -455,6 +576,12 @@ impl Connection {
         let mut bytes = serde_json::to_vec(&frame).ok()?;
         bytes.push(b'\n');
         self.input.write_all(&bytes).await.ok()
+    }
+
+    async fn call_tool(&mut self, params: Value) -> Option<Value> {
+        let id = self.next_call_id;
+        self.next_call_id += 1;
+        self.request(id, "tools/call", params).await
     }
 
     async fn request(&mut self, id: u64, method: &str, params: Value) -> Option<Value> {
@@ -505,7 +632,11 @@ mod tests {
     use super::*;
 
     fn grafana() -> Server {
-        runtime("grafana").unwrap()
+        builtin_runtime("grafana").unwrap()
+    }
+
+    fn configured(value: Value) -> Result<Vec<Server>, &'static str> {
+        configured_servers(value, CONNECTOR_DIR)
     }
 
     #[test]
@@ -517,23 +648,23 @@ mod tests {
         crate::init(&conn).unwrap();
         let db = std::sync::Arc::new(std::sync::Mutex::new(conn));
         assert!(rt.block_on(catalog(&db)).is_empty());
-        let allowed = grafana().allow_tools.unwrap();
+        let allowed = LEGACY_GRAFANA_TOOLS;
         for name in [
             "query_loki_logs",
             "query_prometheus",
             "update_dashboard",
             "alerting_rules_write",
         ] {
-            assert!(allowed.contains(name));
+            assert!(allowed.contains(&name));
         }
         for name in ["create_datasource", "update_datasource"] {
-            assert!(!allowed.contains(name));
+            assert!(!allowed.contains(&name));
         }
     }
 
     #[test]
     fn grafana_registration_preserves_runtime_controls() {
-        let servers = configured_servers(
+        let servers = configured(
             json!({"grafana":{"url":"https://grafana.example/grafana","allow_tools":["query_loki_logs"]}}),
         ).unwrap();
         let server = &servers[0];
@@ -545,25 +676,25 @@ mod tests {
             Some(BTreeSet::from(["query_loki_logs".into()]))
         );
         assert!(
-            configured_servers(json!({"grafana":{"enabled":false}}))
+            configured(json!({"grafana":{"enabled":false}}))
                 .unwrap()
                 .is_empty()
         );
         for invalid in [
             json!({"grafana":{"command":"/bin/sh"}}),
-            json!({"grafana":{"allow_tools":["create_datasource"]}}),
+            json!({"grafana":{"args":[]}}),
             json!({"grafana":{"url":"https://user:secret@grafana.example"}}),
             json!({"unknown":{"enabled":true}}),
         ] {
-            assert!(configured_servers(invalid).is_err());
+            assert!(configured(invalid).is_err());
         }
     }
 
     #[test]
     fn installed_runtimes_require_explicit_registration() {
-        assert!(configured_servers(json!({})).unwrap().is_empty());
-        assert!(configured_servers(json!({"grafana":{}})).is_err());
-        let servers = configured_servers(json!({
+        assert!(configured(json!({})).unwrap().is_empty());
+        assert!(configured(json!({"grafana":{}})).is_err());
+        let servers = configured(json!({
             "paprika": {},
             "github": {"allow_tools": ["get_me"]}
         }))
@@ -582,6 +713,118 @@ mod tests {
     }
 
     #[test]
+    fn migration_preserves_legacy_grafana_filter_once() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        crate::init(&conn).unwrap();
+        conn.execute(
+            "DELETE FROM settings WHERE key='$mcp_explicit_allowlist'",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO settings VALUES ('mcp_servers', ?1)",
+            [json!({"grafana":{"url":"https://grafana.example"},"github":{}}).to_string()],
+        )
+        .unwrap();
+        migrate(&conn).unwrap();
+        let value = crate::model::mcp_options(&conn).unwrap();
+        assert_eq!(value["grafana"]["allow_tools"], json!(LEGACY_GRAFANA_TOOLS));
+        assert_eq!(value["github"], json!({}));
+        conn.execute(
+            "UPDATE settings SET value=json_remove(value, '$.grafana.allow_tools') WHERE key='mcp_servers'", [],
+        ).unwrap();
+        migrate(&conn).unwrap();
+        let servers = configured(crate::model::mcp_options(&conn).unwrap()).unwrap();
+        assert!(servers[0].allow_tools.is_none());
+    }
+
+    #[test]
+    fn approved_connector_discovers_and_calls_tools_on_fresh_catalogs() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory =
+            std::env::temp_dir().join(format!("bruce-mcp-fixture-{}", std::process::id()));
+        std::fs::create_dir(&directory).unwrap();
+        let executable = directory.join("fixture");
+        let tools_file = directory.join("tools");
+        std::fs::write(&executable, r#"#!/usr/bin/python3
+import json, sys
+for line in sys.stdin:
+    request = json.loads(line)
+    if "id" not in request:
+        continue
+    match request["method"]:
+        case "initialize":
+            result = {"protocolVersion": "2025-06-18", "capabilities": {"tools": {}}}
+        case "tools/list":
+            with open(sys.argv[1]) as source:
+                result = {"tools": [{"name": name, "description": "fixture", "inputSchema": {"type": "object"}} for name in source.read().split()]}
+        case "tools/call":
+            result = {"content": [{"type": "text", "text": request["params"]["name"]}]}
+    print(json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": result}), flush=True)
+"#).unwrap();
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::write(&tools_file, "first").unwrap();
+
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        crate::init(&conn).unwrap();
+        let db = std::sync::Arc::new(std::sync::Mutex::new(conn));
+        let app = crate::App {
+            db: db.clone(),
+            secret: String::new(),
+            user: "U1".into(),
+            workspace: "T1".into(),
+            identity: Default::default(),
+        };
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let catalog = || rt.block_on(catalog_in(&db, directory.to_str().unwrap()));
+        let approve = |value: Value, receipt: &str| {
+            let response = crate::model::config_call(
+                &db,
+                &json!({"action":"propose","key":"mcp_servers","value":value}),
+                &[],
+                ("D1", "1.0"),
+            );
+            let id = response["approval_id"]
+                .as_i64()
+                .expect("Slack approval queued");
+            db.lock().unwrap().execute(
+                "UPDATE outbox SET receipt=?1 WHERE id=(SELECT outbox_id FROM config_approvals WHERE id=?2)",
+                rusqlite::params![receipt, id],
+            ).unwrap();
+            crate::approvals::handle(
+                &app,
+                json!({
+                    "team":{"id":"T1"},"user":{"id":"U1"},"channel":{"id":"D1"},
+                    "message":{"thread_ts":"1.0","ts":receipt},
+                    "actions":[{"action_id":"bruce_approve","value":id.to_string()}]
+                }),
+            )
+            .unwrap();
+        };
+        assert!(catalog().is_empty());
+        let mut settings = json!({"fixture":{"executable":"fixture","args":[tools_file]}});
+        approve(settings.clone(), "2.0");
+        let servers = catalog();
+        assert!(servers[0].find("fixture__first").is_some());
+        assert!(servers[0].find("fixture__new_tool").is_none());
+        std::fs::write(&tools_file, "first new_tool").unwrap();
+        let servers = catalog();
+        let tool = servers[0].find("fixture__new_tool").unwrap();
+        assert_eq!(
+            rt.block_on(servers[0].call(&db, tool, &json!({}))),
+            json!({"untrusted_mcp_text":["new_tool"]}),
+        );
+        settings["fixture"]["allow_tools"] = json!(["first"]);
+        approve(settings, "3.0");
+        assert!(catalog()[0].find("fixture__new_tool").is_none());
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
     fn stdio_discovery_filters_tools_and_calls_them() {
         let mut server = Server {
             name: "fixture".into(),
@@ -593,6 +836,7 @@ mod tests {
             editable_url: None,
             github_oauth: false,
             tools: BTreeMap::new(),
+            stateful_connection: None,
         };
         // A fixture sends each response only after reading its corresponding
         // request, and observes the notification before accepting a tool call.
@@ -606,7 +850,11 @@ mod tests {
               *'"method":"tools/list"'*)
                 printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"query_loki_logs","description":"fixture","inputSchema":{"type":"object"}},{"name":"create_datasource","description":"fixture","inputSchema":{"type":"object"}}]}}' ;;
               *'"method":"tools/call"'*'"name":"query_loki_logs"'*)
-                printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"content":[{"type":"text","text":"fixture log"}]}}' ;;
+                printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"content":[{"type":"text","text":"fixture log"}]}}'
+                if read -r next_call; then
+                    case "$next_call" in *'"id":3'*'"method":"tools/call"'*) ;; *) exit 6;; esac
+                    printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"content":[{"type":"text","text":"same process"}]}}'
+                fi ;;
               *) exit 5 ;;
             esac
         "#.into()];
@@ -627,6 +875,17 @@ mod tests {
         let tool = server.find("fixture__query_loki_logs").unwrap();
         let reply = rt.block_on(server.call(&db, tool, &json!({"logql":"{job=\"test\"}"})));
         assert_eq!(reply, json!({"untrusted_mcp_text":["fixture log"]}));
+        server.stateful_connection = Some(tokio::sync::Mutex::new(None));
+        let tool = server.find("fixture__query_loki_logs").unwrap();
+        assert_eq!(
+            rt.block_on(server.call(&db, tool, &json!({}))),
+            json!({"untrusted_mcp_text":["fixture log"]}),
+        );
+        assert_eq!(
+            rt.block_on(server.call(&db, tool, &json!({}))),
+            json!({"untrusted_mcp_text":["same process"]}),
+        );
+        server.stateful_connection = None;
         server.args[1] = server.args[1].replace(
             r#""id":2,"result":{"content":[{"type":"text","text":"fixture log"}]}"#,
             r#""id":2,"method":"sampling/createMessage","params":{}"#,

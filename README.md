@@ -71,6 +71,20 @@ files `grafana-token` and `paprika-account.json` under `/run/bruce-mcp` for the
 default agent and under the agent's `state_dir/mcp` for secondary agents. Each
 agent keeps its approved list in SQLite.
 
+The runtime image can install additional trusted stdio MCP executables in
+`/opt/bruce-mcp`. Keep that directory under deployment control and install only
+connector entry points intended to accept administrator-configured arguments.
+For example, add `"reports":{"executable":"reports-mcp","args":["--stdio"]}` to
+the approved setting. An optional `secret_files` object maps environment
+variables ending in `_FILE` to credential basenames in the agent's MCP
+credential directory. Supply credentials through those files. Set
+`stateful: true` for connectors that need to reuse their tool-call process
+within a turn. A fresh turn discovers the tools the connector currently offers.
+
+Omit `allow_tools` to expose all discovered tools, or set it to the tool names
+you want exposed. An empty list exposes none. On upgrade, existing Grafana
+registrations without a filter get the previous tool list saved explicitly.
+
 ## Per-agent sandbox configuration
 
 Authorised members can use the `configuration` tool to read or

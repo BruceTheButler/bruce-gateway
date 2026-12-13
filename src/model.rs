@@ -58,7 +58,7 @@ pub fn additional_instructions(db: &crate::Db) -> rusqlite::Result<String> {
 const MCP_SERVERS: Setting = Setting {
     key: "mcp_servers",
     label: "MCP server settings",
-    description: "Register installed MCP runtimes by name. A proposal replaces the registration list. An empty object removes all registrations.",
+    description: "Register installed MCP runtimes by name. For a custom connector, specify its executable filename. Omit allow_tools to expose all discovered tools. A proposal replaces the full list.",
     value_schema: crate::mcp::settings_schema,
     default_raw: "{}",
     decode: |raw| serde_json::from_str(&raw),
