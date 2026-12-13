@@ -3,15 +3,14 @@ use reqwest::{
     Client, Method, Url,
     header::{HeaderName, HeaderValue},
 };
-use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
     fs,
-    io::{BufReader, Read, Write},
+    io::{BufReader, Read},
     os::unix::fs::OpenOptionsExt,
-    path::{Path, PathBuf},
+    path::Path,
     sync::OnceLock,
     time::Duration,
 };
@@ -28,22 +27,6 @@ struct Connection {
     routes: Vec<Route>,
     accounts: BTreeMap<String, String>,
     authentication: Authentication,
-    linking: Option<GitHubDevice>,
-}
-
-#[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-struct GitHubDevice {
-    github_client_id: String,
-    github_username: String,
-}
-
-#[derive(Deserialize, Serialize, PartialEq, Eq)]
-struct Link {
-    connection: String,
-    account: String,
-    provider: GitHubDevice,
-    turn: Option<i64>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -56,8 +39,14 @@ struct Route {
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum Authentication {
-    Header { name: String },
-    Cookies { check: Option<SessionCheck> },
+    Header {
+        name: String,
+    },
+    #[serde(rename = "github_oauth")]
+    GitHubOAuth,
+    Cookies {
+        check: Option<SessionCheck>,
+    },
 }
 
 #[derive(Deserialize)]
@@ -73,9 +62,6 @@ struct SessionCheck {
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 enum Call {
     List {},
-    Link {
-        connection: String,
-    },
     Request {
         connection: String,
         method: String,
@@ -148,18 +134,10 @@ fn parse(value: Value) -> Result<Connections, &'static str> {
         {
             return Err("invalid HTTP connection, origin, routes or account binding");
         }
-        if let Some(provider) = &connection.linking
-            && (connection.origin != "https://api.github.com"
-                || !matches!(&connection.authentication, Authentication::Header { name }
-                    if name.eq_ignore_ascii_case("authorization"))
-                || !valid_github_value(&provider.github_client_id, 128)
-                || !valid_github_value(&provider.github_username, 39))
-        {
-            return Err(
-                "GitHub device linking requires api.github.com, Authorization, a client ID and a username",
-            );
-        }
         match &connection.authentication {
+            Authentication::GitHubOAuth if connection.origin != "https://api.github.com" => {
+                return Err("GitHub OAuth requires https://api.github.com");
+            }
             Authentication::Header { name }
                 if HeaderName::from_bytes(name.as_bytes()).is_err()
                     || !(name.eq_ignore_ascii_case("authorization")
@@ -180,14 +158,6 @@ fn parse(value: Value) -> Result<Connections, &'static str> {
     Ok(connections)
 }
 
-fn valid_github_value(value: &str, max: usize) -> bool {
-    !value.is_empty()
-        && value.len() <= max
-        && value
-            .bytes()
-            .all(|c| c.is_ascii_alphanumeric() || c == b'-')
-}
-
 pub fn encode(value: Value, _: &[String]) -> Result<String, &'static str> {
     parse(value.clone())?;
     Ok(value.to_string())
@@ -202,16 +172,14 @@ pub fn schema(_: &[String]) -> Value {
                 "method":{"enum":["GET","HEAD","POST","PUT","PATCH","DELETE"]},
                 "path":{"type":"string","description":"Exact path or a path ending in /{id} for one numeric segment"}
             },"additionalProperties":false}},
-            "accounts":{"type":"object","description":"Runtime agent IDs mapped to operator-provisioned credential names","additionalProperties":{"type":"string"}},
-            "linking":{"type":"object","additionalProperties":false,
-                "required":["github_client_id","github_username"],
-                "properties":{"github_client_id":{"type":"string"},"github_username":{"type":"string"}}},
+            "accounts":{"type":"object","description":"Runtime agent IDs mapped to credential names or the expected GitHub login (lowercase)","additionalProperties":{"type":"string"}},
             "authentication":{"oneOf":[
                 {"type":"object","required":["kind","name"],"properties":{"kind":{"const":"header"},"name":{"type":"string"}},"additionalProperties":false},
                 {"type":"object","required":["kind"],"properties":{"kind":{"const":"cookies"},"check":{
                     "type":"object","required":["path","pointer","equals","renew_path"],"additionalProperties":false,
                     "properties":{"path":{"type":"string"},"pointer":{"type":"string"},"equals":{},"renew_path":{"type":"string"}}
-                }},"additionalProperties":false}
+                }},"additionalProperties":false},
+                {"type":"object","required":["kind"],"properties":{"kind":{"const":"github_oauth"}},"additionalProperties":false}
             ]}
         }
     }})
@@ -219,18 +187,18 @@ pub fn schema(_: &[String]) -> Value {
 
 pub fn tool() -> Value {
     json!({"type":"function","name":"authenticated_http",
-        "description":"List authenticated HTTP connections available to this agent, make an allowed JSON request, or start browser account linking for a supported connection in this Slack DM. Credentials are handled by the gateway.",
+        "description":"List authenticated HTTP connections available to this agent, or make an allowed JSON request. Credentials are selected by the gateway.",
         "inputSchema":{"type":"object","required":["action"],"additionalProperties":false,"properties":{
-            "action":{"enum":["list","request","link"]},"connection":{"type":"string"},"method":{"type":"string"},
+            "action":{"enum":["list","request"]},"connection":{"type":"string"},"method":{"type":"string"},
             "path":{"type":"string","description":"Relative API path beginning with /, without a query string"},
             "query":{"type":"object","additionalProperties":{"type":"string"}},"body":{}
         }}
     })
 }
 
-pub async fn call(db: &crate::Db, args: &Value, sender: &str, context: (&str, &str)) -> Value {
+pub async fn call(db: &crate::Db, args: &Value) -> Value {
     let agent = crate::agents::id();
-    match execute(db, &agent, args, sender, context).await {
+    match execute(db, &agent, args).await {
         Ok(result) => result,
         Err((stage, reason)) => {
             crate::diagnostics::event("authenticated_http", stage, reason);
@@ -239,28 +207,15 @@ pub async fn call(db: &crate::Db, args: &Value, sender: &str, context: (&str, &s
     }
 }
 
-fn configured(db: &rusqlite::Connection) -> Result<Connections, Failure> {
-    let raw = crate::model::http_connections(db)
-        .map_err(|_| ("configuration", "settings_read_failed"))?;
-    serde_json::from_str(&raw)
-        .ok()
-        .and_then(|value| parse(value).ok())
-        .ok_or(("configuration", "invalid_settings"))
-}
-
-async fn execute(
-    db: &crate::Db,
-    agent: &str,
-    args: &Value,
-    sender: &str,
-    context: (&str, &str),
-) -> Result<Value, Failure> {
+async fn execute(db: &crate::Db, agent: &str, args: &Value) -> Result<Value, Failure> {
     let action =
         serde_json::from_value(args.clone()).map_err(|_| ("arguments", "invalid_arguments"))?;
-    if let Call::Link { connection } = action {
-        return queue_link(db, agent, sender, context, connection);
-    }
-    let config = configured(&db.lock().expect("db lock"))?;
+    let raw = crate::model::http_connections(&db.lock().expect("db lock"))
+        .map_err(|_| ("configuration", "settings_read_failed"))?;
+    let config = serde_json::from_str(&raw)
+        .ok()
+        .and_then(|value| parse(value).ok())
+        .ok_or(("configuration", "invalid_settings"))?;
     let Call::Request {
         connection: name,
         method,
@@ -272,7 +227,7 @@ async fn execute(
         let list: Vec<_> = config
             .iter()
             .filter(|(_, c)| c.accounts.contains_key(agent))
-            .map(|(name, c)| json!({"connection":name,"origin":c.origin,"routes":c.routes,"can_link":c.linking.is_some()}))
+            .map(|(name, c)| json!({"connection":name,"origin":c.origin,"routes":c.routes}))
             .collect();
         return Ok(json!({"connections":list}));
     };
@@ -307,7 +262,15 @@ async fn execute(
     if !query.is_empty() {
         url.query_pairs_mut().extend_pairs(query);
     }
-    let secret = credential_path(agent, &connection.origin, account);
+    let secret = Path::new("/auth-secrets/http-accounts")
+        .join(agent)
+        .join(
+            connection
+                .origin
+                .strip_prefix("https://")
+                .expect("validated origin"),
+        )
+        .join(account);
     let client = client()?;
     let method =
         Method::from_bytes(method.as_bytes()).map_err(|_| ("arguments", "invalid_method"))?;
@@ -316,6 +279,33 @@ async fn execute(
         request = request.json(&body);
     }
     match &connection.authentication {
+        Authentication::GitHubOAuth => {
+            let Some(token) = crate::auth::bearer_token(
+                db,
+                crate::auth::BearerSource::GitHubOAuth {
+                    expected_login: Some(account),
+                },
+            ) else {
+                crate::diagnostics::event(
+                    "authenticated_http",
+                    "credential",
+                    "github_sign_in_required_or_account_mismatch",
+                );
+                return Ok(json!({
+                    "error": "The configured GitHub account is unavailable. Use the existing GitHub sign-in for the expected account.",
+                    "stage": "credential"
+                }));
+            };
+            let mut value = HeaderValue::from_str(&format!("Bearer {token}"))
+                .map_err(|_| ("credential", "invalid_github_credential"))?;
+            value.set_sensitive(true);
+            send(
+                request.header(reqwest::header::AUTHORIZATION, value),
+                "request",
+                None,
+            )
+            .await
+        }
         Authentication::Header { name } => {
             let key = read_secret(&secret)?;
             let mut value = HeaderValue::from_str(key.trim())
@@ -344,306 +334,6 @@ async fn execute(
             Ok(result)
         }
     }
-}
-
-fn credential_path(agent: &str, origin: &str, account: &str) -> PathBuf {
-    Path::new("/auth-secrets/http-accounts")
-        .join(agent)
-        .join(origin.strip_prefix("https://").expect("validated origin"))
-        .join(account)
-}
-
-fn queue_link(
-    db: &crate::Db,
-    agent: &str,
-    sender: &str,
-    context: (&str, &str),
-    name: String,
-) -> Result<Value, Failure> {
-    if !context.0.starts_with('D') || sender.is_empty() || !identifier(agent) {
-        return Err(("authorize", "link_requires_slack_dm"));
-    }
-    let mut conn = db.lock().expect("db lock");
-    let config = configured(&conn)?;
-    let mut link = link_for(&config, agent, &name)?;
-    link.turn = crate::diagnostics::TURN.try_with(|id| *id).ok();
-    let plan = serde_json::to_string(&link).map_err(|_| ("link", "plan_encoding_failed"))?;
-    let tx = conn
-        .transaction()
-        .map_err(|_| ("link", "approval_write_failed"))?;
-    let active: bool = tx
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM config_approvals a JOIN outbox o ON o.id=a.outbox_id
-         WHERE a.setting_key=?1 AND (a.status IN ('authorized','linking')
-            OR (a.status='pending' AND o.state NOT IN ('failed','unknown'))))",
-            [crate::approvals::HTTP_LINK],
-            |row| row.get(0),
-        )
-        .map_err(|_| ("link", "approval_read_failed"))?;
-    if active {
-        return Err(("link", "link_already_pending"));
-    }
-    let approval = crate::approvals::queue_config(
-        &tx,
-        context,
-        crate::approvals::HTTP_LINK,
-        &format!(
-            "the {} connection as {}",
-            link.connection, link.provider.github_username
-        ),
-        sender,
-        &plan,
-    )
-    .map_err(|_| ("link", "approval_write_failed"))?;
-    tx.commit().map_err(|_| ("link", "approval_write_failed"))?;
-    Ok(json!({"status":"pending Slack approval","approval_id":approval["approval_id"]}))
-}
-
-fn link_for(config: &Connections, agent: &str, name: &str) -> Result<Link, Failure> {
-    let connection = config
-        .get(name)
-        .ok_or(("authorize", "connection_unavailable"))?;
-    let account = connection
-        .accounts
-        .get(agent)
-        .ok_or(("authorize", "connection_unavailable"))?;
-    let provider = connection
-        .linking
-        .clone()
-        .ok_or(("link", "linking_unavailable"))?;
-    Ok(Link {
-        connection: name.into(),
-        account: account.clone(),
-        provider,
-        turn: None,
-    })
-}
-
-pub async fn run_links(db: crate::Db) -> rusqlite::Result<()> {
-    loop {
-        let job = {
-            let mut conn = db.lock().expect("db lock");
-            let tx = conn.transaction()?;
-            let job = tx
-                .query_row(
-                    "SELECT id,channel,thread,proposed FROM config_approvals
-                 WHERE setting_key=?1 AND status='authorized' ORDER BY id LIMIT 1",
-                    [crate::approvals::HTTP_LINK],
-                    |row| {
-                        Ok((
-                            row.get::<_, i64>(0)?,
-                            row.get::<_, String>(1)?,
-                            row.get::<_, String>(2)?,
-                            row.get::<_, String>(3)?,
-                        ))
-                    },
-                )
-                .optional()?;
-            if let Some((id, ..)) = job.as_ref() {
-                tx.execute(
-                    "UPDATE config_approvals SET status='linking' WHERE id=?1",
-                    [id],
-                )?;
-            }
-            tx.commit()?;
-            job
-        };
-        let Some((id, channel, thread, raw)) = job else {
-            tokio::time::sleep(Duration::from_millis(500)).await;
-            continue;
-        };
-        let link = serde_json::from_str::<Link>(&raw).map_err(|_| ("link", "invalid_plan"));
-        let turn = link.as_ref().ok().and_then(|link| link.turn);
-        let attempt = async {
-            let result = match link {
-                Ok(link) => complete_link(&db, (&channel, &thread), link).await,
-                Err(error) => Err(error),
-            };
-            let (status, text) = match result {
-                Ok(()) => ("linked", "Account linked."),
-                Err((stage, reason)) => {
-                    crate::diagnostics::event("http_link", stage, reason);
-                    let text = match reason {
-                        "authorization_expired" => {
-                            "Account linking expired. Ask to link again for a fresh code."
-                        }
-                        "authorization_declined" => "Account linking was declined in GitHub.",
-                        "account_mismatch" => {
-                            "Account linking failed because the signed-in GitHub username did not match."
-                        }
-                        "binding_changed" => {
-                            "Account linking stopped because the connection settings changed."
-                        }
-                        _ => "Account linking failed. Ask me to try again.",
-                    };
-                    ("link_failed", text)
-                }
-            };
-            let mut conn = db.lock().expect("db lock");
-            let tx = conn.transaction()?;
-            crate::approvals::resolve(&tx, id, status, text)?;
-            tx.commit()
-        };
-        if let Some(turn) = turn {
-            crate::diagnostics::TURN.scope(turn, attempt).await?;
-        } else {
-            attempt.await?;
-        }
-    }
-}
-
-#[derive(Deserialize)]
-struct DeviceCode {
-    user_code: String,
-    device_code: String,
-    interval: u64,
-    expires_in: u64,
-}
-
-async fn device_request<T: serde::de::DeserializeOwned>(
-    client: &Client,
-    path: &str,
-    form: &[(&str, &str)],
-    stage: &'static str,
-) -> Result<T, Failure> {
-    let response = client
-        .post(format!("https://github.com{path}"))
-        .header("Accept", "application/json")
-        .form(form)
-        .send()
-        .await
-        .map_err(|error| (stage, crate::diagnostics::http_class(&error)))?;
-    if !response.status().is_success() {
-        crate::diagnostics::detail(
-            "http_link",
-            stage,
-            "http_rejected",
-            format_args!("status={}", response.status().as_u16()),
-        );
-        return Err((stage, "http_rejected"));
-    }
-    response
-        .json()
-        .await
-        .map_err(|error| (stage, crate::diagnostics::http_class(&error)))
-}
-
-async fn complete_link(db: &crate::Db, context: (&str, &str), link: Link) -> Result<(), Failure> {
-    let agent = crate::agents::id();
-    check_binding(&db.lock().expect("db lock"), &agent, &link)?;
-    let client = client()?;
-    let client_id = link.provider.github_client_id.as_str();
-    let code: DeviceCode = device_request(
-        client,
-        "/login/device/code",
-        &[("client_id", client_id)],
-        "device_code",
-    )
-    .await?;
-    if !valid_github_value(&code.user_code, 32)
-        || !valid_github_value(&code.device_code, 256)
-        || code.expires_in == 0
-        || code.interval == 0
-    {
-        return Err(("device_code", "invalid_response"));
-    }
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(code.expires_in.min(900));
-    let (text, blocks) = crate::github::device_card(&format!(
-        "Sign in to GitHub as {} and enter code {} to link the {} connection.",
-        link.provider.github_username, code.user_code, link.connection,
-    ));
-    db.lock()
-        .expect("db lock")
-        .execute(
-            "INSERT INTO outbox(channel,thread,text,blocks) VALUES (?1,?2,?3,?4)",
-            params![context.0, context.1, text, blocks.to_string()],
-        )
-        .map_err(|_| ("device_card", "outbox_write_failed"))?;
-    let token = tokio::time::timeout_at(deadline, poll_token(client, client_id, &code))
-        .await
-        .map_err(|_| ("device_token", "authorization_expired"))??;
-    let login = crate::github::login(client, &token)
-        .await
-        .ok_or(("verify", "account_lookup_failed"))?;
-    if !login.eq_ignore_ascii_case(&link.provider.github_username) {
-        return Err(("verify", "account_mismatch"));
-    }
-
-    save_link(db, &agent, &link, &token)
-}
-
-async fn poll_token(
-    client: &Client,
-    client_id: &str,
-    code: &DeviceCode,
-) -> Result<String, Failure> {
-    let mut interval = Duration::from_secs(code.interval.min(900));
-    loop {
-        tokio::time::sleep(interval).await;
-        let response: Value = device_request(
-            client,
-            "/login/oauth/access_token",
-            &[
-                ("client_id", client_id),
-                ("device_code", &code.device_code),
-                ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
-            ],
-            "device_token",
-        )
-        .await?;
-        match response["error"].as_str() {
-            Some("authorization_pending") => continue,
-            Some("slow_down") => interval += Duration::from_secs(5),
-            Some("expired_token") => return Err(("device_token", "authorization_expired")),
-            Some("access_denied") => return Err(("device_token", "authorization_declined")),
-            Some(_) => return Err(("device_token", "provider_rejected")),
-            None => {
-                return response["access_token"]
-                    .as_str()
-                    .filter(|token| {
-                        !token.is_empty()
-                            && token.len() <= 512
-                            && token
-                                .bytes()
-                                .all(|c| c.is_ascii_alphanumeric() || c == b'_')
-                    })
-                    .filter(|_| {
-                        response["token_type"]
-                            .as_str()
-                            .is_some_and(|kind| kind.eq_ignore_ascii_case("bearer"))
-                    })
-                    .map(str::to_owned)
-                    .ok_or(("device_token", "invalid_response"));
-            }
-        }
-    }
-}
-
-fn check_binding(conn: &rusqlite::Connection, agent: &str, link: &Link) -> Result<(), Failure> {
-    let mut current = link_for(&configured(conn)?, agent, &link.connection)
-        .map_err(|_| ("authorize", "binding_changed"))?;
-    current.turn = link.turn;
-    if current != *link {
-        return Err(("authorize", "binding_changed"));
-    }
-    Ok(())
-}
-
-fn save_link(db: &crate::Db, agent: &str, link: &Link, token: &str) -> Result<(), Failure> {
-    let conn = db.lock().expect("db lock");
-    check_binding(&conn, agent, link)?;
-    let path = credential_path(agent, "https://api.github.com", &link.account);
-    let dir = path.parent().expect("credential directory");
-    let mut builder = fs::DirBuilder::new();
-    use std::os::unix::fs::DirBuilderExt;
-    builder.recursive(true).mode(0o700);
-    builder
-        .create(dir)
-        .and_then(|_| write_credential(&path, |file| write!(file, "Bearer {token}")))
-        .map_err(|error| {
-            crate::diagnostics::io_error("http_link", "credential_write", &error);
-            ("credential_write", "credential_write_failed")
-        })
 }
 
 fn endpoint(connection: &Connection, path: &str) -> Url {
@@ -698,29 +388,19 @@ fn load_cookies(path: &Path, origin: &Url) -> Result<CookieStore, Failure> {
 }
 
 fn save_cookies(path: &Path, jar: &CookieStore) -> Result<(), Failure> {
-    write_credential(path, |file| {
-        cookie_store::serde::json::save_incl_expired_and_nonpersistent(jar, file)
-            .map_err(|_| std::io::Error::other("cookie serialization"))
-    })
-    .map_err(|_| ("credential", "cookie_store_write_failed"))
-}
-
-fn write_credential(
-    path: &Path,
-    write: impl FnOnce(&mut fs::File) -> std::io::Result<()>,
-) -> std::io::Result<()> {
-    let mut temp = path.as_os_str().to_owned();
-    temp.push(format!(".{}.tmp", std::process::id()));
-    let temp = PathBuf::from(temp);
+    let temp = path.with_extension(format!("{}.tmp", std::process::id()));
+    let error = ("credential", "cookie_store_write_failed");
     let mut file = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
-        .open(&temp)?;
+        .open(&temp)
+        .map_err(|_| error)?;
     let result = (|| {
-        write(&mut file)?;
-        file.sync_all()?;
-        fs::rename(&temp, path)
+        cookie_store::serde::json::save_incl_expired_and_nonpersistent(jar, &mut file)
+            .map_err(|_| error)?;
+        file.sync_all().map_err(|_| error)?;
+        fs::rename(&temp, path).map_err(|_| error)
     })();
     if result.is_err() {
         let _ = fs::remove_file(temp);
@@ -877,152 +557,44 @@ mod tests {
         )
         .unwrap();
         let db = Arc::new(Mutex::new(db));
-        let result = execute(
-            &db,
-            "family",
-            &json!({"action":"list"}),
-            "U1",
-            ("D1", "1.0"),
-        )
-        .await
-        .unwrap();
+        let result = execute(&db, "family", &json!({"action":"list"}))
+            .await
+            .unwrap();
         assert_eq!(
             result,
             json!({"connections":[{
-                "connection":"shop","origin":"https://shop.example","can_link":false,
+                "connection":"shop","origin":"https://shop.example",
                 "routes":[{"method":"GET","path":"/products/{id}"}]
             }]})
         );
         let request =
             json!({"action":"request","connection":"shop","method":"GET","path":"/products/42"});
         assert_eq!(
-            execute(&db, "unbound", &request, "U1", ("D1", "1.0")).await,
+            execute(&db, "unbound", &request).await,
             Err(("authorize", "connection_unavailable"))
         );
         let mut request = request;
         request["path"] = json!("/products/42%2fcheckout");
         assert_eq!(
-            execute(&db, "family", &request, "U1", ("D1", "1.0")).await,
+            execute(&db, "family", &request).await,
             Err(("authorize", "route_not_allowed"))
         );
         request["account"] = json!("personal");
         assert_eq!(
-            execute(&db, "family", &request, "U1", ("D1", "1.0")).await,
+            execute(&db, "family", &request).await,
             Err(("arguments", "invalid_arguments"))
         );
     }
 
     #[test]
-    fn linking_requires_requesters_dm_approval_and_a_current_binding() {
-        let conn = rusqlite::Connection::open_in_memory().unwrap();
-        crate::init(&conn).unwrap();
+    fn github_oauth_is_restricted_to_the_github_api_origin() {
         let mut config = fixtures();
+        config["catalog"]["authentication"] = json!({"kind":"github_oauth"});
+        assert!(parse(config.clone()).is_err());
         config["catalog"]["origin"] = json!("https://api.github.com");
-        config["catalog"]["linking"] = json!({
-            "github_client_id":"example-client", "github_username":"example-user"
-        });
-        conn.execute(
-            "INSERT INTO settings VALUES ('http_connections', ?1)",
-            [config.to_string()],
-        )
-        .unwrap();
-        let app = crate::App {
-            db: Arc::new(Mutex::new(conn)),
-            workspace: "T1".into(),
-            user: "U1".into(),
-            secret: String::new(),
-            identity: crate::behavior::SlackIdentity::default(),
-        };
-
-        let start =
-            |agent, channel| queue_link(&app.db, agent, "U1", (channel, "1.0"), "catalog".into());
-        assert_eq!(
-            start("adrian", "C1"),
-            Err(("authorize", "link_requires_slack_dm"))
-        );
-        assert_eq!(
-            start("family", "D1"),
-            Err(("authorize", "connection_unavailable"))
-        );
-        let first = start("adrian", "D1").unwrap();
-        assert_eq!(start("adrian", "D1"), Err(("link", "link_already_pending")));
-        let click = |job: Value, user: &str, action: &str, receipt: &str| {
-            let id = job["approval_id"].as_i64().unwrap();
-            app.db.lock().unwrap().execute(
-                "UPDATE outbox SET receipt=?1 WHERE id=(SELECT outbox_id FROM config_approvals WHERE id=?2)",
-                params![receipt, id],
-            ).unwrap();
-            crate::approvals::handle(
-                &app,
-                json!({
-                    "team":{"id":"T1"}, "user":{"id":user},
-                    "container":{"channel_id":"D1","message_ts":receipt},
-                    "actions":[{"action_id":action,"value":id.to_string()}],
-                }),
-            )
-            .unwrap();
-            app.db
-                .lock()
-                .unwrap()
-                .query_row(
-                    "SELECT status FROM config_approvals WHERE id=?1",
-                    [id],
-                    |row| row.get::<_, String>(0),
-                )
-                .unwrap()
-        };
-        app.db
-            .lock()
-            .unwrap()
-            .execute(
-                r#"INSERT INTO settings VALUES ('slack_allowed_users', '["U2"]')"#,
-                [],
-            )
-            .unwrap();
-        assert_eq!(
-            click(first.clone(), "U2", "bruce_approve", "2.0"),
-            "pending"
-        );
-        assert_eq!(click(first, "U1", "bruce_deny", "2.0"), "denied");
-        let second = start("adrian", "D1").unwrap();
-        assert_eq!(click(second, "U1", "bruce_approve", "3.0"), "authorized");
-        let conn = app.db.lock().unwrap();
-        let raw: String = conn
-            .query_row(
-                "SELECT proposed FROM config_approvals WHERE status='authorized'",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
-        let link = serde_json::from_str::<Link>(&raw).unwrap();
-        assert!(check_binding(&conn, "adrian", &link).is_ok());
-        config["catalog"]["accounts"]["adrian"] = json!("other");
-        conn.execute(
-            "UPDATE settings SET value=?1 WHERE key='http_connections'",
-            [config.to_string()],
-        )
-        .unwrap();
-        assert_eq!(
-            check_binding(&conn, "adrian", &link),
-            Err(("authorize", "binding_changed"))
-        );
-    }
-
-    #[test]
-    fn credential_write_replaces_only_after_success() {
-        let dir = std::env::temp_dir().join(format!("bruce-http-link-{}", std::process::id()));
-        fs::create_dir(&dir).unwrap();
-        let path = dir.join("account");
-        write_credential(&path, |file| file.write_all(b"original")).unwrap();
-        let interrupted = write_credential(&path, |file| {
-            file.write_all(b"partial")?;
-            Err(std::io::Error::other("interrupted"))
-        });
-        assert!(interrupted.is_err());
-        assert_eq!(read_secret(&path).unwrap(), "original");
-        write_credential(&path, |file| file.write_all(b"replacement")).unwrap();
-        assert_eq!(read_secret(&path).unwrap(), "replacement");
-        fs::remove_dir_all(dir).unwrap();
+        assert!(parse(config.clone()).is_ok());
+        config["catalog"]["origin"] = json!("https://api.github.com:444");
+        assert!(parse(config).is_err());
     }
 
     #[test]

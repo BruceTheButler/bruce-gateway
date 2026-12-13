@@ -18,6 +18,7 @@ use std::{
 
 mod agents;
 mod approvals;
+mod auth;
 mod authenticated_http;
 mod behavior;
 mod codex;
@@ -488,7 +489,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             r=worker(db.clone(),token.clone(),user.clone())=>diagnostics::check("gateway","outbox",r)?,
             r=working::run(db.clone(),token)=>diagnostics::check("gateway","working",r)?,
             r=async { match socket_token { Some(token)=>socket::run(app,token).await, None=>std::future::pending().await } }=>diagnostics::check("gateway","socket",r)?,
-            r=authenticated_http::run_links(db.clone())=>diagnostics::check("gateway","http_link",r)?,
             r=github::run(db.clone())=>diagnostics::check("gateway","github",r)?,
             r=turns::run(db.clone(),user,&identity,&slack_api)=>diagnostics::check("gateway","turns",r)?,
             r=async { if secondary { std::future::pending().await } else { approvals::run_pushes(db.clone()).await } }=>diagnostics::check("gateway","pushes",r)?,

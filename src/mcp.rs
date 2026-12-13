@@ -559,8 +559,13 @@ impl Connection {
             .stderr(Stdio::null())
             .kill_on_drop(true);
         if server.github_oauth {
-            let token = crate::github::access_token(db)
-                .ok_or_else(|| std::io::Error::other("GitHub sign-in required"))?;
+            let token = crate::auth::bearer_token(
+                db,
+                crate::auth::BearerSource::GitHubOAuth {
+                    expected_login: None,
+                },
+            )
+            .ok_or_else(|| std::io::Error::other("GitHub sign-in required"))?;
             command.env("GITHUB_PERSONAL_ACCESS_TOKEN", token);
         }
         let mut child = command.spawn()?;

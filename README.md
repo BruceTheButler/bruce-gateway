@@ -271,32 +271,28 @@ attributes. The worker saves cookie updates atomically in its cookie-store
 format. For checked sessions it treats the check as read-only and persists
 renewal updates.
 
-### Link a GitHub account from Slack
+### Use the gateway's GitHub sign-in for HTTP
 
-For the first supported provider, create a GitHub OAuth app with Device Flow
-enabled. Add its public client ID and the expected login to an authenticated
-HTTP connection using the `http_connections` setting. Use
-`https://api.github.com` as the origin and an `Authorization` header. For example:
+GitHub HTTP connections can use the same gateway-managed sign-in as a GitHub
+MCP server configured with `github_oauth`. Configure an HTTP connection such as:
 
 ```json
 {
   "github-profile": {
     "origin": "https://api.github.com",
     "routes": [{"method": "GET", "path": "/user"}],
-    "accounts": {"example-agent": "profile-reader"},
-    "authentication": {"kind": "header", "name": "Authorization"},
-    "linking": {"github_client_id": "YOUR_CLIENT_ID", "github_username": "example-user"}
+    "accounts": {"example-agent": "example-user"},
+    "authentication": {"kind": "github_oauth"}
   }
 }
 ```
 
-Once the setting is approved, ask the agent in a Slack DM to link the connection.
-Approve the request in that thread, then open GitHub and enter the one-time code
-shown on the device card. The gateway requests no additional scopes, verifies the
-GitHub login and writes the bearer credential to its credential directory. The
-gateway process needs write access to that directory. Re-linking uses the same
-steps. Denial, expiry and a mismatched login leave the existing credential in
-place.
+Map each permitted agent to the expected GitHub login in lowercase. Approve
+the settings change in Slack. If the account is already connected, the HTTP
+route works with that sign-in. Otherwise, ask to sign in to GitHub using the
+existing chat flow. Re-linking and disconnecting through that flow apply to
+both interfaces. Configure the HTTP routes and MCP tool permissions
+independently.
 
 ## Slack Web API
 

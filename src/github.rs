@@ -71,8 +71,12 @@ fn remove(path: &std::path::Path) -> std::io::Result<()> {
     }
 }
 
-pub fn access_token(db: &Db) -> Option<String> {
-    Some(Config::load(db)?.credential()?.access)
+pub fn access_token(db: &Db, expected_login: Option<&str>) -> Option<String> {
+    let config = Config::load(db)?;
+    if expected_login.is_some_and(|login| !config.username.eq_ignore_ascii_case(login)) {
+        return None;
+    }
+    Some(config.credential()?.access)
 }
 
 pub fn init(conn: &Connection) -> rusqlite::Result<()> {
@@ -318,22 +322,7 @@ fn take_command(db: &Db) -> rusqlite::Result<Option<(Reply, String)>> {
     Ok(row.map(|(_, reply, action)| (reply, action)))
 }
 
-pub fn device_card(instructions: &str) -> (String, Value) {
-    const DEVICE_URL: &str = "https://github.com/login/device";
-    (
-        format!("Open {DEVICE_URL}. {instructions}"),
-        json!([
-            {"type": "section", "text": {"type": "plain_text", "text": instructions}},
-            {"type": "actions", "elements": [{
-                "type": "button", "action_id": "bruce_github_device_page",
-                "text": {"type": "plain_text", "text": "Open GitHub"},
-                "url": DEVICE_URL
-            }]}
-        ]),
-    )
-}
-
-pub async fn login(client: &Client, access: &str) -> Option<String> {
+async fn login(client: &Client, access: &str) -> Option<String> {
     let user: Value = client
         .get("https://api.github.com/user")
         .bearer_auth(access)
@@ -461,12 +450,23 @@ impl Pending {
     }
 
     fn send_card(&self, db: &Db, config: &Config, code: &str) -> rusqlite::Result<()> {
+        const DEVICE_URL: &str = "https://github.com/login/device";
         let instructions = format!(
             "Sign in to GitHub as {}. Enter code {} and authorise GitHub CLI.",
             config.username, code
         );
-        let (text, blocks) = device_card(&instructions);
-        self.reply.send_message(db, &text, Some(blocks))
+        self.reply.send_message(
+            db,
+            &format!("Open {DEVICE_URL}. {instructions}"),
+            Some(json!([
+                {"type": "section", "text": {"type": "plain_text", "text": instructions}},
+                {"type": "actions", "elements": [{
+                    "type": "button", "action_id": "bruce_github_device_page",
+                    "text": {"type": "plain_text", "text": "Open GitHub"},
+                    "url": DEVICE_URL
+                }]}
+            ])),
+        )
     }
 
     async fn poll(

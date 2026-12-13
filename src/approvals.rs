@@ -32,14 +32,8 @@ pub fn init(db: &Connection) -> rusqlite::Result<()> {
         "UPDATE config_approvals SET status='stale' WHERE setting_key='$deploy' AND status IN ('pending','authorized')",
         [],
     )?;
-    db.execute(
-        "UPDATE config_approvals SET status='stale' WHERE setting_key=?1 AND status='linking'",
-        [HTTP_LINK],
-    )?;
     Ok(())
 }
-
-pub const HTTP_LINK: &str = "$http_link";
 
 const GIT_PUSH: &str = "$git_push";
 
@@ -74,9 +68,7 @@ pub fn queue_config(
         params![
             channel,
             thread,
-            if key == HTTP_LINK {
-                format!("Approval requested: link {label} through GitHub.")
-            } else if key == GIT_PUSH {
+            if key == GIT_PUSH {
                 format!("Approval requested: push commit {proposed} to {label}")
             } else {
                 format!("Approval requested: change {label} from {previous} to {proposed}.")
@@ -100,23 +92,13 @@ pub fn blocks(db: &Connection, outbox: i64, text: &str) -> rusqlite::Result<Opti
             |r| r.get(0),
         )
         .optional()?;
-    Ok(id.map(|id| {
-        let mut blocks = Vec::new();
-        let mut remaining = text;
-        // Slack limits each section to 3,000 characters. Keep both values visible.
-        while !remaining.is_empty() {
-            let split = remaining.char_indices().nth(2900)
-                .map_or(remaining.len(), |(index, _)| index);
-            let (section, rest) = remaining.split_at(split);
-            blocks.push(json!({"type":"section","text":{"type":"plain_text","text":section}}));
-            remaining = rest;
-        }
-        blocks.push(json!({"type":"actions","elements":[
+    Ok(id.map(|id| json!([
+        {"type":"section","text":{"type":"plain_text","text":text}},
+        {"type":"actions","elements":[
             {"type":"button","action_id":"bruce_approve","value":id.to_string(),"style":"primary","text":{"type":"plain_text","text":"Approve"}},
             {"type":"button","action_id":"bruce_deny","value":id.to_string(),"style":"danger","text":{"type":"plain_text","text":"Deny"}}
-        ]}));
-        json!(blocks)
-    }))
+        ]}
+    ])))
 }
 
 pub fn handle(app: &crate::App, payload: Value) -> rusqlite::Result<()> {
@@ -168,7 +150,6 @@ pub fn handle(app: &crate::App, payload: Value) -> rusqlite::Result<()> {
     if action_channel != Some(channel.as_str())
         || action_thread.is_some_and(|value| value != thread)
         || action_message != Some(receipt.as_str())
-        || (key == HTTP_LINK && user != previous)
     {
         return Ok(());
     }
@@ -176,11 +157,6 @@ pub fn handle(app: &crate::App, payload: Value) -> rusqlite::Result<()> {
         (
             "denied",
             format!("Denied approval {id}. No change was applied."),
-        )
-    } else if key == HTTP_LINK {
-        (
-            "authorized",
-            format!("Approved account linking for {label}."),
         )
     } else if key == GIT_PUSH {
         (
