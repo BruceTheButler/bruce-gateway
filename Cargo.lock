@@ -88,11 +88,13 @@ name = "bruce-gateway"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "base64 0.22.1",
  "cookie_store",
  "futures-util",
  "hmac",
  "libc",
  "reqwest",
+ "ring",
  "rusqlite",
  "serde",
  "serde_json",

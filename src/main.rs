@@ -29,6 +29,7 @@ mod mcp;
 mod model;
 mod repository;
 mod sandbox;
+mod settings;
 mod skills;
 mod slack_api;
 mod slack_format;
@@ -135,6 +136,7 @@ fn init(conn: &Connection) -> rusqlite::Result<()> {
     approvals::init(conn)?;
     github::init(conn)?;
     turns::init(conn)?;
+    settings::init(conn)?;
     mcp::migrate(conn)
 }
 
@@ -476,6 +478,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     } else {
         Some(tokio::net::TcpListener::bind(bind).await?)
     };
+    let settings_listener = match std::env::var("BRUCE_SETTINGS_BIND")
+        .ok()
+        .filter(|_| !secondary)
+    {
+        Some(address) => Some(tokio::net::TcpListener::bind(address).await?),
+        None => None,
+    };
+    let settings = settings::Web::new(app.clone(), slack_api.clone())?;
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let mut children = if secondary {
         Vec::new()
@@ -485,6 +495,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let result: Result<(), Box<dyn std::error::Error + Send + Sync>> = async {
         tokio::select! {
             r=async { match listener { Some(listener)=>axum::serve(listener,router).await, None=>std::future::pending().await } }=>diagnostics::check("gateway","http",r)?,
+            r=async {
+                match settings_listener {
+                    Some(listener) => settings.serve(listener).await,
+                    None => std::future::pending().await,
+                }
+            }=>diagnostics::check("settings","http",r)?,
             r=agents::monitor(&mut children)=>r?,
             r=worker(db.clone(),token.clone(),user.clone())=>diagnostics::check("gateway","outbox",r)?,
             r=working::run(db.clone(),token)=>diagnostics::check("gateway","working",r)?,
