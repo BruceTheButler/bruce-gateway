@@ -92,13 +92,23 @@ pub fn blocks(db: &Connection, outbox: i64, text: &str) -> rusqlite::Result<Opti
             |r| r.get(0),
         )
         .optional()?;
-    Ok(id.map(|id| json!([
-        {"type":"section","text":{"type":"plain_text","text":text}},
-        {"type":"actions","elements":[
+    Ok(id.map(|id| {
+        let mut blocks = Vec::new();
+        let mut remaining = text;
+        // Slack limits each section to 3,000 characters. Keep both values visible.
+        while !remaining.is_empty() {
+            let split = remaining.char_indices().nth(2900)
+                .map_or(remaining.len(), |(index, _)| index);
+            let (section, rest) = remaining.split_at(split);
+            blocks.push(json!({"type":"section","text":{"type":"plain_text","text":section}}));
+            remaining = rest;
+        }
+        blocks.push(json!({"type":"actions","elements":[
             {"type":"button","action_id":"bruce_approve","value":id.to_string(),"style":"primary","text":{"type":"plain_text","text":"Approve"}},
             {"type":"button","action_id":"bruce_deny","value":id.to_string(),"style":"danger","text":{"type":"plain_text","text":"Deny"}}
-        ]}
-    ])))
+        ]}));
+        json!(blocks)
+    }))
 }
 
 pub fn handle(app: &crate::App, payload: Value) -> rusqlite::Result<()> {
