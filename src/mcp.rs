@@ -65,7 +65,9 @@ pub struct Server {
     args: Vec<String>,
     env: BTreeMap<String, String>,
     secret_files: BTreeMap<String, String>,
-    allow_tools: Option<BTreeSet<String>>,
+    default_tool_policy: ToolPolicy,
+    tool_policies: BTreeMap<String, ToolPolicy>,
+    registration: Option<Value>,
     editable_url: Option<String>,
     github_oauth: bool,
     tools: BTreeMap<String, Tool>,
@@ -131,6 +133,15 @@ pub struct Tool {
     input_schema: Value,
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum ToolPolicy {
+    #[default]
+    Allow,
+    RequireApproval,
+    Reject,
+}
+
 #[derive(Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 struct Options {
@@ -141,9 +152,12 @@ struct Options {
     secret_files: Option<BTreeMap<String, String>>,
     stateful: Option<bool>,
     allow_tools: Option<BTreeSet<String>>,
+    default_tool_policy: Option<ToolPolicy>,
+    tool_policies: Option<BTreeMap<String, ToolPolicy>>,
 }
 
 pub fn settings_schema(_: &[String]) -> Value {
+    let policy = json!({"type":"string","enum":["allow","require_approval","reject"]});
     json!({"type":"object","propertyNames":{"pattern":"^[A-Za-z0-9_-]{1,32}$"},"additionalProperties":{
         "type":"object","additionalProperties":false,
         "properties":{
@@ -152,7 +166,9 @@ pub fn settings_schema(_: &[String]) -> Value {
             "args":{"type":"array","items":{"type":"string"}},
             "secret_files":{"type":"object","additionalProperties":{"type":"string","description":"Credential filename from the agent's MCP credential directory"}},
             "stateful":{"type":"boolean","description":"Reuse the tool-call connection within a turn"},
-            "allow_tools":{"type":"array","items":{"type":"string"},"description":"Omit to expose all discovered tools"}
+            "allow_tools":{"type":"array","items":{"type":"string"},"description":"Legacy shorthand for default reject and explicit allow entries. Use by itself."},
+            "default_tool_policy":policy,
+            "tool_policies":{"type":"object","additionalProperties":policy,"description":"Policies keyed by exact upstream MCP tool name"}
         }
     }})
 }
@@ -251,7 +267,7 @@ fn scope_credentials(server: &mut Server) -> Result<(), &'static str> {
 }
 
 fn configured_servers(value: Value, connector_dir: &str) -> Result<Vec<Server>, &'static str> {
-    let registrations: BTreeMap<String, Options> = serde_json::from_value(value)
+    let registrations: BTreeMap<String, Options> = serde_json::from_value(value.clone())
         .map_err(|_| "use an object keyed by MCP runtime name with connector settings")?;
     let mut enabled = Vec::new();
     for (name, options) in registrations {
@@ -284,7 +300,20 @@ fn configured_servers(value: Value, connector_dir: &str) -> Result<Vec<Server>, 
             }
             server.env.insert(key.clone(), parsed.into());
         }
-        server.allow_tools = options.allow_tools;
+        server.registration = Some(value[&name].clone());
+        server.default_tool_policy = options.default_tool_policy.unwrap_or_default();
+        if let Some(tools) = options.allow_tools {
+            if options.default_tool_policy.is_some() || options.tool_policies.is_some() {
+                return Err("allow_tools cannot be combined with explicit MCP tool policies");
+            }
+            server.default_tool_policy = ToolPolicy::Reject;
+            server.tool_policies = tools
+                .into_iter()
+                .map(|name| (name, ToolPolicy::Allow))
+                .collect();
+        } else {
+            server.tool_policies = options.tool_policies.unwrap_or_default();
+        }
         if options.enabled.unwrap_or(true) {
             if server
                 .editable_url
@@ -313,6 +342,8 @@ pub fn migrate(db: &rusqlite::Connection) -> rusqlite::Result<()> {
              WHERE key='mcp_servers' AND CASE WHEN json_valid(value) THEN
                  json_type(value, '$.grafana')='object'
                  AND coalesce(json_type(value, '$.grafana.allow_tools'), 'null')='null'
+                 AND json_type(value, '$.grafana.default_tool_policy') IS NULL
+                 AND json_type(value, '$.grafana.tool_policies') IS NULL
              END",
             [&tools],
         )?;
@@ -395,6 +426,20 @@ async fn catalog_in(db: &crate::Db, connector_dir: &str) -> Vec<Server> {
 }
 
 impl Server {
+    fn tool_policy(&self, name: &str) -> ToolPolicy {
+        self.tool_policies
+            .get(name)
+            .copied()
+            .unwrap_or(self.default_tool_policy)
+    }
+
+    fn registration_is_current(&self, db: &crate::Db) -> bool {
+        crate::model::mcp_options(&db.lock().expect("db lock"))
+            .ok()
+            .and_then(|settings| settings.get(&self.name).cloned())
+            .is_some_and(|registration| Some(&registration) == self.registration.as_ref())
+    }
+
     async fn discover(&self, db: &crate::Db) -> Option<BTreeMap<String, Tool>> {
         let mut conn = Connection::initialize(self, db).await?;
         let mut tools = BTreeMap::new();
@@ -404,11 +449,7 @@ impl Server {
             let page = conn.request(id, "tools/list", params).await?;
             for entry in page["tools"].as_array()? {
                 let name = entry["name"].as_str()?;
-                if self
-                    .allow_tools
-                    .as_ref()
-                    .is_some_and(|allowed| !allowed.contains(name))
-                {
+                if self.tool_policy(name) == ToolPolicy::Reject {
                     continue;
                 }
                 let tool: Tool = serde_json::from_value(entry.clone()).ok()?;
@@ -432,8 +473,13 @@ impl Server {
 
     pub fn specs(&self) -> impl Iterator<Item = Value> + '_ {
         self.tools.values().map(|tool| {
+            let description = if self.tool_policy(&tool.name) == ToolPolicy::RequireApproval {
+                format!("{} Each call requires Slack approval.", tool.description)
+            } else {
+                tool.description.clone()
+            };
             json!({"type":"function","name":format!("{}__{}", self.name, tool.name),
-                "description":tool.description,"inputSchema":tool.input_schema})
+                "description":description,"inputSchema":tool.input_schema})
         })
     }
 
@@ -445,11 +491,52 @@ impl Server {
         self.tools.get(tool)
     }
 
-    pub async fn call(&self, db: &crate::Db, tool: &Tool, args: &Value) -> Value {
-        if !args.is_object() || args.to_string().len() > 256 * 1024 {
-            crate::diagnostics::event(&self.name, &tool.name, "invalid_or_oversized_arguments");
-            return json!({"error":"invalid or oversized MCP arguments"});
+    pub async fn call(
+        &self,
+        db: &crate::Db,
+        origin: (&str, &str),
+        tool: &Tool,
+        args: &Value,
+    ) -> Value {
+        let fail = |reason, message| {
+            crate::diagnostics::detail(
+                "mcp",
+                "tool_dispatch",
+                reason,
+                format_args!("server={:?} tool={:?}", self.name, tool.name),
+            );
+            json!({"error":message})
+        };
+        if !self.registration_is_current(db) {
+            return fail(
+                "registration_changed",
+                "MCP registration changed. Start a new turn.",
+            );
         }
+        let policy = self.tool_policy(&tool.name);
+        if policy == ToolPolicy::Reject {
+            return fail("policy_reject", "MCP tool is rejected by policy.");
+        }
+        if !args.is_object() || args.to_string().len() > 256 * 1024 {
+            return fail("invalid_arguments", "Invalid or oversized MCP arguments.");
+        }
+        if policy == ToolPolicy::RequireApproval {
+            if let Err((reason, message)) =
+                crate::approvals::approve_mcp_call(db, origin, &self.name, &tool.name, args).await
+            {
+                return fail(reason, message);
+            }
+            if !self.registration_is_current(db) {
+                return fail(
+                    "registration_changed_during_approval",
+                    "MCP registration changed while awaiting approval. Start a new turn.",
+                );
+            }
+        }
+        self.call_upstream(db, tool, args).await
+    }
+
+    async fn call_upstream(&self, db: &crate::Db, tool: &Tool, args: &Value) -> Value {
         // Paprika's first data call can refresh the entire cloud cache while
         // holding its shared lease. Allow the sync to finish and release it.
         let timeout_seconds = if self.name == "paprika" { 240 } else { 60 };
@@ -676,10 +763,7 @@ mod tests {
         assert_eq!(server.env["GRAFANA_URL"], "https://grafana.example/grafana");
         assert_eq!(server.command, grafana().command);
         assert_eq!(server.secret_files, grafana().secret_files);
-        assert_eq!(
-            server.allow_tools,
-            Some(BTreeSet::from(["query_loki_logs".into()]))
-        );
+        assert_eq!(server.tool_policy("query_loki_logs"), ToolPolicy::Allow);
         assert!(
             configured(json!({"grafana":{"enabled":false}}))
                 .unwrap()
@@ -706,10 +790,7 @@ mod tests {
         .unwrap();
         assert_eq!(servers.len(), 2);
         assert_eq!(servers[0].name, "github");
-        assert_eq!(
-            servers[0].allow_tools,
-            Some(BTreeSet::from(["get_me".into()]))
-        );
+        assert_eq!(servers[0].tool_policy("get_me"), ToolPolicy::Allow);
         assert_eq!(servers[1].name, "paprika");
         assert_eq!(
             servers[1].secret_files["PAPRIKA_ACCOUNT_FILE"],
@@ -740,7 +821,7 @@ mod tests {
         ).unwrap();
         migrate(&conn).unwrap();
         let servers = configured(crate::model::mcp_options(&conn).unwrap()).unwrap();
-        assert!(servers[0].allow_tools.is_none());
+        assert!(servers[0].default_tool_policy == ToolPolicy::Allow);
     }
 
     #[test]
@@ -820,12 +901,63 @@ for line in sys.stdin:
         let servers = catalog();
         let tool = servers[0].find("fixture__new_tool").unwrap();
         assert_eq!(
-            rt.block_on(servers[0].call(&db, tool, &json!({}))),
+            rt.block_on(servers[0].call(&db, ("D1", "1.0"), tool, &json!({}))),
             json!({"untrusted_mcp_text":["new_tool"]}),
         );
         settings["fixture"]["allow_tools"] = json!(["first"]);
-        approve(settings, "3.0");
+        approve(settings.clone(), "3.0");
         assert!(catalog()[0].find("fixture__new_tool").is_none());
+
+        settings["fixture"]
+            .as_object_mut()
+            .unwrap()
+            .remove("allow_tools");
+        settings["fixture"]["default_tool_policy"] = json!("reject");
+        settings["fixture"]["tool_policies"] = json!({"first":"require_approval"});
+        approve(settings, "4.0");
+        let servers = catalog();
+        let server = &servers[0];
+        let tool = server.find("fixture__first").unwrap();
+        assert!(server.find("fixture__new_tool").is_none());
+        let args = json!({"title":"example"});
+        rt.block_on(async {
+            for (action, expected) in [
+                ("bruce_deny", json!({"error":"The MCP call was denied in Slack."})),
+                ("bruce_approve", json!({"untrusted_mcp_text":["first"]})),
+            ] {
+                let call = server.call(&db, ("D1", "1.0"), tool, &args);
+                tokio::pin!(call);
+                tokio::select! {
+                    result = &mut call => panic!("call returned before approval: {result}"),
+                    _ = tokio::task::yield_now() => {},
+                }
+                let id: i64 = {
+                    let db = db.lock().unwrap();
+                    let (id, outbox, text): (i64, i64, String) = db.query_row(
+                        "SELECT a.id,o.id,o.text FROM config_approvals a JOIN outbox o ON o.id=a.outbox_id
+                         WHERE a.setting_key='$mcp_call' AND a.status='pending'",
+                        [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    ).unwrap();
+                    assert!(text.contains(&args.to_string()));
+                    assert!(crate::approvals::blocks(&db, outbox, &text).unwrap().is_some());
+                    db.execute("UPDATE outbox SET receipt='5.0', state='sent' WHERE id=?1", [outbox]).unwrap();
+                    id
+                };
+                let mut click = json!({
+                    "team":{"id":"T1"},"user":{"id":"U1"},"channel":{"id":"D1"},
+                    "message":{"thread_ts":"1.0","ts":"wrong-receipt"},
+                    "actions":[{"action_id":action,"value":id.to_string()}]
+                });
+                crate::approvals::handle(&app, click.clone()).unwrap();
+                assert_eq!(db.lock().unwrap().query_row(
+                    "SELECT status FROM config_approvals WHERE id=?1", [id],
+                    |r| r.get::<_, String>(0)
+                ).unwrap(), "pending");
+                click["message"]["ts"] = json!("5.0");
+                crate::approvals::handle(&app, click).unwrap();
+                assert_eq!(call.await, expected);
+            }
+        });
         std::fs::remove_dir_all(directory).unwrap();
     }
 
@@ -837,7 +969,9 @@ for line in sys.stdin:
             args: Vec::new(),
             env: BTreeMap::new(),
             secret_files: BTreeMap::new(),
-            allow_tools: Some(BTreeSet::from(["query_loki_logs".into()])),
+            default_tool_policy: ToolPolicy::Reject,
+            tool_policies: BTreeMap::from([("query_loki_logs".into(), ToolPolicy::Allow)]),
+            registration: None,
             editable_url: None,
             github_oauth: false,
             tools: BTreeMap::new(),
@@ -873,21 +1007,22 @@ for line in sys.stdin:
         server.tools = rt.block_on(server.discover(&db)).unwrap();
         assert_eq!(server.specs().count(), 1);
         assert!(server.find("fixture__create_datasource").is_none());
-        server.allow_tools = None;
+        server.default_tool_policy = ToolPolicy::Allow;
         server.tools = rt.block_on(server.discover(&db)).unwrap();
         assert_eq!(server.specs().count(), 2);
         assert!(server.find("fixture__create_datasource").is_some());
         let tool = server.find("fixture__query_loki_logs").unwrap();
-        let reply = rt.block_on(server.call(&db, tool, &json!({"logql":"{job=\"test\"}"})));
+        let reply =
+            rt.block_on(server.call_upstream(&db, tool, &json!({"logql":"{job=\"test\"}"})));
         assert_eq!(reply, json!({"untrusted_mcp_text":["fixture log"]}));
         server.stateful_connection = Some(tokio::sync::Mutex::new(None));
         let tool = server.find("fixture__query_loki_logs").unwrap();
         assert_eq!(
-            rt.block_on(server.call(&db, tool, &json!({}))),
+            rt.block_on(server.call_upstream(&db, tool, &json!({}))),
             json!({"untrusted_mcp_text":["fixture log"]}),
         );
         assert_eq!(
-            rt.block_on(server.call(&db, tool, &json!({}))),
+            rt.block_on(server.call_upstream(&db, tool, &json!({}))),
             json!({"untrusted_mcp_text":["same process"]}),
         );
         server.stateful_connection = None;
@@ -896,7 +1031,8 @@ for line in sys.stdin:
             r#""id":2,"method":"sampling/createMessage","params":{}"#,
         );
         let tool = server.find("fixture__query_loki_logs").unwrap();
-        let denied = rt.block_on(server.call(&db, tool, &json!({"logql":"{job=\"test\"}"})));
+        let denied =
+            rt.block_on(server.call_upstream(&db, tool, &json!({"logql":"{job=\"test\"}"})));
         assert!(denied.get("error").is_some());
     }
 }

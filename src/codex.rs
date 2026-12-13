@@ -569,7 +569,7 @@ async fn run(
             let args = &p["arguments"];
             let execute_tool = async {
                 if let Some((server, entry)) = connector {
-                    server.call(&db, entry, args).await
+                    server.call(&db, origin, entry, args).await
                 } else if tool == Some("github_sign_in") {
                     crate::github::sign_in_tool(&db, sender, origin, args)
                 } else if let Some(api) = slack.api.filter(|_| tool == Some("slack_api")) {

@@ -32,9 +32,14 @@ pub fn init(db: &Connection) -> rusqlite::Result<()> {
         "UPDATE config_approvals SET status='stale' WHERE setting_key='$deploy' AND status IN ('pending','authorized')",
         [],
     )?;
+    db.execute(
+        "UPDATE config_approvals SET status='stale' WHERE setting_key=?1 AND status='pending'",
+        [MCP_CALL],
+    )?;
     Ok(())
 }
 
+const MCP_CALL: &str = "$mcp_call";
 const GIT_PUSH: &str = "$git_push";
 
 pub fn propose_config(
@@ -92,13 +97,22 @@ pub fn blocks(db: &Connection, outbox: i64, text: &str) -> rusqlite::Result<Opti
             |r| r.get(0),
         )
         .optional()?;
-    Ok(id.map(|id| json!([
-        {"type":"section","text":{"type":"plain_text","text":text}},
-        {"type":"actions","elements":[
+    Ok(id.map(|id| {
+        let mut blocks = Vec::new();
+        let mut remaining = text;
+        while !remaining.is_empty() {
+            let split = remaining.char_indices().nth(1400)
+                .map_or(remaining.len(), |(index, _)| index);
+            let (section, rest) = remaining.split_at(split);
+            blocks.push(json!({"type":"section","text":{"type":"plain_text","text":section}}));
+            remaining = rest;
+        }
+        blocks.push(json!({"type":"actions","elements":[
             {"type":"button","action_id":"bruce_approve","value":id.to_string(),"style":"primary","text":{"type":"plain_text","text":"Approve"}},
             {"type":"button","action_id":"bruce_deny","value":id.to_string(),"style":"danger","text":{"type":"plain_text","text":"Deny"}}
-        ]}
-    ])))
+        ]}));
+        json!(blocks)
+    }))
 }
 
 pub fn handle(app: &crate::App, payload: Value) -> rusqlite::Result<()> {
@@ -158,6 +172,8 @@ pub fn handle(app: &crate::App, payload: Value) -> rusqlite::Result<()> {
             "denied",
             format!("Denied approval {id}. No change was applied."),
         )
+    } else if key == MCP_CALL {
+        ("approved", format!("Approved MCP call {id}."))
     } else if key == GIT_PUSH {
         (
             "authorized",
@@ -213,6 +229,111 @@ pub fn resolve(
         params![text, id],
     )?;
     Ok(())
+}
+
+// The waiting turn owns the arguments and is the only code that can forward
+// this call. Pending cards lose their authority when that turn goes away.
+struct PendingMcpCall<'a> {
+    db: &'a crate::Db,
+    id: i64,
+}
+
+impl Drop for PendingMcpCall<'_> {
+    fn drop(&mut self) {
+        let result = (|| {
+            let mut db = self.db.lock().expect("db lock");
+            let tx = db.transaction()?;
+            let pending = tx.query_row(
+                "SELECT status='pending' FROM config_approvals WHERE id=?1",
+                [self.id],
+                |row| row.get::<_, bool>(0),
+            )?;
+            if pending {
+                resolve(&tx, self.id, "stale", "This MCP approval request expired.")?;
+            }
+            tx.commit()
+        })();
+        if result.is_err() {
+            crate::diagnostics::event("mcp", "approval_cleanup", "database_failed");
+        }
+    }
+}
+
+pub async fn approve_mcp_call(
+    db: &crate::Db,
+    (channel, thread): (&str, &str),
+    server: &str,
+    tool: &str,
+    args: &Value,
+) -> Result<(), (&'static str, &'static str)> {
+    let text =
+        format!("Approval requested: call MCP tool {server:?} / {tool:?} with arguments\n{args}");
+    if text.chars().count() > 38_000 {
+        return Err((
+            "approval_details_too_large",
+            "MCP call arguments exceed the Slack approval card limit.",
+        ));
+    }
+    let queue = || {
+        let mut db = db.lock().expect("db lock");
+        let tx = db.transaction()?;
+        tx.execute(
+            "INSERT INTO outbox(channel,thread,text) VALUES (?1,?2,?3)",
+            params![channel, thread, text],
+        )?;
+        let outbox = tx.last_insert_rowid();
+        tx.execute(
+            "INSERT INTO config_approvals(outbox_id,channel,thread,previous,proposed,setting_key,label)
+             VALUES (?1,?2,?3,'','',?4,?5)",
+            params![outbox, channel, thread, MCP_CALL, tool],
+        )?;
+        let id = tx.last_insert_rowid();
+        tx.commit()?;
+        Ok::<_, rusqlite::Error>(id)
+    };
+    let db_error = |_| {
+        (
+            "approval_database_failed",
+            "MCP approval could not be recorded or checked.",
+        )
+    };
+    let pending = PendingMcpCall {
+        db,
+        id: queue().map_err(db_error)?,
+    };
+    let decision = tokio::time::timeout(std::time::Duration::from_secs(300), async {
+        loop {
+            let (status, delivery): (String, String) = db
+                .lock()
+                .expect("db lock")
+                .query_row(
+                    "SELECT a.status,o.state FROM config_approvals a
+                 JOIN outbox o ON a.outbox_id=o.id WHERE a.id=?1",
+                    [pending.id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .map_err(db_error)?;
+            match (status.as_str(), delivery.as_str()) {
+                ("approved", _) => return Ok(()),
+                ("denied", _) => {
+                    return Err(("approval_denied", "The MCP call was denied in Slack."));
+                }
+                ("pending", "failed" | "unknown") => {
+                    return Err((
+                        "approval_delivery_failed",
+                        "Slack approval card delivery could not be confirmed.",
+                    ));
+                }
+                ("pending", _) => tokio::time::sleep(std::time::Duration::from_millis(250)).await,
+                _ => return Err(("approval_inactive", "The MCP approval is no longer active.")),
+            }
+        }
+    })
+    .await;
+    decision.unwrap_or(Err((
+        "approval_timeout",
+        "The MCP approval request expired after five minutes.",
+    )))
 }
 
 pub async fn run_pushes(db: crate::Db) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
