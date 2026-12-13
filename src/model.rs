@@ -203,7 +203,26 @@ pub fn git_repositories(db: &Connection) -> rusqlite::Result<String> {
         .unwrap_or_else(|| GIT_REPOSITORIES.default_raw.into()))
 }
 
+const SLACK_DENIED_METHODS: Setting = Setting {
+    key: "slack_denied_methods",
+    label: "additional denied Slack methods",
+    description: "Additional Slack Web API method names to block. Channel self-join is always blocked.",
+    value_schema: |_| json!({"type":"array","items":{"type":"string"}}),
+    default_raw: "[]",
+    decode: |raw| serde_json::from_str(&raw),
+    encode: crate::slack_api::encode_denials,
+};
+
+pub fn slack_denied_methods(db: &Connection) -> Result<Vec<String>, &'static str> {
+    let raw = SLACK_DENIED_METHODS
+        .read(db)
+        .map_err(|_| "settings_read_failed")?;
+    serde_json::from_str(raw.as_deref().unwrap_or(SLACK_DENIED_METHODS.default_raw))
+        .map_err(|_| "settings_decode_failed")
+}
+
 const SETTINGS: &[Setting] = &[
+    SLACK_DENIED_METHODS,
     MODEL,
     ADDITIONAL_INSTRUCTIONS,
     MCP_SERVERS,

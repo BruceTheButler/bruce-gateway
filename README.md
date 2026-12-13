@@ -270,3 +270,20 @@ Cookie authentication accepts a JSON array of Set-Cookie strings with their
 attributes. The worker saves cookie updates atomically in its cookie-store
 format. For checked sessions it treats the check as read-only and persists
 renewal updates.
+
+## Slack Web API
+
+The `slack_api` tool uses the active agent's installed bot token. Supply a
+Slack Web API method name and its parameters. Slack evaluates the bot's scopes
+and conversation access. Use `conversations.open` with user IDs to start a DM.
+The dispatcher permanently blocks `conversations.join` and its legacy
+`channels.join` counterpart. Use `slack_denied_methods` in the configuration
+tool to add exact method names to the per-agent denylist through Slack approval.
+
+In a Slack turn, omit `channel` to read the current channel or thread or to
+reply in the current thread. Supply an explicit channel and timestamp to
+target another thread. Thread reads fetch live Slack data and support Slack's
+cursor pagination. Use `files.uploadWorkspace` with a workspace path to share
+a file up to 20 MiB. The gateway reads the file inside the agent's sandbox and
+uses Slack's external upload flow. Provide `channel_id` and optionally
+`thread_ts` to choose a destination. Slack's `files:write` scope is required.
