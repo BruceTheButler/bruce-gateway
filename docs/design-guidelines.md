@@ -25,3 +25,12 @@ Users can ask for what they want in their own words. Support ordinary phrasing f
 ## Keep the gateway repository generic
 
 Keep reusable implementation and generic documentation, examples, and test fixtures in the Bruce gateway repository. Keep site-specific deployment configuration in the Docker repository and live application settings in the configuration database. Keep details of any actual deployment out of gateway source, docs, examples, and tests, including which integrations that deployment uses.
+
+## Make failures diagnosable from logs
+
+Log a failure where its cause is known. Include the component, operation,
+stable reason code, and correlation ID when available. Add safe details such
+as HTTP status, process exit status, frame limits, or timeout duration so an
+operator can distinguish likely causes from one log excerpt. Keep credentials,
+private payloads, and raw upstream messages out of logs. Exercise a
+representative failure and inspect the resulting logs before shipping.
