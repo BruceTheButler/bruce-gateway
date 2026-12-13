@@ -81,9 +81,34 @@ credential directory. Supply credentials through those files. Set
 `stateful: true` for connectors that need to reuse their tool-call process
 within a turn. A fresh turn discovers the tools the connector currently offers.
 
-Omit `allow_tools` to expose all discovered tools, or set it to the tool names
-you want exposed. An empty list exposes none. On upgrade, existing Grafana
-registrations without a filter get the previous tool list saved explicitly.
+Each MCP connector can set `default_tool_policy` and override it by exact
+upstream tool name in `tool_policies`. The choices are `allow`,
+`require_approval`, and `reject`. The default is `allow` when omitted.
+
+```json
+{
+  "reports": {
+    "executable": "reports-mcp",
+    "default_tool_policy": "reject",
+    "tool_policies": {
+      "list_reports": "allow",
+      "publish_report": "require_approval"
+    }
+  }
+}
+```
+
+Rejected tools are hidden and blocked. Every approval-required call posts
+its connector, tool and complete arguments in the originating Slack thread
+and waits up to five minutes for a decision. A denial, expiry, failed card
+delivery, or connector registration change blocks the call. Arguments that
+cannot fit in the Slack card are rejected. Use connector-managed credentials
+to keep secrets out of call arguments.
+
+Existing `allow_tools` lists still work as shorthand for default `reject`
+with explicit `allow` entries. An empty list exposes no tools. Specify either
+the shorthand or the policy fields for a connector. On upgrade, existing
+Grafana registrations without a filter retain the previous tool list.
 
 ## Per-agent sandbox configuration
 
