@@ -37,9 +37,18 @@ length limit. The completed reply is posted separately.
 
 ## Runtime configuration
 
-The deployment sets the Slack identity and state paths.
-`BRUCE_CODEX_INSTRUCTIONS_FILE` optionally points to a deployment-provided text
-file.
+The deployment sets the Slack identity and state paths. Each agent loads
+`/workspace/AGENTS.md` from its own sandbox when present.
+
+Set `additional_instructions` through the primary agent’s configuration tool.
+After Slack approval, the gateway stores the text in the primary SQLite database
+and applies it to future turns for all agents. An empty string clears it. If
+upgrading a deployment that used `BRUCE_CODEX_ADDITIONAL_INSTRUCTIONS`, propose
+that text through the configuration tool and remove the environment variable.
+
+For deployments that supply instructions outside the workspace,
+`BRUCE_CODEX_INSTRUCTIONS_FILE` can override the workspace file for the primary
+agent, and `instructions_file` can do the same for an additional agent.
 
 Slack members authorised to use an agent share access to its workspace,
 registered tools, and settings. Any authorised member can propose and approve
@@ -143,8 +152,6 @@ teach the agent how to verify a deployment after the remote accepts a push.
 ## Additional Slack agents
 
 The primary agent reads `BRUCE_AGENT_ID` from the deployment and defaults to `bruce`.
-Set `BRUCE_CODEX_INSTRUCTIONS_FILE` to the primary workspace’s `AGENTS.md`
-path as seen inside the gateway.
 Set `BRUCE_AGENTS_CONFIG` to an optional JSON file inside the gateway container
 to run additional agents alongside it. The gateway reads the file at startup.
 Restart it after changing the file or rotating a Slack token.
@@ -160,8 +167,7 @@ Restart it after changing the file or rotating a Slack token.
         "app_token_file": "/run/bruce-agents/family/slack_app",
         "bot_token_file": "/run/bruce-agents/family/slack_bot"
       },
-      "state_dir": "/state/agents/family",
-      "instructions_file": "/etc/bruce-agents/family.txt"
+      "state_dir": "/state/agents/family"
     }
   ]
 }

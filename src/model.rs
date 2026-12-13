@@ -30,6 +30,31 @@ const MODEL: Setting = Setting {
     },
 };
 
+const ADDITIONAL_INSTRUCTIONS: Setting = Setting {
+    key: "additional_instructions",
+    label: "additional instructions",
+    description: "Deployment-wide instructions for future turns. Manage from the primary agent and use an empty string to clear.",
+    value_schema: |_| json!({"type":"string"}),
+    default_raw: "",
+    decode: |raw| Ok(Value::String(raw)),
+    encode: |value, _| match value {
+        Value::String(text) => Ok(text),
+        _ => Err("provide instruction text or an empty string to clear it"),
+    },
+};
+
+pub fn additional_instructions(db: &crate::Db) -> rusqlite::Result<String> {
+    let stored = if let Some(path) = std::env::var_os("BRUCE_INTERNAL_PRIMARY_DB") {
+        let primary =
+            Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        primary.busy_timeout(std::time::Duration::from_millis(750))?;
+        ADDITIONAL_INSTRUCTIONS.read(&primary)?
+    } else {
+        ADDITIONAL_INSTRUCTIONS.read(&db.lock().expect("db lock"))?
+    };
+    Ok(stored.unwrap_or_default())
+}
+
 const MCP_SERVERS: Setting = Setting {
     key: "mcp_servers",
     label: "MCP server settings",
@@ -180,6 +205,7 @@ pub fn git_repositories(db: &Connection) -> rusqlite::Result<String> {
 
 const SETTINGS: &[Setting] = &[
     MODEL,
+    ADDITIONAL_INSTRUCTIONS,
     MCP_SERVERS,
     HTTP_CONNECTIONS,
     GIT_REPOSITORIES,
@@ -277,14 +303,17 @@ pub fn config_call(
     let Ok(args) = serde_json::from_value::<ConfigArgs>(args.clone()) else {
         return json!({"error":"invalid configuration operation; use list, get with key, or propose with key and value"});
     };
+    let mut settings = SETTINGS.iter().filter(|setting| {
+        setting.key != ADDITIONAL_INSTRUCTIONS.key || !crate::agents::secondary()
+    });
     let (key, proposal) = match args {
         ConfigArgs::List {} => {
-            return json!({"settings": SETTINGS.iter().map(|setting| setting.metadata(available_models)).collect::<Vec<_>>()});
+            return json!({"settings": settings.map(|setting| setting.metadata(available_models)).collect::<Vec<_>>()});
         }
         ConfigArgs::Get { key } => (key, None),
         ConfigArgs::Propose { key, value } => (key, Some(value)),
     };
-    let Some(setting) = SETTINGS.iter().find(|setting| setting.key == key) else {
+    let Some(setting) = settings.find(|setting| setting.key == key) else {
         return json!({"error":"unknown configuration key; use list to discover settings"});
     };
     let mut db = db.lock().expect("db lock");
