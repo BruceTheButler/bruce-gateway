@@ -116,12 +116,13 @@ pub async fn run(
     db: super::Db,
     bootstrap_user: String,
     identity: &crate::behavior::SlackIdentity,
+    slack_api: &crate::slack_api::SlackApi,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     tokio::try_join!(
-        worker(db.clone(), &bootstrap_user, identity),
-        worker(db.clone(), &bootstrap_user, identity),
-        worker(db.clone(), &bootstrap_user, identity),
-        worker(db, &bootstrap_user, identity),
+        worker(db.clone(), &bootstrap_user, identity, slack_api),
+        worker(db.clone(), &bootstrap_user, identity, slack_api),
+        worker(db.clone(), &bootstrap_user, identity, slack_api),
+        worker(db, &bootstrap_user, identity, slack_api),
     )?;
     Ok(())
 }
@@ -130,6 +131,7 @@ async fn worker(
     db: super::Db,
     bootstrap_user: &str,
     identity: &crate::behavior::SlackIdentity,
+    slack_api: &crate::slack_api::SlackApi,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     loop {
         let job = claim(&mut db.lock().expect("db lock"))?;
@@ -192,7 +194,7 @@ async fn worker(
                     db.clone(),
                     sender.as_deref().unwrap_or(bootstrap_user),
                     (&channel, &thread),
-                    crate::behavior::SlackTurn { identity, tagged },
+                    crate::behavior::SlackTurn { identity, tagged, api: Some(slack_api) },
                 )) => Some(reply),
             };
             let mut c = db.lock().expect("db lock");

@@ -29,6 +29,7 @@ mod model;
 mod repository;
 mod sandbox;
 mod skills;
+mod slack_api;
 mod slack_format;
 mod socket;
 mod turns;
@@ -132,8 +133,7 @@ fn init(conn: &Connection) -> rusqlite::Result<()> {
     working::init(conn)?;
     approvals::init(conn)?;
     github::init(conn)?;
-    turns::init(conn)?;
-    mcp::migrate(conn)
+    turns::init(conn)
 }
 
 fn enqueue(app: &App, msg: Envelope) -> rusqlite::Result<()> {
@@ -449,6 +449,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     init(&conn)?;
     let db = Arc::new(Mutex::new(conn));
     let identity = behavior::SlackIdentity::resolve(&slack_endpoint()?, &token, &workspace).await;
+    let slack_api = slack_api::SlackApi::new(slack_endpoint()?, token.clone())?;
     let app = Arc::new(App {
         db: db.clone(),
         secret: secret.clone().unwrap_or_default(),
@@ -487,7 +488,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             r=working::run(db.clone(),token)=>diagnostics::check("gateway","working",r)?,
             r=async { match socket_token { Some(token)=>socket::run(app,token).await, None=>std::future::pending().await } }=>diagnostics::check("gateway","socket",r)?,
             r=github::run(db.clone())=>diagnostics::check("gateway","github",r)?,
-            r=turns::run(db.clone(),user,&identity)=>diagnostics::check("gateway","turns",r)?,
+            r=turns::run(db.clone(),user,&identity,&slack_api)=>diagnostics::check("gateway","turns",r)?,
             r=async { if secondary { std::future::pending().await } else { approvals::run_pushes(db.clone()).await } }=>diagnostics::check("gateway","pushes",r)?,
             r=tokio::signal::ctrl_c()=>r?,
             _=terminate.recv()=>{},

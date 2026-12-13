@@ -8,6 +8,7 @@ use tokio::{
 
 type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 const OUTPUT_LIMIT: usize = 12_000;
+const UPLOAD_LIMIT: usize = 20 * 1024 * 1024;
 
 fn working_directory(workdir: Option<&str>) -> Result<String> {
     match workdir {
@@ -20,7 +21,7 @@ fn working_directory(workdir: Option<&str>) -> Result<String> {
     }
 }
 
-async fn capture(mut stream: impl AsyncRead + Unpin) -> io::Result<(Vec<u8>, bool)> {
+async fn capture(mut stream: impl AsyncRead + Unpin, limit: usize) -> io::Result<(Vec<u8>, bool)> {
     let mut output = Vec::new();
     let mut truncated = false;
     let mut buf = [0; 4096];
@@ -29,7 +30,7 @@ async fn capture(mut stream: impl AsyncRead + Unpin) -> io::Result<(Vec<u8>, boo
         if count == 0 {
             return Ok((output, truncated));
         }
-        let kept = count.min(OUTPUT_LIMIT - output.len());
+        let kept = count.min(limit - output.len());
         output.extend_from_slice(&buf[..kept]);
         truncated |= kept < count;
     }
@@ -71,6 +72,33 @@ pub async fn execute(
     if command.trim().is_empty() || command.len() > 8000 || command.contains('\0') {
         return Err("invalid sandbox command".into());
     }
+    let (status, (stdout, out_cut), (stderr, err_cut)) = run(
+        &["/bin/sh", "-c", command],
+        workdir,
+        timeout_seconds,
+        OUTPUT_LIMIT,
+    )
+    .await?;
+    if !status.success() {
+        let class = failure_class(&stderr);
+        eprintln!(
+            "sandbox_exec outcome=nonzero class={class} exit_code={:?} stderr_truncated={err_cut}",
+            status.code()
+        );
+    }
+    Ok(json!({"ok":status.success(), "exit_code":status.code(),
+        "stdout":String::from_utf8_lossy(&stdout), "stderr":String::from_utf8_lossy(&stderr),
+        "truncated":out_cut || err_cut}))
+}
+
+type Capture = (Vec<u8>, bool);
+
+async fn run(
+    argv: &[&str],
+    workdir: Option<&str>,
+    timeout_seconds: Option<u32>,
+    output_limit: usize,
+) -> Result<(std::process::ExitStatus, Capture, Capture)> {
     let dir = working_directory(workdir)?;
     let seconds = timeout_seconds.unwrap_or(120);
     let duration = format!("{seconds}s");
@@ -90,7 +118,7 @@ pub async fn execute(
         process.args(["/usr/bin/timeout", "--kill-after=5s", &duration]);
     }
     let mut child = process
-        .args(["/bin/sh", "-c", command])
+        .args(argv)
         .env_remove("DOCKER_CONTEXT")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -100,7 +128,13 @@ pub async fn execute(
         .inspect_err(|error| log_io("docker_cli_spawn", error))?;
     let stdout = child.stdout.take().ok_or("missing stdout")?;
     let stderr = child.stderr.take().ok_or("missing stderr")?;
-    let collect = async { tokio::try_join!(child.wait(), capture(stdout), capture(stderr)) };
+    let collect = async {
+        tokio::try_join!(
+            child.wait(),
+            capture(stdout, output_limit),
+            capture(stderr, OUTPUT_LIMIT)
+        )
+    };
     let (status, (stdout, out_cut), (stderr, err_cut)) = if seconds == 0 {
         collect.await
     } else {
@@ -109,16 +143,36 @@ pub async fn execute(
             .inspect_err(|_| eprintln!("sandbox_exec outcome=timeout stage=docker_cli_wait"))?
     }
     .inspect_err(|error| log_io("docker_cli_wait_or_capture", error))?;
-    if !status.success() {
-        let class = failure_class(&stderr);
-        eprintln!(
-            "sandbox_exec outcome=nonzero class={class} exit_code={:?} stderr_truncated={err_cut}",
-            status.code()
-        );
+    Ok((status, (stdout, out_cut), (stderr, err_cut)))
+}
+
+pub async fn read_upload(path: &str) -> Result<Vec<u8>> {
+    let path = path.strip_prefix("/workspace/").unwrap_or(path);
+    if path.is_empty()
+        || path.len() > 4096
+        || path.contains('\0')
+        || !std::path::Path::new(path).components().all(|part| {
+            matches!(
+                part,
+                std::path::Component::Normal(_) | std::path::Component::CurDir
+            )
+        })
+    {
+        return Err("invalid workspace file path".into());
     }
-    Ok(json!({"ok":status.success(), "exit_code":status.code(),
-        "stdout":String::from_utf8_lossy(&stdout), "stderr":String::from_utf8_lossy(&stderr),
-        "truncated":out_cut || err_cut}))
+    // Resolve and read inside the same sandbox and OS identity as sandbox_exec.
+    // Cap the bytes at the source as well as at the gateway.
+    let limit = (UPLOAD_LIMIT + 1).to_string();
+    let (status, (bytes, truncated), _) = run(
+        &["/bin/sh", "-c",
+          r#"file=$(realpath -e -- "$1") && case "$file" in /workspace/*) test -f "$file" && exec head -c "$2" -- "$file";; *) exit 1;; esac"#,
+          "slack-upload", path, &limit],
+        None, Some(15), UPLOAD_LIMIT,
+    ).await?;
+    if !status.success() || truncated || bytes.len() > UPLOAD_LIMIT {
+        return Err("workspace file is unavailable or exceeds 20 MiB".into());
+    }
+    Ok(bytes)
 }
 
 #[cfg(test)]

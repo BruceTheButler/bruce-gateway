@@ -122,6 +122,7 @@ fn rich_tag(value: &Value, id: &str) -> bool {
 }
 
 pub struct SlackTurn<'a> {
+    pub api: Option<&'a crate::slack_api::SlackApi>,
     pub identity: &'a SlackIdentity,
     // None denotes a DM or a turn queued before shared-channel metadata existed.
     pub tagged: Option<bool>,
@@ -194,6 +195,7 @@ mod tests {
         assert!(!SlackIdentity::default().tagged("<@U123>", None));
         let mut prompt = String::new();
         SlackTurn {
+            api: None,
             identity: &identity,
             tagged: Some(true),
         }
@@ -205,6 +207,7 @@ mod tests {
     fn silence_is_whole_reply_and_only_optional() {
         let identity = SlackIdentity::default();
         let optional = SlackTurn {
+            api: None,
             identity: &identity,
             tagged: Some(false),
         };
@@ -215,6 +218,7 @@ mod tests {
         );
         for tagged in [None, Some(true)] {
             let required = SlackTurn {
+                api: None,
                 identity: &identity,
                 tagged,
             };

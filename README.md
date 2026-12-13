@@ -71,20 +71,6 @@ files `grafana-token` and `paprika-account.json` under `/run/bruce-mcp` for the
 default agent and under the agent's `state_dir/mcp` for secondary agents. Each
 agent keeps its approved list in SQLite.
 
-The runtime image can install additional trusted stdio MCP executables in
-`/opt/bruce-mcp`. Keep that directory under deployment control and install only
-connector entry points intended to accept administrator-configured arguments.
-For example, add `"reports":{"executable":"reports-mcp","args":["--stdio"]}` to
-the approved setting. An optional `secret_files` object maps environment
-variables ending in `_FILE` to credential basenames in the agent's MCP
-credential directory. Supply credentials through those files. Set
-`stateful: true` for connectors that need to reuse their tool-call process
-within a turn. A fresh turn discovers the tools the connector currently offers.
-
-Omit `allow_tools` to expose all discovered tools, or set it to the tool names
-you want exposed. An empty list exposes none. On upgrade, existing Grafana
-registrations without a filter get the previous tool list saved explicitly.
-
 ## Per-agent sandbox configuration
 
 Authorised members can use the `configuration` tool to read or
@@ -270,3 +256,20 @@ Cookie authentication accepts a JSON array of Set-Cookie strings with their
 attributes. The worker saves cookie updates atomically in its cookie-store
 format. For checked sessions it treats the check as read-only and persists
 renewal updates.
+
+## Slack Web API
+
+The `slack_api` tool uses the active agent's installed bot token. Supply a
+Slack Web API method name and its parameters. Slack evaluates the bot's scopes
+and conversation access. Use `conversations.open` with user IDs to start a DM.
+The dispatcher permanently blocks `conversations.join` and its legacy
+`channels.join` counterpart. Use `slack_denied_methods` in the configuration
+tool to add exact method names to the per-agent denylist through Slack approval.
+
+In a Slack turn, omit `channel` to read the current channel or thread or to
+reply in the current thread. Supply an explicit channel and timestamp to
+target another thread. Thread reads fetch live Slack data and support Slack's
+cursor pagination. Use `files.uploadWorkspace` with a workspace path to share
+a file up to 20 MiB. The gateway reads the file inside the agent's sandbox and
+uses Slack's external upload flow. Provide `channel_id` and optionally
+`thread_ts` to choose a destination. Slack's `files:write` scope is required.
