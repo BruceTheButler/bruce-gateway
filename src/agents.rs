@@ -143,6 +143,7 @@ pub fn start(
                 .arg("--agent-worker")
                 .kill_on_drop(true)
                 .env("BRUCE_INTERNAL_AGENT_ID", &agent.id)
+                .env("BRUCE_INTERNAL_PRIMARY_DB", &main_db)
                 .env("SLACK_TEAM_ID", &agent.slack.team_id)
                 .env_remove("SLACK_USER_ID")
                 .env("BRUCE_INTERNAL_AGENT_SLACK_USER_ID", &agent.slack.user_id)

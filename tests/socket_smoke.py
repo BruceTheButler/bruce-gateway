@@ -546,8 +546,7 @@ time.sleep(30)
     bot_file = state / "secondary-bot-token"
     app_file.write_text("xapp-secondary\n")
     bot_file.write_text("secondary-bot\n")
-    primary_instructions = state / "primary" / "AGENTS.md"
-    primary_instructions.parent.mkdir()
+    primary_instructions = gateway_cwd / "AGENTS.md"
     primary_instructions.write_text("Primary fixture persona")
     secondary_instructions = agent_state / "AGENTS.md"
     secondary_instructions.write_text("Secondary fixture persona")
@@ -564,8 +563,10 @@ time.sleep(30)
     config.write_text(json.dumps({"agents": [agent]}))
     env.pop("BRUCE_TEST_CODEX_HOME")
     env.update(CODEX_HOME=str(codex_home), BRUCE_AGENT_ID="primary",
-               BRUCE_AGENTS_CONFIG=str(config), BRUCE_SANDBOX_IMAGE="fixture-sandbox:deployment",
-               BRUCE_CODEX_INSTRUCTIONS_FILE=str(primary_instructions))
+               BRUCE_AGENTS_CONFIG=str(config), BRUCE_SANDBOX_IMAGE="fixture-sandbox:deployment")
+    with sqlite3.connect(db) as conn:
+        conn.execute("INSERT INTO settings VALUES (?, ?)",
+                     ("additional_instructions", "Shared fixture instructions"))
     duplicate = subprocess.run([binary], env=dict(env, BRUCE_AGENT_ID="secondary"),
                                cwd=gateway_cwd, capture_output=True, text=True, timeout=5)
     assert duplicate.returncode != 0 and "invalid_or_duplicate_agent_id" in duplicate.stderr
@@ -611,6 +612,7 @@ time.sleep(30)
         ]:
             call = next(call for call in reversed(calls) if prompt in call["prompt"])
             assert persona in call["instructions"] and other not in call["instructions"]
+            assert "Shared fixture instructions" in call["instructions"]
         sandbox = json.loads(sandbox_state.read_text())
         assert sandbox["Image"] == "sha256:deployment-image"
         assert sandbox["Mounts"] == [{

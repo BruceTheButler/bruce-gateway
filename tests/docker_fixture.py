@@ -61,7 +61,7 @@ elif verb in ("start", "rm"):
 else:
     assert verb == "exec", args
     agent = args[args.index("--workdir") + 2].removesuffix("-id")
-assert agent in ("bruce", "secondary"), args
+assert agent in ("bruce", "primary", "secondary"), args
 name = f"bruce-managed-sandbox-{agent}"
 container = f"{agent}-id"
 sandbox_state = Path(os.environ["FIXTURE_DOCKER_LOG"]).with_name(f"{agent}-sandbox.json")
@@ -119,6 +119,12 @@ if verb == "start":
     sandbox_state.write_text(json.dumps(sandbox))
     sys.exit(0)
 assert json.loads(sandbox_state.read_text())["State"]["Running"], args
+if args[-1] == "if [ -f AGENTS.md ]; then cat -- AGENTS.md; fi":
+    workspace = Path.cwd()
+    instructions = workspace / "AGENTS.md"
+    if agent == "primary" and instructions.is_file():
+        print(instructions.read_text(), end="")
+    sys.exit(0)
 if args[-1].startswith("/usr/bin/python3 -I - <<'BRUCE_SKILL_CATALOG'"):
     script = Path(os.environ["FIXTURE_SKILL_SCRIPT"]).read_text()
     assert args[-1].splitlines()[1:-1] == script.splitlines(), args

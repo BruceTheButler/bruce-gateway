@@ -340,6 +340,24 @@ impl Steering {
     }
 }
 
+async fn workspace_instructions() -> Option<String> {
+    let result = crate::executor::execute(
+        "if [ -f AGENTS.md ]; then cat -- AGENTS.md; fi",
+        Some("/workspace"),
+        Some(2),
+    )
+    .await;
+    match result {
+        Ok(value) if value["ok"] == true && value["truncated"] == false => {
+            value["stdout"].as_str().map(str::to_owned)
+        }
+        _ => {
+            crate::diagnostics::event("codex", "workspace_instructions_read", "unavailable");
+            None
+        }
+    }
+}
+
 pub async fn turn(
     name: &str,
     request: &str,
@@ -400,14 +418,18 @@ async fn run(
     if let Some(path) = std::env::var_os("BRUCE_CODEX_INSTRUCTIONS_FILE") {
         instructions.push_str("\n\n");
         instructions.push_str(&std::fs::read_to_string(path)?);
+    } else if let Some(workspace) = workspace_instructions().await {
+        instructions.push_str("\n\n");
+        instructions.push_str(&workspace);
     }
-    match std::env::var("BRUCE_CODEX_ADDITIONAL_INSTRUCTIONS") {
-        Ok(extra) if !extra.trim().is_empty() => {
-            instructions.push_str("\n\n");
-            instructions.push_str(&extra);
-        }
-        Ok(_) | Err(std::env::VarError::NotPresent) => {}
-        Err(error) => return Err(error.into()),
+    let extra = crate::diagnostics::check(
+        "codex",
+        "additional_instructions_read",
+        crate::model::additional_instructions(&db),
+    )?;
+    if !extra.trim().is_empty() {
+        instructions.push_str("\n\n");
+        instructions.push_str(&extra);
     }
     instructions.push_str("\n\nUse user-facing commentary for meaningful progress on longer tasks. Share a concrete finding, blocker, or change of direction when it helps the user follow the work. Skip generic working messages, routine tool narration, and progress updates for quick replies. Send the completed result as the final answer.");
     instructions.push_str("\n\n");
