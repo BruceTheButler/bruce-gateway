@@ -9,6 +9,8 @@ CREATE TABLE IF NOT EXISTS shared_updates(id INTEGER PRIMARY KEY REFERENCES upda
 CREATE TABLE IF NOT EXISTS update_senders(id INTEGER PRIMARY KEY REFERENCES updates(id), sender TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS turn_steers(id INTEGER PRIMARY KEY REFERENCES updates(id), turn_id INTEGER NOT NULL REFERENCES updates(id));
 CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS codex_threads(channel TEXT NOT NULL, thread TEXT NOT NULL, native_id TEXT NOT NULL, tool_catalog TEXT NOT NULL, PRIMARY KEY(channel,thread));
+CREATE TABLE IF NOT EXISTS codex_checkpoints(id INTEGER PRIMARY KEY REFERENCES updates(id), evidence TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS turn_replies(id INTEGER PRIMARY KEY, answer TEXT NOT NULL);
 INSERT INTO outbox(channel,thread,text) SELECT channel,thread,'The previous turn was interrupted; its result is unknown. Check the workspace before retrying.' FROM updates WHERE state='running';
 UPDATE updates SET state='cancelled' WHERE state='cancelling';
@@ -138,7 +140,7 @@ async fn worker(
         if let Some((id, channel, thread, task, sender, tagged)) = job {
             let (history, model_name) = {
                 let c = db.lock().expect("db lock");
-                let mut statement = c.prepare("SELECT request,answer,(SELECT json_group_array(request) FROM (SELECT q.request FROM turn_steers s JOIN updates q ON q.id=s.id WHERE s.turn_id=h.id AND q.state='steered' ORDER BY q.id)) FROM (SELECT u.id,u.request,COALESCE(t.answer, CASE u.state WHEN 'silent' THEN NULL WHEN 'interrupted' THEN 'Turn interrupted; workspace changes may be partial. Inspect existing work before retrying.' ELSE 'Turn failed; workspace changes may be partial. Inspect existing work before retrying.' END) AS answer FROM updates u LEFT JOIN turn_replies t USING(id) WHERE u.channel=?1 AND u.thread=?2 AND u.id<?3 AND (t.answer IS NOT NULL OR u.state IN ('failed','interrupted','silent')) ORDER BY u.id DESC LIMIT 6) h ORDER BY id")?;
+                let mut statement = c.prepare("SELECT request,answer,(SELECT json_group_array(request) FROM (SELECT q.request FROM turn_steers s JOIN updates q ON q.id=s.id WHERE s.turn_id=h.id AND q.state='steered' ORDER BY q.id)),(SELECT evidence FROM codex_checkpoints WHERE id=h.id) FROM (SELECT u.id,u.request,COALESCE(t.answer, CASE u.state WHEN 'silent' THEN NULL WHEN 'interrupted' THEN 'Turn interrupted; workspace changes may be partial. Inspect existing work before retrying.' ELSE 'Turn failed; workspace changes may be partial. Inspect existing work before retrying.' END) AS answer FROM updates u LEFT JOIN turn_replies t USING(id) WHERE u.channel=?1 AND u.thread=?2 AND u.id<?3 AND (t.answer IS NOT NULL OR u.state IN ('failed','interrupted','silent')) ORDER BY u.id DESC LIMIT 6) h ORDER BY id")?;
                 let history = statement
                     .query_map(params![channel, thread, id], |r| {
                         let mut messages =
@@ -156,6 +158,9 @@ async fn worker(
                                 .into_iter()
                                 .map(|text| json!({"role":"user","content":text})),
                         );
+                        if let Some(evidence) = r.get::<_, Option<String>>(3)? {
+                            messages.push(json!({"role":"tool","content":evidence}));
+                        }
                         if let Some(answer) = r.get::<_, Option<String>>(1)? {
                             messages.push(json!({"role":"assistant","content":answer}));
                         }
