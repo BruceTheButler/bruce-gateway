@@ -3,6 +3,7 @@ import itertools
 import json
 import os
 import time
+import uuid
 from pathlib import Path
 import sys
 
@@ -39,6 +40,7 @@ def serve():
     requests = iter(sys.stdin)
     threads = {}
     ids = itertools.count(1)
+    sessions = Path(os.environ["CODEX_HOME"])
     initialized = False
     catalog_read = False
 
@@ -74,11 +76,24 @@ def serve():
             guidance = params["developerInstructions"]
             assert "For the final chat reply delivered to Slack" in guidance, params
             assert "not files, tool arguments, or other artifacts" in guidance, params
-            thread_id = f"fixture-thread-{next(ids)}"
+            thread_id = f"fixture-thread-{uuid.uuid4()}"
             threads[thread_id] = params
-            assert params["environments"] == [] and params["ephemeral"] is True, params
+            assert params["environments"] == [] and params["ephemeral"] is False, params
             assert params["sandbox"] == "read-only" and params["approvalPolicy"] == "never", params
             reply(request, thread={"id": thread_id, "environments": []}, model=params["model"],
+                  modelProvider="openai", approvalPolicy="never",
+                  sandbox={"type": "readOnly", "networkAccess": False})
+        elif method == "thread/resume":
+            assert initialized and params["excludeTurns"] is True, request
+            assert params["sandbox"] == "read-only" and params["approvalPolicy"] == "never", params
+            thread_id = params["threadId"]
+            path = sessions / f"{thread_id}.json"
+            if not path.exists():
+                message(id=request["id"], error={"code": -32600, "message": "fixture-private-error"})
+                continue
+            threads[thread_id] = json.loads(path.read_text())
+            threads[thread_id].update(params)
+            reply(request, thread={"id": thread_id, "turns": []}, model=params["model"],
                   modelProvider="openai", approvalPolicy="never",
                   sandbox={"type": "readOnly", "networkAccess": False})
         elif method == "turn/start":
@@ -92,7 +107,8 @@ def serve():
             prompt = "\n".join(item["text"] for item in params["input"] if item["type"] == "text")
             with Path(os.environ["FIXTURE_CODEX_LOG"]).open("a") as log:
                 log.write(json.dumps({"model": model, "prompt": prompt,
-                                      "instructions": thread["developerInstructions"]}) + "\n")
+                                      "instructions": thread["developerInstructions"],
+                                      "thread_id": thread_id, "resumed": "threadId" in thread}) + "\n")
             reply(request, turn={"id": turn_id, "items": [], "status": "inProgress"})
             if prompt == "Wait for Slack Stop":
                 continue
@@ -128,7 +144,16 @@ def serve():
                     break
             if "Follow up" in prompt:
                 answer = "echo: Follow up"
-            if prompt == "Could you get my GitHub account connected so you can work with my repos?":
+            if prompt == "Learn a checkout path":
+                thread["checkout_checkpoint"] = call(
+                    "sandbox_exec", {"command": "pwd", "workdir": "sub dir"})["stdout"].removeprefix("fake stdout: ").strip()
+                answer = "I found the checkout."
+            elif prompt == "Where was the checkout?":
+                answer = thread["checkout_checkpoint"]
+            elif prompt.endswith("Latest user request:\nRecover the checkout path"):
+                assert "/workspace/sub dir" in prompt, prompt
+                answer = "/workspace/sub dir"
+            elif prompt == "Could you get my GitHub account connected so you can work with my repos?":
                 settings = call("configuration", {"action": "get", "key": "mcp_servers"})
                 assert settings["value"] == {}, settings
                 assert set(settings["available_runtimes"]) == {"paprika", "grafana", "github"}, settings
@@ -223,6 +248,7 @@ def serve():
                 if prompt == "Wait for Slack steer":
                     reply(steer, turnId=turn_id)
                     item["text"] = "Steered in the same turn"
+            (sessions / f"{thread_id}.json").write_text(json.dumps(thread))
             message(method="item/completed",
                     params={"threadId": thread_id, "turnId": turn_id, "item": item})
             message(method="turn/completed", params={"threadId": thread_id,

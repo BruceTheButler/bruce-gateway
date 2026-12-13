@@ -212,7 +212,7 @@ time.sleep(30)
 
     seen = 0
 
-    def result(channel, thread, text, history=(), *, model=DEFAULT_MODEL, answer=None):
+    def result(channel, thread, text, *, model=DEFAULT_MODEL, answer=None, resumed=False):
         reply = sent.get(timeout=8)
         assert (reply["channel"], reply["thread_ts"], reply["text"]) == (
             channel, thread, answer if answer is not None else "echo: " + text), reply
@@ -223,12 +223,12 @@ time.sleep(30)
         call = calls[-1]
         assert call["model"] == model, call
         assert text in call["prompt"], call
-        if history:
-            positions = [call["prompt"].index(part) for part in [*history, text]]
-            assert positions == sorted(set(positions)), call
+        assert call["resumed"] is resumed, call
+        if resumed:
+            assert call["prompt"] == text, call
         for other in ("<@U98> Tagged public post", "Sibling post", "Private channel",
                       "private owner context"):
-            if other not in history and other != text:
+            if other != text:
                 assert other not in call["prompt"], call
         return len(calls)
 
@@ -282,7 +282,7 @@ time.sleep(30)
                 send(frame("direct-followup", "C1", "channel", "33.0", "Bruce, please help",
                            thread_ts="32.0"))
                 seen += 1
-                seen = result("C1", "32.0", "Bruce, please help", ["Unrelated chatter"])
+                seen = result("C1", "32.0", "Bruce, please help", resumed=True)
                 send(frame("progress", "C1", "channel", "31.0", "<@U98> Exercise live progress"))
                 first = sent.get(timeout=8)
                 assert (first["channel"], first["thread_ts"], first["text"]) == (
@@ -432,8 +432,7 @@ time.sleep(30)
                         seen = result("C1", ts, prompt, model=NEXT_MODEL, answer=answer)
                         send(frame("after-steer", "C1", "channel", "43.0", "Follow up",
                                    user="U1", thread_ts=ts))
-                        seen = result("C1", ts, "Follow up", [prompt, "Change direction", answer],
-                                      model=NEXT_MODEL)
+                        seen = result("C1", ts, "Follow up", model=NEXT_MODEL, resumed=True)
                     else:
                         assert sent.get(timeout=8)["text"] == answer
                         fallback = sent.get(timeout=8)
@@ -469,13 +468,35 @@ time.sleep(30)
                 with sqlite3.connect(db) as conn:
                     states = conn.execute("SELECT state FROM updates WHERE channel='D1' AND thread='14.0'").fetchall()
                     assert states and all(state == "cancelled" for (state,) in states), states
+                send(frame("learn-checkout", "D1", "im", "50.0", "Learn a checkout path", user="U1"))
+                seen = result("D1", "50.0", "Learn a checkout path", model=NEXT_MODEL,
+                              answer="I found the checkout.")
+                docker_log.unlink()
+                checkout_thread = json.loads(codex_log.read_text().splitlines()[-1])["thread_id"]
+                # Stand in for Codex compaction by retaining only its working checkpoint.
+                rollout = codex_home / f"{checkout_thread}.json"
+                saved = json.loads(rollout.read_text())
+                rollout.write_text(json.dumps({key: saved[key] for key in
+                                               ("dynamicTools", "checkout_checkpoint")}))
             else:
                 assert saved_model() == (NEXT_MODEL,)
                 send(frame("h", "C1", "channel", "6.0", "Follow up", thread_ts="1.0"))
                 seen = result("C1", "1.0", "Follow up",
-                       ["<@U98> Tagged public post", "echo: <@U98> Tagged public post"], model=NEXT_MODEL)
+                       model=NEXT_MODEL, resumed=True)
                 assert json.loads(docker_log.with_name("bruce-sandbox.json").read_text())["State"]["Running"]
                 assert not docker_log.exists(), "plain model turns must not execute a command"
+                send(frame("recall-checkout", "D1", "im", "51.0", "Where was the checkout?",
+                           user="U1", thread_ts="50.0"))
+                seen = result("D1", "50.0", "Where was the checkout?", model=NEXT_MODEL,
+                              answer="/workspace/sub dir", resumed=True)
+                assert json.loads(codex_log.read_text().splitlines()[-1])["thread_id"] == checkout_thread
+                rollout.unlink()
+                send(frame("recover-checkout", "D1", "im", "52.0", "Recover the checkout path",
+                           user="U1", thread_ts="50.0"))
+                seen = result("D1", "50.0", "Recover the checkout path", model=NEXT_MODEL,
+                              answer="/workspace/sub dir")
+                assert json.loads(codex_log.read_text().splitlines()[-1])["thread_id"] != checkout_thread
+
                 send(frame("i", "C1", "channel", "7.0", TOOL_TURN, user="U2"))
                 seen = result("C1", "7.0", TOOL_TURN, model=NEXT_MODEL)
                 invocations = [json.loads(line) for line in docker_log.read_text().splitlines()]
