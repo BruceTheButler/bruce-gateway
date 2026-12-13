@@ -39,8 +39,14 @@ struct Route {
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum Authentication {
-    Header { name: String },
-    Cookies { check: Option<SessionCheck> },
+    Header {
+        name: String,
+    },
+    #[serde(rename = "github_oauth")]
+    GitHubOAuth,
+    Cookies {
+        check: Option<SessionCheck>,
+    },
 }
 
 #[derive(Deserialize)]
@@ -129,6 +135,9 @@ fn parse(value: Value) -> Result<Connections, &'static str> {
             return Err("invalid HTTP connection, origin, routes or account binding");
         }
         match &connection.authentication {
+            Authentication::GitHubOAuth if connection.origin != "https://api.github.com" => {
+                return Err("GitHub OAuth requires https://api.github.com");
+            }
             Authentication::Header { name }
                 if HeaderName::from_bytes(name.as_bytes()).is_err()
                     || !(name.eq_ignore_ascii_case("authorization")
@@ -163,13 +172,14 @@ pub fn schema(_: &[String]) -> Value {
                 "method":{"enum":["GET","HEAD","POST","PUT","PATCH","DELETE"]},
                 "path":{"type":"string","description":"Exact path or a path ending in /{id} for one numeric segment"}
             },"additionalProperties":false}},
-            "accounts":{"type":"object","description":"Runtime agent IDs mapped to operator-provisioned credential names","additionalProperties":{"type":"string"}},
+            "accounts":{"type":"object","description":"Runtime agent IDs mapped to credential names or the expected GitHub login (lowercase)","additionalProperties":{"type":"string"}},
             "authentication":{"oneOf":[
                 {"type":"object","required":["kind","name"],"properties":{"kind":{"const":"header"},"name":{"type":"string"}},"additionalProperties":false},
                 {"type":"object","required":["kind"],"properties":{"kind":{"const":"cookies"},"check":{
                     "type":"object","required":["path","pointer","equals","renew_path"],"additionalProperties":false,
                     "properties":{"path":{"type":"string"},"pointer":{"type":"string"},"equals":{},"renew_path":{"type":"string"}}
-                }},"additionalProperties":false}
+                }},"additionalProperties":false},
+                {"type":"object","required":["kind"],"properties":{"kind":{"const":"github_oauth"}},"additionalProperties":false}
             ]}
         }
     }})
@@ -269,6 +279,33 @@ async fn execute(db: &crate::Db, agent: &str, args: &Value) -> Result<Value, Fai
         request = request.json(&body);
     }
     match &connection.authentication {
+        Authentication::GitHubOAuth => {
+            let Some(token) = crate::auth::bearer_token(
+                db,
+                crate::auth::BearerSource::GitHubOAuth {
+                    expected_login: Some(account),
+                },
+            ) else {
+                crate::diagnostics::event(
+                    "authenticated_http",
+                    "credential",
+                    "github_sign_in_required_or_account_mismatch",
+                );
+                return Ok(json!({
+                    "error": "The configured GitHub account is unavailable. Use the existing GitHub sign-in for the expected account.",
+                    "stage": "credential"
+                }));
+            };
+            let mut value = HeaderValue::from_str(&format!("Bearer {token}"))
+                .map_err(|_| ("credential", "invalid_github_credential"))?;
+            value.set_sensitive(true);
+            send(
+                request.header(reqwest::header::AUTHORIZATION, value),
+                "request",
+                None,
+            )
+            .await
+        }
         Authentication::Header { name } => {
             let key = read_secret(&secret)?;
             let mut value = HeaderValue::from_str(key.trim())
@@ -547,6 +584,17 @@ mod tests {
             execute(&db, "family", &request).await,
             Err(("arguments", "invalid_arguments"))
         );
+    }
+
+    #[test]
+    fn github_oauth_is_restricted_to_the_github_api_origin() {
+        let mut config = fixtures();
+        config["catalog"]["authentication"] = json!({"kind":"github_oauth"});
+        assert!(parse(config.clone()).is_err());
+        config["catalog"]["origin"] = json!("https://api.github.com");
+        assert!(parse(config.clone()).is_ok());
+        config["catalog"]["origin"] = json!("https://api.github.com:444");
+        assert!(parse(config).is_err());
     }
 
     #[test]

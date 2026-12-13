@@ -271,6 +271,29 @@ attributes. The worker saves cookie updates atomically in its cookie-store
 format. For checked sessions it treats the check as read-only and persists
 renewal updates.
 
+### Use the gateway's GitHub sign-in for HTTP
+
+GitHub HTTP connections can use the same gateway-managed sign-in as a GitHub
+MCP server configured with `github_oauth`. Configure an HTTP connection such as:
+
+```json
+{
+  "github-profile": {
+    "origin": "https://api.github.com",
+    "routes": [{"method": "GET", "path": "/user"}],
+    "accounts": {"example-agent": "example-user"},
+    "authentication": {"kind": "github_oauth"}
+  }
+}
+```
+
+Map each permitted agent to the expected GitHub login in lowercase. Approve
+the settings change in Slack. If the account is already connected, the HTTP
+route works with that sign-in. Otherwise, ask to sign in to GitHub using the
+existing chat flow. Re-linking and disconnecting through that flow apply to
+both interfaces. Configure the HTTP routes and MCP tool permissions
+independently.
+
 ## Slack Web API
 
 The `slack_api` tool uses the active agent's installed bot token. Supply a

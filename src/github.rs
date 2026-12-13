@@ -71,8 +71,12 @@ fn remove(path: &std::path::Path) -> std::io::Result<()> {
     }
 }
 
-pub fn access_token(db: &Db) -> Option<String> {
-    Some(Config::load(db)?.credential()?.access)
+pub fn access_token(db: &Db, expected_login: Option<&str>) -> Option<String> {
+    let config = Config::load(db)?;
+    if expected_login.is_some_and(|login| !config.username.eq_ignore_ascii_case(login)) {
+        return None;
+    }
+    Some(config.credential()?.access)
 }
 
 pub fn init(conn: &Connection) -> rusqlite::Result<()> {

@@ -384,7 +384,7 @@ time.sleep(30)
                 def click(user, uid, action="bruce_approve", thread="12.0"):
                     frames.put({"type":"interactive", "envelope_id":uid, "payload":{
                         "type":"block_actions", "team":{"id":"T1"}, "user":{"id":user},
-                        "channel":{"id":"D1"}, "message":{"thread_ts":thread,"ts":"10.1"},
+                        "container":{"type":"message","channel_id":"D1","thread_ts":thread,"message_ts":"10.1"},
                         "actions":[{"action_id":action,"value":approval_id}]}})
                     assert acks.get(timeout=8) == uid
 
