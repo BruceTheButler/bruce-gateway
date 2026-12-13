@@ -10,16 +10,18 @@ action, target, branch, commit, base = sys.argv[1:]
 ref = 'refs/heads/' + branch
 tracking = 'refs/remotes/origin/' + branch
 offline = action in ('clone', 'fetch', 'pull', 'inspect', 'bundle')
+local_remote = not offline and target.startswith('/')
 os.environ.update(GIT_TERMINAL_PROMPT='0', GIT_NO_REPLACE_OBJECTS='1',
                   GIT_LFS_SKIP_SMUDGE='1', GIT_OPTIONAL_LOCKS='0',
-                  GIT_ALLOW_PROTOCOL='file' if offline else 'https:ssh:git')
+                  GIT_ALLOW_PROTOCOL='file' if offline or local_remote else 'https:ssh:git')
 if offline:
     os.environ.update(HOME='/tmp', GIT_CONFIG_NOSYSTEM='1', GIT_CONFIG_GLOBAL='/dev/null')
 
 
-def git(*args, cwd=None, failure=32, bundle_transport=False):
+def git(*args, cwd=None, failure=32, bundle_transport=False, receiver_hooks=False):
+    options = [] if receiver_hooks else ['-c', 'core.hooksPath=/dev/null']
     result = subprocess.run(
-        ['git', '--no-pager', '-c', 'core.hooksPath=/dev/null',
+        ['git', '--no-pager', *options,
          '-c', 'core.fsmonitor=false', *args],
         cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=90,
         env=dict(os.environ, GIT_ALLOW_PROTOCOL='file') if bundle_transport else None,
@@ -55,6 +57,23 @@ def remote_head(cwd):
     return oid
 
 
+def resolve_local_remote(cwd):
+    root_setting = os.environ.get('BRUCE_LOCAL_GIT_ROOT', '')
+    if not Path(root_setting).is_absolute():
+        sys.exit(33)
+    try:
+        root = Path(root_setting).resolve(strict=True)
+        path = Path(target).resolve(strict=True)
+    except (OSError, RuntimeError):
+        sys.exit(33)
+    if root == Path('/') or not path.is_relative_to(root) or path == root:
+        sys.exit(33)
+    if git('--git-dir', str(path), 'rev-parse', '--is-bare-repository',
+           cwd=cwd, failure=33).strip() != b'true':
+        sys.exit(33)
+    return str(path)
+
+
 def remote_work(cwd, bundle):
     if action == 'head':
         print(remote_head(cwd))
@@ -78,7 +97,7 @@ def remote_work(cwd, bundle):
     # The ancestry check keeps this fast-forward-only. The lease closes the
     # race between observing the remote and its atomic ref update.
     git('push', f'--force-with-lease={ref}:{base}', '--', target,
-        f'{commit}:{ref}', cwd=cwd, failure=30)
+        f'{commit}:{ref}', cwd=cwd, failure=30, receiver_hooks=local_remote)
 
 
 def checkout_work(bundle):
@@ -126,6 +145,8 @@ try:
         else:
             repo = root / 'remote.git'
             repo.mkdir()
+            if local_remote:
+                target = resolve_local_remote(repo)
             remote_work(repo, bundle)
 except subprocess.TimeoutExpired:
     sys.exit(31)

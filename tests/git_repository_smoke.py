@@ -1,4 +1,4 @@
-"""Exercise the real worker against a local Git protocol server."""
+"""Exercise the real worker against a Git protocol server and a local bare repository."""
 from pathlib import Path
 import os
 import socket
@@ -88,3 +88,42 @@ with tempfile.TemporaryDirectory() as directory:
 
 print('Git remote smoke test passed')
 
+
+with tempfile.TemporaryDirectory() as directory:
+    root = Path(directory)
+    remotes = root / 'remotes'
+    remotes.mkdir()
+    bare = remotes / 'project.git'
+    checkout = root / 'checkout'
+    upstream = root / 'upstream'
+    git(root, 'init', '--bare', str(bare))
+    git(root, 'init', '-b', 'release/main', str(upstream))
+    first = commit(upstream, 'first')
+    git(upstream, 'push', str(bare), 'release/main')
+
+    ENV.pop('BRUCE_LOCAL_GIT_ROOT', None)
+    worker('head', bare, expected=33)
+    ENV['BRUCE_LOCAL_GIT_ROOT'] = str(remotes)
+    (remotes / 'escape.git').symlink_to(upstream)
+    worker('head', remotes / 'escape.git', expected=33)
+    git(remotes, 'init', str(remotes / 'non-bare'))
+    worker('head', remotes / 'non-bare' / '.git', expected=33)
+
+    # A receiver hook must observe the push, just as on a network Git server.
+    hook = bare / 'hooks' / 'post-receive'
+    hook.write_text('#!/bin/sh\ncat > received\n')
+    hook.chmod(0o755)
+    worker('clone', checkout, worker('export', bare))
+    assert git(checkout, 'rev-parse', 'HEAD').decode() == first
+    second = commit(upstream, 'second')
+    git(upstream, 'push', str(bare), 'release/main')
+    bundle = worker('export', bare)
+    worker('fetch', checkout, bundle)
+    worker('pull', checkout, bundle)
+    assert git(checkout, 'rev-parse', 'HEAD').decode() == second
+    candidate = commit(checkout, 'candidate')
+    worker('push', bare, worker('bundle', checkout, commit=candidate), candidate, second)
+    assert worker('head', bare).decode().strip() == candidate
+    assert (bare / 'received').read_text().strip() == f'{second} {candidate} refs/heads/release/main'
+
+print('Local bare Git repository smoke test passed')

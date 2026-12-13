@@ -128,6 +128,14 @@ sandbox image must include Git and Python 3. Set `BRUCE_REPOS_ROOT` to an
 existing writable gateway bind mount owned by UID 1000. The checkout for each
 registration is `/repos/<name>`. Existing checkouts at that path can be reused.
 
+For a local bare repository, set `remote` to an absolute path such as
+`/run/bruce-local-git/project.git`. Set `BRUCE_LOCAL_GIT_ROOT` to the
+dedicated directory containing operator-managed bare remotes inside the gateway
+container. Mount only trusted repositories there and keep the root and its
+contents outside editable sandbox mounts. The gateway needs write access to
+receive pushes. Local receiver hooks run in the gateway container, so mount
+any resources those hooks require for the deployment.
+
 The GitHub MCP remains available for GitHub-specific operations. Repository
 hooks and deployment monitoring belong to the deployment. A local skill can
 teach the agent how to verify a deployment after the remote accepts a push.
