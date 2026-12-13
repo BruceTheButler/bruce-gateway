@@ -1,5 +1,16 @@
 # Bruce gateway repository instructions
 
+## Bruce 2.0 design guidelines
+
+Follow the [Bruce 2.0 design guidelines](docs/design-guidelines.md) for every
+design, implementation, and review. Keep code and access controls simple.
+Reuse integration mechanisms so new integrations can plug in through
+configuration wherever practical. Use the configuration database for application
+settings, with only minimal bootstrap inputs outside it. Make the agent capable
+of using and configuring the full system through natural language, including
+follow-ups in the user's own words. Keep the gateway repository generic and put
+site-specific deployment configuration in the Docker repository.
+
 ## Failure diagnostics
 
 For every new or changed failure path, log enough information to identify the failed operation and distinguish its likely causes from one gateway log excerpt. Include the component, operation or stage, a stable reason code, and the gateway turn ID when available. Carry the correlation ID across asynchronous boundaries. Include safe details where available, such as a protocol method, connector and tool names, numeric error or exit codes, timeout duration, and retry outcome.
@@ -12,9 +23,6 @@ When changing a failure path, exercise a representative failure and verify that 
 
 ## Runtime configuration
 
-Store runtime settings in SQLite whenever possible. Register them with the
-gateway's existing agent-facing `configuration` tool and use its Slack approval
-flow for changes. Keep only the minimum information required to bootstrap the
-gateway in `.env`. Use the existing settings registry for new settings and
-avoid introducing any other configuration system, including checked-in runtime
-settings files.
+Register runtime settings with the gateway's existing agent-facing
+`configuration` tool and use its Slack approval flow for changes. Keep only the
+minimum bootstrap inputs in `.env`.
