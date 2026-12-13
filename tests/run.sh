@@ -15,3 +15,4 @@ cargo build --locked --offline
 bin="$CARGO_TARGET_DIR/debug/bruce-gateway"
 python3 tests/http_smoke.py "$bin"
 python3 tests/socket_smoke.py "$bin"
+python3 tests/git_repository_smoke.py

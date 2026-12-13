@@ -345,6 +345,10 @@ pub async fn container() -> io::Result<String> {
     provision().await
 }
 
+pub fn repository_image() -> io::Result<String> {
+    Ok(sandbox_config()?.image.unwrap_or_else(|| IMAGE.into()))
+}
+
 pub async fn repository_source() -> io::Result<String> {
     let mount = repo_bind()?.ok_or_else(|| {
         invalid(

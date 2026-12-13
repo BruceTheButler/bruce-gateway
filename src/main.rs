@@ -487,7 +487,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             r=github::run(db.clone())=>diagnostics::check("gateway","github",r)?,
             r=turns::run(db.clone(),user,&identity)=>diagnostics::check("gateway","turns",r)?,
             r=async { if secondary { std::future::pending().await } else { approvals::run_pushes(db.clone()).await } }=>diagnostics::check("gateway","pushes",r)?,
-            r=async { if secondary { std::future::pending().await } else { approvals::watch_deployments(db.clone()).await } }=>diagnostics::check("gateway","deployment_watcher",r)?,
             r=tokio::signal::ctrl_c()=>r?,
             _=terminate.recv()=>{},
         }

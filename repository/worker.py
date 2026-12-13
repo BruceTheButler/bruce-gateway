@@ -1,115 +1,132 @@
-"""Runs only in disposable, offline containers. Never on the gateway or host.
-
-Workspace workers never mount the deployment repo. Repository workers never
-mount the workspace: only Git bundle data crosses that boundary. Thus even an
-edited .git/config, hook or symlink cannot execute with deployment access.
-"""
-import hashlib
+"""Move Git objects between a remote and an isolated editable checkout."""
 import os
 from pathlib import Path
 import re
 import subprocess
 import sys
+import tempfile
 
-REPO = '/home/aj/git/docker'
-CHECKOUT = '/repos/docker'
-BUNDLE = '/tmp/transfer.bundle'
-QUEUE = Path('/home/aj/.local/state/big-docker-deploy')
-os.environ.update(HOME='/tmp', GIT_CONFIG_NOSYSTEM='1', GIT_CONFIG_GLOBAL='/dev/null',
-                  GIT_TERMINAL_PROMPT='0', GIT_ALLOW_PROTOCOL='file',
-                  GIT_LFS_SKIP_SMUDGE='1')
+action, target, branch, commit, base = sys.argv[1:]
+ref = 'refs/heads/' + branch
+tracking = 'refs/remotes/origin/' + branch
+offline = action in ('clone', 'fetch', 'pull', 'inspect', 'bundle')
+os.environ.update(GIT_TERMINAL_PROMPT='0', GIT_NO_REPLACE_OBJECTS='1',
+                  GIT_LFS_SKIP_SMUDGE='1', GIT_OPTIONAL_LOCKS='0',
+                  GIT_ALLOW_PROTOCOL='file' if offline else 'https:ssh:git')
+if offline:
+    os.environ.update(HOME='/tmp', GIT_CONFIG_NOSYSTEM='1', GIT_CONFIG_GLOBAL='/dev/null')
 
 
-def git(*args, cwd=None):
-    # Suppress hooks/filters during workspace operations as defence in depth;
-    # the worker's mounts and network are the actual isolation boundary.
-    result = subprocess.run(['git', '-c', 'core.hooksPath=/dev/null',
-                             '-c', 'core.fsmonitor=false', *args], cwd=cwd,
-                            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+def git(*args, cwd=None, failure=32, bundle_transport=False):
+    result = subprocess.run(
+        ['git', '--no-pager', '-c', 'core.hooksPath=/dev/null',
+         '-c', 'core.fsmonitor=false', *args],
+        cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=90,
+        env=dict(os.environ, GIT_ALLOW_PROTOCOL='file') if bundle_transport else None,
+    )
     if result.returncode:
-        raise RuntimeError(result.stderr.decode(errors='replace')[-4000:])
+        sys.exit(failure)
     return result.stdout
 
 
-def output_bundle():
-    sys.stdout.buffer.write(Path(BUNDLE).read_bytes())
+def sha(value):
+    return re.fullmatch(r'[0-9a-f]{40}', value)
 
 
-def input_bundle():
-    Path(BUNDLE).write_bytes(sys.stdin.buffer.read())
+def copy_bundle(bundle):
+    bundle.write_bytes(sys.stdin.buffer.read(256 * 1024 * 1024 + 1))
+    if bundle.stat().st_size > 256 * 1024 * 1024:
+        sys.exit(32)
 
 
-def main():
-    action, commit, hook_hash = sys.argv[1:]
+def send_bundle(bundle):
+    with bundle.open('rb') as source:
+        while chunk := source.read(1024 * 1024):
+            sys.stdout.buffer.write(chunk)
+
+
+def remote_head(cwd):
+    output = git('ls-remote', '--refs', '--', target, ref, cwd=cwd, failure=28)
+    if not output:
+        sys.exit(29)
+    oid, found = output.decode('ascii').strip().split('\t')
+    if found != ref or not sha(oid):
+        sys.exit(28)
+    return oid
+
+
+def remote_work(cwd, bundle):
+    if action == 'head':
+        print(remote_head(cwd))
+        return
+    git('init', '--bare', '--template=', cwd=cwd)
     if action == 'export':
-        git('--git-dir=' + REPO, 'bundle', 'create', BUNDLE, 'refs/heads/master')
-        output_bundle()
-    elif action == 'checkout':
-        if os.path.lexists(CHECKOUT):
-            raise RuntimeError('Checkout already exists; use repo_fetch instead')
-        input_bundle()
-        git('clone', '--no-local', '--branch', 'master', BUNDLE, CHECKOUT)
-        git('remote', 'set-url', 'origin', '/bruce-managed/docker', cwd=CHECKOUT)
-        git('config', 'user.name', 'Bruce the Butler', cwd=CHECKOUT)
-        git('config', 'user.email', 'bruce@big.lan', cwd=CHECKOUT)
-        print('Created /repos/docker. HEAD ' + git('rev-parse', 'HEAD', cwd=CHECKOUT).decode().strip())
-    elif action == 'fetch':
-        if not Path(CHECKOUT, '.git').is_dir():
-            raise RuntimeError('No checkout; use repo_checkout first')
-        input_bundle()
-        git('fetch', '--no-tags', BUNDLE, 'refs/heads/master:refs/remotes/origin/master', cwd=CHECKOUT)
-        print('Fetched origin/master ' + git('rev-parse', 'refs/remotes/origin/master', cwd=CHECKOUT).decode().strip()
-              + '. Working files and local branch unchanged. Merge or rebase locally as needed.')
-    elif action == 'bundle':
-        if not re.fullmatch('[0-9a-f]{40}', commit):
-            raise RuntimeError('Invalid commit SHA')
-        if git('rev-parse', 'HEAD', cwd=CHECKOUT).decode().strip() != commit:
-            raise RuntimeError('HEAD differs from requested commit; inspect it before requesting another push')
-        status = git('status', '--porcelain', '--untracked-files=normal', cwd=CHECKOUT).strip()
-        if status:
-            raise RuntimeError('Working tree has uncommitted changes; review and commit them first:\n'
-                               + status.decode(errors='replace')[:2000])
-        git('bundle', 'create', BUNDLE, 'HEAD', cwd=CHECKOUT)
-        output_bundle()
-    elif action == 'receive':
-        if not re.fullmatch('[0-9a-f]{40}', commit):
-            raise RuntimeError('Invalid commit SHA')
-        hook = Path(REPO, 'hooks/post-receive')
-        if hook.is_symlink() or hashlib.sha256(hook.read_bytes()).hexdigest() != hook_hash:
-            raise RuntimeError('Host deployment hook is not installed/current; run repository/host/install.sh on big first')
-        if not (QUEUE / 'installed').is_file():
-            raise RuntimeError('Host deployment service has not been installed')
-        input_bundle()
-        git('init', '--bare', '/tmp/receive.git')
-        git('--git-dir=/tmp/receive.git', 'fetch', BUNDLE, 'HEAD:refs/heads/proposed')
-        if git('--git-dir=/tmp/receive.git', 'rev-parse', 'proposed').decode().strip() != commit:
-            raise RuntimeError('Bundle does not contain the requested commit')
-        # Trusted fresh sender config, trusted bare receiver config and hook.
-        # No workspace content executes here. Do NOT disable the receiving hook.
-        result = subprocess.run(['git', '--git-dir=/tmp/receive.git', 'push', '--porcelain',
-                                 REPO, 'refs/heads/proposed:refs/heads/master'],
-                                stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        if result.returncode:
-            if any(line.startswith(b'!\t') and line.endswith((b'(fetch first)', b'(non-fast-forward)'))
-                   for line in result.stdout.splitlines()):
-                raise RuntimeError('Push rejected: non-fast-forward. Fetch master, integrate it, retest and request approval for the new commit.')
-            raise RuntimeError(result.stderr.decode(errors='replace')[-4000:])
-        # A failed post-receive hook does not roll back Git's accepted push.
-        # Distinguish that from both a queued deployment and an up-to-date push.
-        queued = b'Host deployment queued.' in result.stderr
-        unchanged = any(line.startswith(b'=\t') for line in result.stdout.splitlines())
-        if not queued and not unchanged:
-            raise RuntimeError('Git accepted the push, but the hook did not confirm deployment was queued. '
-                               'Do not blindly retry; ask the operator to inspect the host queue and journal.')
-        print(result.stdout.decode().strip())
-        print('Push accepted. Changed master queues host deployment; an already-up-to-date push does not redeploy. '
-              'This is not confirmation that deployment completed.')
+        git('fetch', '--no-tags', '--', target, f'{ref}:{ref}', cwd=cwd, failure=28)
+        git('bundle', 'create', str(bundle), ref, cwd=cwd)
+        send_bundle(bundle)
+        return
+    if action != 'push' or not (sha(commit) and sha(base)):
+        sys.exit(32)
+    if remote_head(cwd) != base:
+        sys.exit(24)
+    copy_bundle(bundle)
+    git('fetch', '--no-tags', str(bundle), 'HEAD:refs/heads/proposed', cwd=cwd, failure=27,
+        bundle_transport=True)
+    if git('rev-parse', 'refs/heads/proposed', cwd=cwd).decode().strip() != commit:
+        sys.exit(27)
+    git('merge-base', '--is-ancestor', base, commit, cwd=cwd, failure=25)
+    # The ancestry check keeps this fast-forward-only. The lease closes the
+    # race between observing the remote and its atomic ref update.
+    git('push', f'--force-with-lease={ref}:{base}', '--', target,
+        f'{commit}:{ref}', cwd=cwd, failure=30)
+
+
+def checkout_work(bundle):
+    checkout = Path(target)
+    if action == 'clone':
+        if os.path.lexists(checkout):
+            sys.exit(20)
+        copy_bundle(bundle)
+        git('clone', '--no-local', '--branch', branch, str(bundle), str(checkout))
+        git('remote', 'set-url', 'origin', '/bruce-managed/' + target, cwd=checkout)
+        print(f'Cloned {branch} at {checkout}.')
+        return
+    if not (checkout / '.git').is_dir():
+        sys.exit(21)
+    if action in ('fetch', 'pull'):
+        copy_bundle(bundle)
+        git('fetch', '--no-tags', str(bundle), f'+{ref}:{tracking}', cwd=checkout)
+        if action == 'pull':
+            current = git('symbolic-ref', '-q', 'HEAD', cwd=checkout, failure=26)
+            if current.decode().strip() != ref:
+                sys.exit(26)
+            git('merge', '--ff-only', tracking, cwd=checkout, failure=26)
+        oid = git('rev-parse', tracking, cwd=checkout).decode().strip()
+        print(f'{action.title()} completed for {checkout}. origin/{branch} is {oid}.')
+        return
+    if not sha(commit) or git('rev-parse', 'HEAD', cwd=checkout).decode().strip() != commit:
+        sys.exit(22)
+    if git('status', '--porcelain', '--untracked-files=normal', cwd=checkout).strip():
+        sys.exit(23)
+    if action == 'inspect':
+        print(git('show', '--format=%s', '--stat=76,50,20', '--no-color',
+                  '--no-ext-diff', '--no-textconv', '--no-notes', '--no-show-signature',
+                  commit, '--', cwd=checkout)[:6500].decode(errors='replace'))
     else:
-        raise RuntimeError('Unknown operation')
+        git('bundle', 'create', str(bundle), 'HEAD', cwd=checkout)
+        send_bundle(bundle)
 
 
 try:
-    main()
-except Exception as error:
-    print(str(error), file=sys.stderr)
-    sys.exit(1)
+    with tempfile.TemporaryDirectory(prefix='bruce-git-') as directory:
+        root = Path(directory)
+        bundle = root / 'transfer.bundle'
+        if offline:
+            checkout_work(bundle)
+        else:
+            repo = root / 'remote.git'
+            repo.mkdir()
+            remote_work(repo, bundle)
+except subprocess.TimeoutExpired:
+    sys.exit(31)
+

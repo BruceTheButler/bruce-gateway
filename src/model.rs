@@ -162,10 +162,27 @@ const HTTP_CONNECTIONS: Setting = Setting {
     encode: crate::authenticated_http::encode,
 };
 
+const GIT_REPOSITORIES: Setting = Setting {
+    key: "git_repositories",
+    label: "Git repositories",
+    description: "Named Git remotes and branches. Push approval is required by default and can be disabled per repository.",
+    value_schema: crate::repository::schema,
+    default_raw: "{}",
+    decode: |raw| serde_json::from_str(&raw),
+    encode: crate::repository::encode,
+};
+
+pub fn git_repositories(db: &Connection) -> rusqlite::Result<String> {
+    Ok(GIT_REPOSITORIES
+        .read(db)?
+        .unwrap_or_else(|| GIT_REPOSITORIES.default_raw.into()))
+}
+
 const SETTINGS: &[Setting] = &[
     MODEL,
     MCP_SERVERS,
     HTTP_CONNECTIONS,
+    GIT_REPOSITORIES,
     GITHUB_USERNAME,
     SLACK_ALLOWED_USERS,
     SANDBOX,

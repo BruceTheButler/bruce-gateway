@@ -28,10 +28,14 @@ pub fn init(db: &Connection) -> rusqlite::Result<()> {
         "UPDATE config_approvals SET status='unknown' WHERE status='pushing'",
         [],
     )?;
+    db.execute(
+        "UPDATE config_approvals SET status='stale' WHERE setting_key='$deploy' AND status IN ('pending','authorized')",
+        [],
+    )?;
     Ok(())
 }
 
-pub const DEPLOY: &str = "$deploy";
+const GIT_PUSH: &str = "$git_push";
 
 pub fn propose_config(
     db: &mut Connection,
@@ -64,8 +68,8 @@ pub fn queue_config(
         params![
             channel,
             thread,
-            if key == DEPLOY {
-                format!("Approval requested: push commit {proposed} to Docker master and queue deployment on Big.\n{label}")
+            if key == GIT_PUSH {
+                format!("Approval requested: push commit {proposed} to {label}")
             } else {
                 format!("Approval requested: change {label} from {previous} to {proposed}.")
             }
@@ -144,7 +148,7 @@ pub fn handle(app: &crate::App, payload: Value) -> rusqlite::Result<()> {
             "denied",
             format!("Denied approval {id}. No change was applied."),
         )
-    } else if key == DEPLOY {
+    } else if key == GIT_PUSH {
         (
             "authorized",
             format!("Approved push of {proposed}. Waiting for the Git worker."),
@@ -200,8 +204,8 @@ pub async fn run_pushes(db: crate::Db) -> Result<(), Box<dyn std::error::Error +
             let mut c = db.lock().expect("db lock");
             let tx = c.transaction()?;
             let row = tx.query_row(
-                "SELECT id,channel,thread,proposed FROM config_approvals WHERE setting_key=?1 AND status='authorized' ORDER BY id LIMIT 1",
-                [DEPLOY], |r| Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?))
+                "SELECT id,channel,thread,proposed,previous FROM config_approvals WHERE setting_key=?1 AND status='authorized' ORDER BY id LIMIT 1",
+                [GIT_PUSH], |r| Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?))
             ).optional()?;
             if let Some((id, ..)) = &row {
                 tx.execute(
@@ -212,19 +216,23 @@ pub async fn run_pushes(db: crate::Db) -> Result<(), Box<dyn std::error::Error +
             tx.commit()?;
             row
         };
-        if let Some((id, channel, thread, commit)) = job {
-            let result = crate::repository::approve_push(&commit).await;
-            let (status, text) = match result {
-                Ok(output) => ("submitted", format!("Git push for {commit}: {output}")),
-                Err(_) => {
-                    eprintln!("component=repo_push outcome=unknown approval_id={id}");
-                    (
-                        "unknown",
-                        format!(
-                            "Git push for {commit} failed or its outcome is unknown. Check repository/deployment status before retrying."
-                        ),
-                    )
+        if let Some((id, channel, thread, commit, saved_plan)) = job {
+            let result = match serde_json::from_str::<crate::repository::Push>(&saved_plan) {
+                Ok(plan) => {
+                    let operation = run_push(&db, &plan, &commit);
+                    match plan.turn {
+                        Some(turn) => crate::diagnostics::TURN.scope(turn, operation).await,
+                        None => operation.await,
+                    }
                 }
+                Err(_) => {
+                    crate::diagnostics::event("git", "approval", "invalid_plan");
+                    Err("Could not read the approved Git push.".into())
+                }
+            };
+            let (status, text) = match result {
+                Ok(output) => ("submitted", output),
+                Err(error) => ("unsuccessful", format!("Git push for {commit}: {error}")),
             };
             let mut c = db.lock().expect("db lock");
             let tx = c.transaction()?;
@@ -243,91 +251,89 @@ pub async fn run_pushes(db: crate::Db) -> Result<(), Box<dyn std::error::Error +
     }
 }
 
-pub async fn repo_tool(db: &crate::Db, origin: (&str, &str), tool: &str, args: &Value) -> Value {
+async fn run_push(
+    db: &crate::Db,
+    plan: &crate::repository::Push,
+    commit: &str,
+) -> crate::repository::Result<String> {
+    let current = crate::repository::registered(&db.lock().expect("db lock"), &plan.repo.name)
+        .map_err(|_| {
+            crate::diagnostics::event("git", "push", "registration_read_failed");
+            "Could not read the Git repository registration."
+        })?;
+    if current.as_ref().map(|repo| &repo.registration) != Some(&plan.repo.registration) {
+        crate::diagnostics::event("git", "push", "registration_changed");
+        return Err("The Git repository registration changed. Request a new push.".into());
+    }
+    crate::repository::push(plan, commit).await
+}
+
+pub async fn repo_tool(db: &crate::Db, origin: (&str, &str), args: &Value) -> Value {
     if crate::agents::secondary() {
         return json!({"error":"repository tools are reserved for the main agent"});
     }
-    let Some(args) = args.as_object() else {
-        return json!({"error":"invalid arguments"});
-    };
-    let commit = args.get("commit").and_then(Value::as_str).filter(|c| {
-        c.len() == 40
-            && c.bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-    });
-    let result = match tool {
-        "repo_checkout" if args.is_empty() => crate::repository::checkout().await,
-        "repo_fetch" if args.is_empty() => crate::repository::fetch().await,
-        "deployment_status" if args.len() == 1 && commit.is_some() => {
-            crate::repository::deployment_status(commit.unwrap()).await
-        }
-        "repo_push" if args.len() == 1 => {
-            let Some(commit) = commit else {
-                return json!({"error":"expected exact commit SHA"});
-            };
-            let Ok(preview) = crate::repository::inspect(commit).await else {
-                return json!({"error":"could not inspect the requested commit; check that it is the clean HEAD"});
-            };
-            let preview: String = preview.chars().take(1800).collect();
-            return propose_config(
-                &mut db.lock().expect("db lock"),
-                origin,
-                DEPLOY,
-                &preview,
-                "",
-                commit,
-            )
-            .unwrap_or_else(|_| json!({"error":"could not request push approval"}));
-        }
-        _ => return json!({"error":"invalid repository tool arguments"}),
-    };
-    match result {
-        Ok(output) => json!({"result":output}),
-        Err(_) => {
-            crate::diagnostics::event("repo_tool", tool, "worker_failed");
-            json!({"error":"repository worker failed; check the checkout or operator logs"})
-        }
+    match call_repo(db, origin, args).await {
+        Ok(output) => output,
+        Err(error) => json!({"error":error.to_string()}),
     }
 }
 
-pub async fn watch_deployments(
-    db: crate::Db,
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    loop {
-        tokio::time::sleep(std::time::Duration::from_secs(10)).await;
-        let jobs = {
-            let c = db.lock().expect("db lock");
-            let mut statement = c.prepare("SELECT id,channel,thread,proposed FROM config_approvals WHERE setting_key=?1 AND status IN ('submitted','unknown') ORDER BY id DESC LIMIT 8")?;
-            statement
-                .query_map([DEPLOY], |r| {
-                    Ok((
-                        r.get::<_, i64>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, String>(2)?,
-                        r.get::<_, String>(3)?,
-                    ))
-                })?
-                .collect::<rusqlite::Result<Vec<_>>>()?
-        };
-        for (id, channel, thread, commit) in jobs {
-            let Ok(status) = crate::repository::deployment_status(&commit).await else {
-                continue;
-            };
-            let text = match status.as_str() {
-                "success" => format!("Big reports successful deployment of {commit}."),
-                "failed" => format!(
-                    "Big reports deployment failure for {commit}; check the host deployment journal."
-                ),
-                _ => continue,
-            };
-            let mut c = db.lock().expect("db lock");
-            let tx = c.transaction()?;
-            if tx.execute("UPDATE config_approvals SET status=?1 WHERE id=?2 AND status IN ('submitted','unknown')", params![status,id])? == 1 {
-                tx.execute("INSERT INTO outbox(channel,thread,text) VALUES (?1,?2,?3)",params![channel,thread,text])?;
-            }
-            tx.commit()?;
-        }
+async fn call_repo(
+    db: &crate::Db,
+    origin: (&str, &str),
+    args: &Value,
+) -> crate::repository::Result<Value> {
+    use crate::repository;
+    let action = args["action"].as_str().ok_or("Specify a Git action.")?;
+    let read_error = |_| {
+        crate::diagnostics::event("git", "registration", "read_failed");
+        "Could not read Git repository settings."
+    };
+    if action == "list" {
+        let raw = crate::model::git_repositories(&db.lock().expect("db lock"))
+            .map_err(|_| read_error(()))?;
+        return Ok(serde_json::from_str(&raw)?);
     }
+    let name = args["repository"]
+        .as_str()
+        .ok_or("Specify a registered Git repository.")?;
+    let repo = repository::registered(&db.lock().expect("db lock"), name)
+        .map_err(|_| read_error(()))?
+        .ok_or("Unknown Git repository. Check the registrations.")?;
+    let output = match action {
+        "clone" => repository::read("clone", &repo).await?,
+        "fetch" => repository::read("fetch", &repo).await?,
+        "pull" => repository::read("pull", &repo).await?,
+        "push" => {
+            let commit = args["commit"]
+                .as_str()
+                .filter(|commit| repository::valid_commit(commit))
+                .ok_or("Specify the full 40-character commit SHA.")?;
+            let (plan, preview) = repository::prepare(repo, commit).await?;
+            let registration = &plan.repo.registration;
+            if !registration.require_push_approval {
+                return Ok(json!({"result":run_push(db, &plan, commit).await?}));
+            }
+            let label = format!(
+                "{} on {} ({})\nRemote branch at request: {}\n{preview}",
+                registration.branch, plan.repo.name, registration.remote, plan.base
+            );
+            return Ok(propose_config(
+                &mut db.lock().expect("db lock"),
+                origin,
+                GIT_PUSH,
+                &label,
+                &serde_json::to_string(&plan)?,
+                commit,
+            )
+            .map_err(|_| {
+                crate::diagnostics::event("git", "approval", "queue_failed");
+                "Could not request Git push approval."
+            })?);
+        }
+        _ => return Err("Unknown Git action.".into()),
+    };
+    Ok(json!({"result":output}))
 }
 
 #[cfg(test)]
@@ -350,9 +356,9 @@ mod tests {
         let proposal = propose_config(
             &mut app.db.lock().unwrap(),
             ("D1", "1.0"),
-            DEPLOY,
-            "summary",
-            "",
+            GIT_PUSH,
+            "main on example (ssh://git@example.org/project.git)",
+            "saved push plan",
             &commit,
         );
         let id = proposal.unwrap()["approval_id"].as_i64().unwrap();

@@ -249,10 +249,6 @@ fn dynamic_tools() -> Value {
             "type":"object","properties":{"command":{"type":"string"},"workdir":{"type":["string","null"]},"timeout_seconds":{"type":"integer","minimum":0,"maximum":4294967295u32,"description":"Command deadline in seconds; default 120. Choose a longer timeout for builds and tests, or 0 for no deadline."}},
             "additionalProperties":false,"required":["command"]
         }},
-        {"type":"function","name":"repo_checkout","description":"Create the managed offline Docker checkout at /repos/docker.","inputSchema":{"type":"object","properties":{},"additionalProperties":false}},
-        {"type":"function","name":"repo_fetch","description":"Update origin/master in the managed Docker checkout without modifying working files.","inputSchema":{"type":"object","properties":{},"additionalProperties":false}},
-        {"type":"function","name":"repo_push","description":"Request Slack approval for pushing the exact clean committed HEAD to Docker master. Does not push until approved.","inputSchema":{"type":"object","properties":{"commit":{"type":"string"}},"required":["commit"],"additionalProperties":false}},
-        {"type":"function","name":"deployment_status","description":"Read Big's deployment status for an exact Docker commit.","inputSchema":{"type":"object","properties":{"commit":{"type":"string"}},"required":["commit"],"additionalProperties":false}},
         {"type":"function","name":"configuration","description":"Use list to discover Bruce settings and their value schemas, get with key to read a setting, or propose with key and a typed value. Changes take effect only after Slack approval.","inputSchema":crate::model::config_schema()}
     ])
 }
@@ -385,13 +381,11 @@ async fn run(
         .as_array_mut()
         .expect("tool array")
         .push(crate::authenticated_http::tool());
-    if crate::agents::secondary() {
-        tools.as_array_mut().expect("tool array").retain(|tool| {
-            !matches!(
-                tool["name"].as_str(),
-                Some("repo_checkout" | "repo_fetch" | "repo_push" | "deployment_status")
-            )
-        });
+    if !crate::agents::secondary() {
+        tools
+            .as_array_mut()
+            .expect("tool array")
+            .push(crate::repository::tool());
     }
     tools.as_array_mut().expect("tool array").push(json!({
             "type":"function","name":"github_sign_in",
@@ -542,10 +536,7 @@ async fn run(
                             "sandbox_exec"
                                 | "configuration"
                                 | "authenticated_http"
-                                | "repo_checkout"
-                                | "repo_fetch"
-                                | "repo_push"
-                                | "deployment_status"
+                                | "git_repository"
                         )
                     ))
             {
@@ -563,11 +554,8 @@ async fn run(
                     crate::authenticated_http::call(&db, args).await
                 } else if tool == Some("configuration") {
                     crate::model::config_call(&db, args, &models, origin)
-                } else if matches!(
-                    tool,
-                    Some("repo_checkout" | "repo_fetch" | "repo_push" | "deployment_status")
-                ) {
-                    crate::approvals::repo_tool(&db, origin, tool.unwrap_or_default(), args).await
+                } else if tool == Some("git_repository") {
+                    crate::approvals::repo_tool(&db, origin, args).await
                 } else if sandbox_available {
                     match serde_json::from_value::<SandboxArgs>(args.clone()) {
                         Ok(args) if args.valid() => {

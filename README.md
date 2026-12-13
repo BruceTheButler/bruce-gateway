@@ -98,16 +98,39 @@ next use and replaces the container if its resolved image ID, network mode, or
 mounts change. A local image tag that resolves to a new image ID also triggers
 replacement. Bind-mounted data persists across replacements.
 
-Managed Docker repository operations use the bundled sandbox image tag for
-their offline workers. Set `BRUCE_REPOS_ROOT` to an existing writable gateway
-bind mount owned by UID 1000. The gateway creates a directory per agent and
-mounts only that directory at `/repos`. The managed checkout is `/repos/docker`;
-it does not depend on the agent's configurable `/workspace` bind. The checkout
-workers see only the agent's repo directory; the receiver still sees only the
-deployment repository and queue. GitHub MCP operates on remote GitHub resources,
-not local checkouts.
-Mount the installed Big `post-receive` hook reference read-only at
-`/opt/repository/post-receive` in the gateway.
+## Git repositories
+
+Ask the main agent to register an existing Git remote and branch. The
+`git_repositories` setting stores registrations in SQLite and uses the normal
+Slack configuration approval. For example:
+
+```json
+{
+  "project": {
+    "remote": "ssh://git@example.org/project.git",
+    "branch": "main",
+    "require_push_approval": true
+  }
+}
+```
+
+Ask the agent to clone, fetch, pull or push a registered repository. Fetch
+updates the remote-tracking branch and pull fast-forwards the local branch.
+Push selects an exact, clean HEAD. Approval defaults to on. Set
+`require_push_approval` to `false` to push directly for that registration.
+Pushes reject a changed remote tip or a non-fast-forward update.
+
+Use an SSH, HTTPS or Git protocol URL. Supply authentication and SSH host
+verification through the gateway's Git or SSH client configuration. Keep
+credentials out of the URL. The gateway exchanges Git bundles with an offline
+worker so checkouts have no access to the remote credentials. The configured
+sandbox image must include Git and Python 3. Set `BRUCE_REPOS_ROOT` to an
+existing writable gateway bind mount owned by UID 1000. The checkout for each
+registration is `/repos/<name>`. Existing checkouts at that path can be reused.
+
+The GitHub MCP remains available for GitHub-specific operations. Repository
+hooks and deployment monitoring belong to the deployment. A local skill can
+teach the agent how to verify a deployment after the remote accepts a push.
 
 ## Additional Slack agents
 
