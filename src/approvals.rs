@@ -32,8 +32,14 @@ pub fn init(db: &Connection) -> rusqlite::Result<()> {
         "UPDATE config_approvals SET status='stale' WHERE setting_key='$deploy' AND status IN ('pending','authorized')",
         [],
     )?;
+    db.execute(
+        "UPDATE config_approvals SET status='stale' WHERE setting_key=?1 AND status='linking'",
+        [HTTP_LINK],
+    )?;
     Ok(())
 }
+
+pub const HTTP_LINK: &str = "$http_link";
 
 const GIT_PUSH: &str = "$git_push";
 
@@ -68,7 +74,9 @@ pub fn queue_config(
         params![
             channel,
             thread,
-            if key == GIT_PUSH {
+            if key == HTTP_LINK {
+                format!("Approval requested: link {label} through GitHub.")
+            } else if key == GIT_PUSH {
                 format!("Approval requested: push commit {proposed} to {label}")
             } else {
                 format!("Approval requested: change {label} from {previous} to {proposed}.")
@@ -87,7 +95,7 @@ pub fn queue_config(
 pub fn blocks(db: &Connection, outbox: i64, text: &str) -> rusqlite::Result<Option<Value>> {
     let id: Option<i64> = db
         .query_row(
-            "SELECT id FROM config_approvals WHERE outbox_id=?1",
+            "SELECT id FROM config_approvals WHERE outbox_id=?1 AND status='pending'",
             [outbox],
             |r| r.get(0),
         )
@@ -138,18 +146,29 @@ pub fn handle(app: &crate::App, payload: Value) -> rusqlite::Result<()> {
     }
     let tx = db.transaction()?;
     let row = tx.query_row(
-        "SELECT a.channel,a.thread,a.previous,a.proposed,o.receipt,a.setting_key,a.label,o.text FROM config_approvals a JOIN outbox o ON o.id=a.outbox_id WHERE a.id=?1 AND a.status='pending'",
-        [id], |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,Option<String>>(4)?,r.get::<_,String>(5)?,r.get::<_,String>(6)?,r.get::<_,String>(7)?))
+        "SELECT a.channel,a.thread,a.previous,a.proposed,o.receipt,a.setting_key,a.label FROM config_approvals a JOIN outbox o ON o.id=a.outbox_id WHERE a.id=?1 AND a.status='pending'",
+        [id], |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,Option<String>>(4)?,r.get::<_,String>(5)?,r.get::<_,String>(6)?))
     ).optional()?;
-    let Some((channel, thread, previous, proposed, receipt, key, label, request)) = row else {
+    let Some((channel, thread, previous, proposed, receipt, key, label)) = row else {
         return Ok(());
     };
     let Some(receipt) = receipt else {
         return Ok(());
     };
-    if payload["channel"]["id"].as_str() != Some(channel.as_str())
-        || payload["message"]["thread_ts"].as_str() != Some(thread.as_str())
-        || payload["message"]["ts"].as_str() != Some(receipt.as_str())
+    let container = &payload["container"];
+    let message = &payload["message"];
+    let action_channel = container["channel_id"]
+        .as_str()
+        .or(payload["channel"]["id"].as_str());
+    let action_thread = container["thread_ts"]
+        .as_str()
+        .or(message["thread_ts"].as_str());
+    let action_message = container["message_ts"].as_str().or(message["ts"].as_str());
+    // The original post receipt uniquely identifies the card within this channel.
+    if action_channel != Some(channel.as_str())
+        || action_thread.is_some_and(|value| value != thread)
+        || action_message != Some(receipt.as_str())
+        || (key == HTTP_LINK && user != previous)
     {
         return Ok(());
     }
@@ -157,6 +176,11 @@ pub fn handle(app: &crate::App, payload: Value) -> rusqlite::Result<()> {
         (
             "denied",
             format!("Denied approval {id}. No change was applied."),
+        )
+    } else if key == HTTP_LINK {
+        (
+            "authorized",
+            format!("Approved account linking for {label}."),
         )
     } else if key == GIT_PUSH {
         (
@@ -188,24 +212,31 @@ pub fn handle(app: &crate::App, payload: Value) -> rusqlite::Result<()> {
             )
         }
     };
+    resolve(&tx, id, status, &text)?;
+    // Other approval types inherit the same in-place Slack update.
+    crate::github::finish_username_approval(&tx, id, status == "approved")?;
+    tx.commit()
+}
+
+pub fn resolve(
+    tx: &rusqlite::Transaction<'_>,
+    id: i64,
+    status: &str,
+    text: &str,
+) -> rusqlite::Result<()> {
     tx.execute(
         "UPDATE config_approvals SET status=?1 WHERE id=?2",
         params![status, id],
     )?;
     tx.execute(
-        "INSERT INTO outbox(channel,thread,text,update_ts) VALUES (?1,?2,?3,?4)",
-        params![
-            channel,
-            thread,
-            format!(
-                "{text}\n\n{}",
-                request.trim_start_matches("Approval requested: ")
-            ),
-            receipt
-        ],
+        "INSERT INTO outbox(channel,thread,text,progress_post)
+         SELECT a.channel,a.thread,?1 || char(10) || char(10) ||
+             CASE WHEN o.text LIKE 'Approval requested: %' THEN substr(o.text,21) ELSE o.text END,
+             a.outbox_id
+         FROM config_approvals a JOIN outbox o ON o.id=a.outbox_id WHERE a.id=?2",
+        params![text, id],
     )?;
-    crate::github::finish_username_approval(&tx, id, status == "approved")?;
-    tx.commit()
+    Ok(())
 }
 
 pub async fn run_pushes(db: crate::Db) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
