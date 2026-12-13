@@ -9,10 +9,12 @@ use std::{
 };
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
-    process::{Child, ChildStdin, ChildStdout, Command},
+    process::{Child, ChildStderr, ChildStdin, ChildStdout, Command},
 };
 
 const MAX_FRAME: u64 = 512 * 1024;
+// Some MCP servers return several megabytes of tool schemas in one response.
+const MAX_TOOLS_LIST_FRAME: u64 = 8 * 1024 * 1024;
 
 const RUNTIMES: [&str; 3] = ["grafana", "github", "paprika"];
 
@@ -598,7 +600,8 @@ impl Server {
 }
 
 struct Connection {
-    _child: Child,
+    child: Child,
+    server: String,
     input: ChildStdin,
     output: BufReader<ChildStdout>,
     next_call_id: u64,
@@ -606,8 +609,9 @@ struct Connection {
 
 impl Connection {
     async fn initialize(server: &Server, db: &crate::Db) -> Option<Self> {
-        let mut conn =
-            crate::diagnostics::check(&server.name, "mcp_spawn", Self::spawn(server, db)).ok()?;
+        let mut conn = Self::spawn(server, db)
+            .inspect_err(|error| crate::diagnostics::io_error(&server.name, "mcp_spawn", error))
+            .ok()?;
         let init = conn
             .request(
                 1,
@@ -643,7 +647,7 @@ impl Connection {
             .current_dir("/")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .kill_on_drop(true);
         if server.github_oauth {
             let token = crate::auth::bearer_token(
@@ -656,18 +660,34 @@ impl Connection {
             command.env("GITHUB_PERSONAL_ACCESS_TOKEN", token);
         }
         let mut child = command.spawn()?;
+        let stderr = child.stderr.take().expect("piped stderr");
+        let name = server.name.clone();
+        let turn = crate::diagnostics::TURN.try_with(|id| *id).ok();
+        tokio::spawn(async move {
+            let monitor = monitor_connector_stderr(&name, stderr);
+            if let Some(turn) = turn {
+                crate::diagnostics::TURN.scope(turn, monitor).await;
+            } else {
+                monitor.await;
+            }
+        });
         Ok(Self {
             input: child.stdin.take().expect("piped stdin"),
             output: BufReader::new(child.stdout.take().expect("piped stdout")),
             next_call_id: 2,
-            _child: child,
+            child,
+            server: server.name.clone(),
         })
     }
 
     async fn send(&mut self, frame: Value) -> Option<()> {
         let mut bytes = serde_json::to_vec(&frame).ok()?;
         bytes.push(b'\n');
-        self.input.write_all(&bytes).await.ok()
+        self.input
+            .write_all(&bytes)
+            .await
+            .inspect_err(|error| crate::diagnostics::io_error(&self.server, "mcp_write", error))
+            .ok()
     }
 
     async fn call_tool(&mut self, params: Value) -> Option<Value> {
@@ -679,20 +699,43 @@ impl Connection {
     async fn request(&mut self, id: u64, method: &str, params: Value) -> Option<Value> {
         self.send(json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}))
             .await?;
+        let frame_limit = if method == "tools/list" {
+            MAX_TOOLS_LIST_FRAME
+        } else {
+            MAX_FRAME
+        };
         for _ in 0..32 {
             let mut line = Vec::new();
-            (&mut self.output)
-                .take(MAX_FRAME)
+            let bytes = (&mut self.output)
+                .take(frame_limit)
                 .read_until(b'\n', &mut line)
                 .await
+                .inspect_err(|error| crate::diagnostics::io_error(&self.server, method, error))
                 .ok()?;
             if line.last() != Some(&b'\n') {
-                crate::diagnostics::event("mcp_rpc", method, "disconnected_or_frame_limit");
+                if bytes as u64 == frame_limit {
+                    crate::diagnostics::detail(
+                        &self.server,
+                        method,
+                        "frame_limit",
+                        format_args!("limit_bytes={frame_limit}"),
+                    );
+                } else {
+                    let status = self.child.try_wait().ok().flatten();
+                    crate::diagnostics::detail(
+                        &self.server,
+                        method,
+                        "stdout_closed",
+                        format_args!("partial_frame_bytes={bytes} exit_status={status:?}"),
+                    );
+                }
                 return None;
             }
-            let frame: Value =
-                crate::diagnostics::check("mcp_rpc", method, serde_json::from_slice(&line)).ok()?;
+            let frame: Value = serde_json::from_slice(&line)
+                .inspect_err(|_| crate::diagnostics::event(&self.server, method, "invalid_json"))
+                .ok()?;
             if frame["jsonrpc"] != "2.0" {
+                crate::diagnostics::event(&self.server, method, "invalid_jsonrpc_version");
                 return None;
             }
             if frame.get("id").is_none() && frame["method"].is_string() {
@@ -701,7 +744,7 @@ impl Connection {
             // No server-initiated calls (sampling, elicitation, roots, etc.).
             if frame["id"] != id || frame.get("method").is_some() || frame.get("error").is_some() {
                 crate::diagnostics::event(
-                    "mcp_rpc",
+                    &self.server,
                     method,
                     if frame.get("method").is_some() {
                         "server_request_blocked"
@@ -719,6 +762,67 @@ impl Connection {
     }
 }
 
+// Child output may contain credentials and remote bodies. Emit only
+// fixed reason codes for recognised mcp-remote and Node diagnostics.
+fn connector_failure_reason(line: &[u8]) -> Option<&'static str> {
+    let line = std::str::from_utf8(line).ok()?.trim();
+    let message = line
+        .strip_prefix('[')
+        .and_then(|line| line.split_once("] "))
+        .filter(|(pid, _)| !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit()))
+        .map_or(line, |(_, message)| message);
+    if message.starts_with("The remote server answered 401 Unauthorized, and --no-oauth is set") {
+        Some("upstream_unauthorized")
+    } else if let Some((status, _)) = message
+        .strip_prefix("Received error (status ")
+        .and_then(|message| message.split_once("):"))
+    {
+        match status.parse::<u16>().ok()? {
+            400 => Some("upstream_bad_request"),
+            403 => Some("upstream_forbidden"),
+            404 => Some("upstream_not_found"),
+            429 => Some("upstream_rate_limited"),
+            500..=599 => Some("upstream_server_error"),
+            _ => None,
+        }
+    } else if message.starts_with("[cause]: Error: getaddrinfo ") {
+        Some("dns_lookup_failed")
+    } else if message.starts_with("[cause]: Error: connect ") {
+        Some("upstream_connect_failed")
+    } else if message.starts_with("Connection error: TypeError: fetch failed") {
+        Some("upstream_fetch_failed")
+    } else if message.starts_with("Error: Could not read the header file ") {
+        Some("header_file_unreadable")
+    } else {
+        None
+    }
+}
+
+async fn monitor_connector_stderr(server: &str, stderr: ChildStderr) {
+    let mut stderr = BufReader::new(stderr);
+    let mut partial = false;
+    let mut reported = BTreeSet::new();
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        if matches!(
+            (&mut stderr).take(4096).read_until(b'\n', &mut line).await,
+            Ok(0) | Err(_)
+        ) {
+            return;
+        }
+        let complete = line.ends_with(b"\n");
+        if !partial
+            && complete
+            && let Some(reason) = connector_failure_reason(&line)
+            && reported.insert(reason)
+        {
+            crate::diagnostics::event(server, "mcp_connector", reason);
+        }
+        partial = !complete;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -729,6 +833,28 @@ mod tests {
 
     fn configured(value: Value) -> Result<Vec<Server>, &'static str> {
         configured_servers(value, CONNECTOR_DIR)
+    }
+
+    #[test]
+    fn connector_diagnostics_use_fixed_reason_codes() {
+        assert_eq!(
+            connector_failure_reason(
+                b"[345] The remote server answered 401 Unauthorized, and --no-oauth is set"
+            ),
+            Some("upstream_unauthorized")
+        );
+        assert_eq!(
+            connector_failure_reason(b"  [cause]: Error: getaddrinfo EAI_AGAIN private.example"),
+            Some("dns_lookup_failed")
+        );
+        assert_eq!(
+            connector_failure_reason(b"[345] Received error (status 503): private response"),
+            Some("upstream_server_error")
+        );
+        assert_eq!(
+            connector_failure_reason(b"Authorization: Bearer private"),
+            None
+        );
     }
 
     #[test]
@@ -844,7 +970,7 @@ for line in sys.stdin:
             result = {"protocolVersion": "2025-06-18", "capabilities": {"tools": {}}}
         case "tools/list":
             with open(sys.argv[1]) as source:
-                result = {"tools": [{"name": name, "description": "fixture", "inputSchema": {"type": "object"}} for name in source.read().split()]}
+                result = {"tools": [{"name": name, "description": "x" * 600_000 if name == "large_schema" else "fixture", "inputSchema": {"type": "object"}} for name in source.read().split()]}
         case "tools/call":
             result = {"content": [{"type": "text", "text": request["params"]["name"]}]}
     print(json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": result}), flush=True)
@@ -897,8 +1023,9 @@ for line in sys.stdin:
         let servers = catalog();
         assert!(servers[0].find("fixture__first").is_some());
         assert!(servers[0].find("fixture__new_tool").is_none());
-        std::fs::write(&tools_file, "first new_tool").unwrap();
+        std::fs::write(&tools_file, "first new_tool large_schema").unwrap();
         let servers = catalog();
+        assert!(servers[0].find("fixture__large_schema").is_some());
         let tool = servers[0].find("fixture__new_tool").unwrap();
         assert_eq!(
             rt.block_on(servers[0].call(&db, ("D1", "1.0"), tool, &json!({}))),
