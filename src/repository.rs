@@ -1,5 +1,4 @@
-//! Fixed offline Git workers. Only bundle bytes cross between workspace and host repo.
-use sha2::{Digest, Sha256};
+//! Transfer Git bundles between offline checkouts and trusted remote operations.
 use std::{fs, io, process::Stdio, time::Duration};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
@@ -8,129 +7,114 @@ use tokio::{
 };
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
-const REPO: &str = "/home/aj/git/docker";
-const QUEUE: &str = "/home/aj/.local/state/big-docker-deploy";
-const IMAGE: &str = "big-bruce-gateway-sandbox:latest";
-const WORKER: &str = "/opt/repository/worker.py";
-const HOOK: &str = "/opt/repository/post-receive";
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Registration {
+    pub remote: String,
+    pub branch: String,
+    #[serde(default = "require_approval")]
+    pub require_push_approval: bool,
+}
+
+fn require_approval() -> bool {
+    true
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct Repo {
+    pub name: String,
+    pub registration: Registration,
+}
+
+#[derive(Deserialize, Serialize)]
+pub struct Push {
+    pub repo: Repo,
+    pub base: String,
+    pub turn: Option<i64>,
+}
+
+pub fn schema(_: &[String]) -> Value {
+    json!({"type":"object","additionalProperties":{
+        "type":"object","required":["remote","branch"],"additionalProperties":false,
+        "properties":{"remote":{"type":"string"},"branch":{"type":"string"},
+        "require_push_approval":{"type":"boolean","default":true}}
+    }})
+}
+
+fn valid_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name
+            .bytes()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, b'_' | b'-'))
+}
+
+fn valid_branch(branch: &str) -> bool {
+    !branch.starts_with('-')
+        && !branch.contains("..")
+        && !branch.ends_with('.')
+        && branch.len() <= 200
+        && branch.split('/').all(|part| {
+            !part.is_empty()
+                && !part.starts_with('.')
+                && !part.ends_with(".lock")
+                && part
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'-'))
+        })
+}
+
+fn valid_remote(remote: &str) -> bool {
+    remote.len() <= 512
+        && !remote.chars().any(|c| c.is_control() || c.is_whitespace())
+        && reqwest::Url::parse(remote).is_ok_and(|url| {
+            matches!(url.scheme(), "https" | "ssh" | "git")
+                && url.host_str().is_some()
+                && url.password().is_none()
+                && (url.scheme() == "ssh" || url.username().is_empty())
+                && url.query().is_none()
+                && url.fragment().is_none()
+                && url.path().starts_with('/')
+                && url.path().len() > 1
+        })
+}
+
+pub fn encode(value: Value, _: &[String]) -> std::result::Result<String, &'static str> {
+    let repos: BTreeMap<String, Registration> = serde_json::from_value(value)
+        .map_err(|_| "provide an object of named Git repositories with remote and branch")?;
+    for (name, entry) in &repos {
+        if !valid_name(name) || !valid_branch(&entry.branch) || !valid_remote(&entry.remote) {
+            return Err(
+                "provide a lowercase repository name, a valid branch, and a Git, HTTPS or SSH URL without credentials",
+            );
+        }
+    }
+    serde_json::to_string(&repos).map_err(|_| "could not encode Git repositories")
+}
+
+pub fn registered(db: &rusqlite::Connection, name: &str) -> Result<Option<Repo>> {
+    let mut entries: BTreeMap<String, Registration> =
+        serde_json::from_str(&crate::model::git_repositories(db)?)?;
+    Ok(entries.remove(name).map(|registration| Repo {
+        name: name.into(),
+        registration,
+    }))
+}
+
+pub fn valid_commit(commit: &str) -> bool {
+    commit.len() == 40
+        && commit
+            .bytes()
+            .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+}
+
+const WORKER: &str = include_str!("../repository/worker.py");
 const BUNDLE_LIMIT: usize = 256 * 1024 * 1024;
-const TEXT_LIMIT: usize = 16 * 1024;
 static BUSY: Mutex<()> = Mutex::const_new(());
-
-// Fixed and read-only; the host hook atomically replaces regular files. Never
-// follow a symlink, wait on a FIFO, or emit arbitrary file contents.
-const STATUS_WORKER: &str = r#"
-import os, re, stat, sys
-commit = sys.argv[2]
-assert re.fullmatch(r'[0-9a-f]{40}', commit)
-queue = '/home/aj/.local/state/big-docker-deploy'
-def read(name):
-    try:
-        fd = os.open(os.path.join(queue, name), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    except FileNotFoundError:
-        return ''
-    with os.fdopen(fd, 'rb') as f:
-        if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
-            raise RuntimeError('Unexpected deployment state file type')
-        return f.read(512).decode('ascii').strip()
-if read('requested') == commit:
-    print('requested')
-elif read('running') == commit:
-    print('running')
-else:
-    status = read('status').split()
-    if len(status) == 3 and status[0] == 'success' and status[2] == commit:
-        print('success')
-    elif read('failed') == commit:
-        print('failed')
-    else:
-        print('unknown')
-"#;
-
-// Read-only preview. Approval still requires a separate, fresh HEAD check.
-const INSPECT_WORKER: &str = r#"
-import os, re, subprocess, sys
-commit = sys.argv[2]
-assert re.fullmatch(r'[0-9a-f]{40}', commit)
-env = dict(os.environ, HOME='/tmp', GIT_CONFIG_NOSYSTEM='1',
-           GIT_CONFIG_GLOBAL='/dev/null', GIT_TERMINAL_PROMPT='0',
-           GIT_NO_REPLACE_OBJECTS='1', GIT_ALLOW_PROTOCOL='file')
-git = ['git', '--no-pager', '-c', 'core.hooksPath=/dev/null',
-       '-c', 'core.fsmonitor=false', '-C', '/repos/docker']
-head = subprocess.check_output(git + ['rev-parse', '--verify', 'HEAD'], env=env)
-if head.decode('ascii').strip() != commit:
-    sys.exit('HEAD differs from requested commit')
-with subprocess.Popen(git + ['show', '--format=%s', '--stat=76,50,20',
-        '--no-color', '--no-ext-diff', '--no-textconv', '--no-notes',
-        '--no-show-signature', commit, '--'], env=env, stdout=subprocess.PIPE) as proc:
-    out = proc.stdout.read(3501)
-    truncated = len(out) > 3500
-    if truncated:
-        proc.kill()
-    if proc.wait() and not truncated:
-        sys.exit('Could not inspect requested commit')
-    text = out[:3500].decode(errors='replace')
-    print(''.join(c if c == '\n' or c.isprintable() else ' ' for c in text).rstrip())
-    if truncated:
-        print('[Preview truncated]')
-"#;
-
-#[derive(Clone, Copy)]
-enum Action {
-    Export,
-    Checkout,
-    Fetch,
-    Bundle,
-    Receive,
-    Status,
-    Inspect,
-}
-
-impl Action {
-    fn name(self) -> &'static str {
-        match self {
-            Self::Export => "export",
-            Self::Checkout => "checkout",
-            Self::Fetch => "fetch",
-            Self::Bundle => "bundle",
-            Self::Receive => "receive",
-            Self::Status => "status",
-            Self::Inspect => "inspect",
-        }
-    }
-
-    fn mounts(self, repository_source: &str) -> (&'static str, Vec<String>) {
-        let bind = |source: &str, target: &str, read_only: bool| {
-            let suffix = if read_only { ",readonly" } else { "" };
-            format!("type=bind,src={source},dst={target}{suffix}")
-        };
-        let workspace = bind(repository_source, "/repos", false);
-        match self {
-            Self::Export => ("1000:1000", vec![bind(REPO, REPO, true)]),
-            Self::Receive => (
-                "1000:1000",
-                vec![bind(REPO, REPO, false), bind(QUEUE, QUEUE, false)],
-            ),
-            Self::Status => ("1000:1000", vec![bind(QUEUE, QUEUE, true)]),
-            Self::Bundle | Self::Inspect => ("1000:1000", vec![format!("{workspace},readonly")]),
-            Self::Checkout | Self::Fetch => ("1000:1000", vec![workspace]),
-        }
-    }
-
-    fn uses_checkout(self) -> bool {
-        matches!(
-            self,
-            Self::Checkout | Self::Fetch | Self::Bundle | Self::Inspect
-        )
-    }
-
-    fn output_limit(self) -> usize {
-        match self {
-            Self::Export | Self::Bundle => BUNDLE_LIMIT,
-            _ => TEXT_LIMIT,
-        }
-    }
-}
 
 fn docker() -> Command {
     let mut cmd = Command::new("/usr/local/bin/docker");
@@ -153,25 +137,24 @@ async fn bounded(stream: impl AsyncRead + Unpin, limit: usize) -> io::Result<Vec
     Ok(bytes)
 }
 
-async fn run(action: Action, input: Vec<u8>, commit: &str) -> Result<Vec<u8>> {
+async fn offline(
+    action: &'static str,
+    repo: &Repo,
+    input: Vec<u8>,
+    commit: &str,
+) -> Result<Vec<u8>> {
     let name = format!(
         "bruce-gateway-git-{}",
         fs::read_to_string("/proc/sys/kernel/random/uuid")?.trim()
     );
-    let (script, hook_hash) = match action {
-        Action::Status => (STATUS_WORKER.to_owned(), String::new()),
-        Action::Inspect => (INSPECT_WORKER.to_owned(), String::new()),
-        _ => (
-            fs::read_to_string(WORKER)?,
-            format!("{:x}", Sha256::digest(fs::read(HOOK)?)),
-        ),
-    };
-    let repository_source = if action.uses_checkout() {
-        crate::sandbox::repository_source().await?
+    let source = crate::sandbox::repository_source().await?;
+    let mode = if matches!(action, "inspect" | "bundle") {
+        ",readonly"
     } else {
-        String::new()
+        ""
     };
-    let (user, mounts) = action.mounts(&repository_source);
+    let mounts = [format!("type=bind,src={source},dst=/repos{mode}")];
+    let image = crate::sandbox::repository_image()?;
     let mut cmd = docker();
     cmd.args([
         "run",
@@ -184,7 +167,7 @@ async fn run(action: Action, input: Vec<u8>, commit: &str) -> Result<Vec<u8>> {
         "none",
         "--read-only",
         "--user",
-        user,
+        "1000:1000",
         "--cap-drop",
         "ALL",
         "--security-opt",
@@ -204,42 +187,21 @@ async fn run(action: Action, input: Vec<u8>, commit: &str) -> Result<Vec<u8>> {
     for mount in mounts {
         cmd.args(["--mount", &mount]);
     }
-    let mut child = cmd
-        .args([
-            "--entrypoint",
-            "python3",
-            IMAGE,
-            "-c",
-            &script,
-            action.name(),
-            commit,
-            &hook_hash,
-        ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
-    let mut stdin = child.stdin.take().expect("piped stdin");
-    let stdout = child.stdout.take().expect("piped stdout");
-    let stderr = child.stderr.take().expect("piped stderr");
-    let result = tokio::time::timeout(Duration::from_secs(300), async {
-        tokio::try_join!(
-            child.wait(),
-            bounded(stdout, action.output_limit()),
-            bounded(stderr, TEXT_LIMIT),
-            async move {
-                // A worker that rejects its input may close stdin early; preserve its diagnostic.
-                match stdin.write_all(&input).await {
-                    Err(e) if e.kind() != io::ErrorKind::BrokenPipe => Err(e),
-                    _ => Ok(()),
-                }
-            }
-        )
-    })
-    .await;
-    drop(child);
+    cmd.args([
+        "--entrypoint",
+        "python3",
+        &image,
+        "-c",
+        WORKER,
+        action,
+        &format!("/repos/{}", repo.name),
+        &repo.registration.branch,
+        commit,
+        "",
+    ]);
+    let result = execute(cmd, action, input).await;
     // A killed/timed-out Docker client alone does not guarantee container cleanup.
-    if !matches!(&result, Ok(Ok(_))) {
+    if result.is_err() {
         let _ = tokio::time::timeout(
             Duration::from_secs(10),
             docker()
@@ -251,115 +213,166 @@ async fn run(action: Action, input: Vec<u8>, commit: &str) -> Result<Vec<u8>> {
         )
         .await;
     }
-    let (exit, out, err, ()) =
-        result.map_err(|_| "Git worker timed out; check state before retrying")??;
-    if !exit.success() {
-        let start = err.len().saturating_sub(4000);
-        let detail = String::from_utf8_lossy(&err[start..]);
-        let reason = if detail.contains("HEAD differs") {
-            "checkout_head_changed"
-        } else if detail.contains("uncommitted changes") {
-            "checkout_dirty"
-        } else if detail.contains("non-fast-forward") || detail.contains("fetch first") {
-            "remote_advanced"
-        } else if detail.contains("hook is not installed/current") {
-            "hook_missing_or_changed"
-        } else if detail.contains("hook did not confirm") {
-            "queue_unconfirmed"
-        } else if detail.contains("Permission denied") || detail.contains("permission denied") {
-            "permission_denied"
-        } else if detail.contains("No such file or directory") {
-            "missing_file"
-        } else {
-            "unclassified"
-        };
-        eprintln!(
-            "repo_worker action={} outcome=nonzero code={:?} reason={reason}",
-            action.name(),
-            exit.code()
-        );
-        return Err(if detail.trim().is_empty() {
-            format!("Git worker exited with {exit}")
-        } else {
-            detail.trim().to_owned()
+    result
+}
+
+async fn execute(mut cmd: Command, action: &'static str, input: Vec<u8>) -> Result<Vec<u8>> {
+    let mut child = cmd
+        .kill_on_drop(true)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .inspect_err(|error| crate::diagnostics::io_error("git", action, error))?;
+    let mut stdin = child.stdin.take().expect("piped stdin");
+    let stdout = child.stdout.take().expect("piped stdout");
+
+    let result = tokio::time::timeout(Duration::from_secs(300), async {
+        tokio::try_join!(child.wait(), bounded(stdout, BUNDLE_LIMIT), async move {
+            // A worker that rejects its input may close stdin early; preserve its diagnostic.
+            match stdin.write_all(&input).await {
+                Err(e) if e.kind() != io::ErrorKind::BrokenPipe => Err(e),
+                _ => Ok(()),
+            }
+        })
+    })
+    .await;
+
+    let (exit, output, ()) = result
+        .map_err(|_| {
+            crate::diagnostics::event("git", action, "timeout");
+            "Git operation timed out. Check the remote before retrying a push."
+        })?
+        .inspect_err(|error| crate::diagnostics::io_error("git", action, error))?;
+    if exit.success() {
+        return Ok(output);
+    }
+    let (reason, message) = match exit.code() {
+        Some(20) => (
+            "checkout_exists",
+            "The checkout already exists. Use fetch or pull.",
+        ),
+        Some(21) => (
+            "checkout_missing",
+            "The checkout is missing. Clone the repository first.",
+        ),
+        Some(22) => (
+            "head_changed",
+            "The checkout HEAD differs from the selected commit.",
+        ),
+        Some(23) => (
+            "checkout_dirty",
+            "Review and commit working tree changes before pushing.",
+        ),
+        Some(24) => (
+            "remote_advanced",
+            "The remote branch changed. Pull its changes and request a new push.",
+        ),
+        Some(25) => (
+            "not_fast_forward",
+            "The selected commit does not descend from the remote branch. Integrate the remote changes first.",
+        ),
+        Some(26) => (
+            "fast_forward_failed",
+            "Could not fast-forward the checked-out branch. Check the branch and working tree.",
+        ),
+        Some(27) => (
+            "bundle_mismatch",
+            "The transferred commit differs from the selected commit.",
+        ),
+        Some(28) => (
+            "remote_failed",
+            "Git could not access the remote branch. Check its address, credentials and permissions.",
+        ),
+        Some(29) => (
+            "remote_missing",
+            "The configured remote branch does not exist.",
+        ),
+        Some(30) => (
+            "push_failed",
+            "Git could not confirm the push. Check the remote before retrying.",
+        ),
+        Some(31) => (
+            "timeout",
+            "Git timed out. Check the remote before retrying a push.",
+        ),
+        _ => (
+            "worker_failed",
+            "The Git worker failed. Check the gateway logs.",
+        ),
+    };
+    crate::diagnostics::detail(
+        "git",
+        action,
+        reason,
+        format_args!("exit={:?}", exit.code()),
+    );
+    Err(message.into())
+}
+
+async fn remote(
+    action: &'static str,
+    repo: &Repo,
+    input: Vec<u8>,
+    commit: &str,
+    base: &str,
+) -> Result<Vec<u8>> {
+    let mut cmd = Command::new("python3");
+    cmd.args([
+        "-c",
+        WORKER,
+        action,
+        &repo.registration.remote,
+        &repo.registration.branch,
+        commit,
+        base,
+    ]);
+    execute(cmd, action, input).await
+}
+
+pub async fn read(action: &'static str, repo: &Repo) -> Result<String> {
+    let _guard = BUSY.lock().await;
+    let bundle = remote("export", repo, vec![], "", "").await?;
+    Ok(String::from_utf8(offline(action, repo, bundle, "").await?)?)
+}
+
+pub async fn prepare(repo: Repo, commit: &str) -> Result<(Push, String)> {
+    let _guard = BUSY.lock().await;
+    let preview = String::from_utf8_lossy(&offline("inspect", &repo, vec![], commit).await?)
+        .chars()
+        .filter(|c| *c == '\n' || !c.is_control())
+        .take(1500)
+        .collect();
+    let base = String::from_utf8(remote("head", &repo, vec![], "", "").await?)?;
+    Ok((
+        Push {
+            repo,
+            base: base.trim().into(),
+            turn: crate::diagnostics::TURN.try_with(|id| *id).ok(),
+        },
+        preview,
+    ))
+}
+
+pub async fn push(plan: &Push, commit: &str) -> Result<String> {
+    let _guard = BUSY.lock().await;
+    let bundle = offline("bundle", &plan.repo, vec![], commit).await?;
+    remote("push", &plan.repo, bundle, commit, &plan.base).await?;
+    Ok(format!(
+        "Pushed {commit} to {} on {}.",
+        plan.repo.registration.branch, plan.repo.name
+    ))
+}
+
+pub fn tool() -> Value {
+    json!({
+        "type":"function","name":"git_repository",
+        "description":"Clone, fetch, fast-forward pull, or push an exact clean HEAD for a registered Git repository, or list registrations. Checkouts are under /repos. Push requests Slack approval when the repository requires it. Manage registrations through configuration (git_repositories).",
+        "inputSchema":{"type":"object","additionalProperties":false,"required":["action"],
+            "properties":{"action":{"enum":["list","clone","fetch","pull","push"]},
+            "repository":{"type":"string"},"commit":{"type":"string"}}
         }
-        .into());
-    }
-    Ok(out)
-}
-
-async fn read_repository(action: Action) -> Result<String> {
-    tokio::spawn(async move {
-        let _guard = BUSY
-            .try_lock()
-            .map_err(|_| "A repository operation is already running; try again when it finishes")?;
-        let bundle = run(Action::Export, vec![], "").await?;
-        Ok(String::from_utf8(run(action, bundle, "").await?)?)
     })
-    .await?
-}
-
-pub async fn checkout() -> Result<String> {
-    read_repository(Action::Checkout).await
-}
-
-pub async fn fetch() -> Result<String> {
-    read_repository(Action::Fetch).await
-}
-
-fn validate_commit(commit: &str) -> Result<()> {
-    if commit.len() != 40
-        || !commit
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-    {
-        return Err("Expected a full lowercase 40-character commit SHA".into());
-    }
-    Ok(())
-}
-
-/// Call only after the authenticated user has approved this exact SHA.
-/// The bundle worker checks the actual HEAD and clean worktree; the receiver
-/// independently checks the transferred SHA and installed deployment hook.
-pub async fn approve_push(commit: &str) -> Result<String> {
-    validate_commit(commit)?;
-    let commit = commit.to_owned();
-    tokio::spawn(async move {
-        let _guard = BUSY
-            .try_lock()
-            .map_err(|_| "A repository operation is already running; try again when it finishes")?;
-        let bundle = run(Action::Bundle, vec![], &commit).await?;
-        Ok(String::from_utf8(
-            run(Action::Receive, bundle, &commit).await?,
-        )?)
-    })
-    .await?
-}
-
-pub async fn inspect(commit: &str) -> Result<String> {
-    validate_commit(commit)?;
-    let commit = commit.to_owned();
-    tokio::spawn(async move {
-        Ok(String::from_utf8(
-            run(Action::Inspect, vec![], &commit).await?,
-        )?)
-    })
-    .await?
-}
-
-/// Returns requested, running, success, failed, or unknown for the exact SHA.
-/// The service retains only its latest status and one failed request, not history.
-pub async fn deployment_status(commit: &str) -> Result<String> {
-    validate_commit(commit)?;
-    let commit = commit.to_owned();
-    tokio::spawn(async move {
-        Ok(
-            String::from_utf8(run(Action::Status, vec![], &commit).await?)?
-                .trim()
-                .to_owned(),
-        )
-    })
-    .await?
 }
 
 #[cfg(test)]
@@ -367,38 +380,34 @@ mod tests {
     use super::*;
 
     #[test]
-    fn commit_is_exact_lowercase_hex() {
-        assert!(validate_commit(&"a09f".repeat(10)).is_ok());
-        for bad in [
-            "".to_owned(),
-            "a".repeat(39),
-            "A".repeat(40),
-            "-".repeat(40),
-        ] {
-            assert!(validate_commit(&bad).is_err());
-        }
-    }
-
-    #[test]
-    fn workspace_and_host_state_are_never_mounted_together() {
-        for action in [
-            Action::Checkout,
-            Action::Fetch,
-            Action::Bundle,
-            Action::Inspect,
-        ] {
-            let (uid, mounts) = action.mounts("test-workspace");
-            assert_eq!(uid, "1000:1000");
-            assert_eq!(mounts.len(), 1);
-            assert!(mounts[0].contains("src=test-workspace,dst=/repos"));
-        }
-        for action in [Action::Export, Action::Receive, Action::Status] {
-            let (uid, mounts) = action.mounts("test-workspace");
-            assert_eq!(uid, "1000:1000");
-            assert!(mounts.iter().all(|m| !m.contains("test-workspace")));
-        }
-        assert!(Action::Bundle.mounts("test-workspace").1[0].ends_with(",readonly"));
-        assert!(Action::Export.mounts("test-workspace").1[0].ends_with(",readonly"));
-        assert!(Action::Status.mounts("test-workspace").1[0].ends_with(",readonly"));
+    fn registration_controls_approval_and_rejects_embedded_credentials() {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        crate::init(&db).unwrap();
+        let raw = encode(json!({
+            "protected":{"remote":"ssh://git@example.org/protected.git","branch":"release/main"},
+            "direct":{"remote":"https://example.org/direct.git","branch":"main","require_push_approval":false}
+        }), &[]).unwrap();
+        db.execute(
+            "INSERT INTO settings VALUES ('git_repositories', ?1)",
+            [&raw],
+        )
+        .unwrap();
+        assert!(
+            registered(&db, "protected")
+                .unwrap()
+                .unwrap()
+                .registration
+                .require_push_approval
+        );
+        assert!(
+            !registered(&db, "direct")
+                .unwrap()
+                .unwrap()
+                .registration
+                .require_push_approval
+        );
+        assert!(encode(json!({
+            "project":{"remote":"https://user:token@example.org/private.git","branch":"main"}
+        }), &[]).is_err());
     }
 }
