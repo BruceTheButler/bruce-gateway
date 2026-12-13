@@ -133,7 +133,8 @@ fn init(conn: &Connection) -> rusqlite::Result<()> {
     working::init(conn)?;
     approvals::init(conn)?;
     github::init(conn)?;
-    turns::init(conn)
+    turns::init(conn)?;
+    mcp::migrate(conn)
 }
 
 fn enqueue(app: &App, msg: Envelope) -> rusqlite::Result<()> {
