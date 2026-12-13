@@ -71,16 +71,28 @@ fn valid_branch(branch: &str) -> bool {
 fn valid_remote(remote: &str) -> bool {
     remote.len() <= 512
         && !remote.chars().any(|c| c.is_control() || c.is_whitespace())
-        && reqwest::Url::parse(remote).is_ok_and(|url| {
-            matches!(url.scheme(), "https" | "ssh" | "git")
-                && url.host_str().is_some()
-                && url.password().is_none()
-                && (url.scheme() == "ssh" || url.username().is_empty())
-                && url.query().is_none()
-                && url.fragment().is_none()
-                && url.path().starts_with('/')
-                && url.path().len() > 1
+        && (valid_local_remote(remote)
+            || reqwest::Url::parse(remote).is_ok_and(|url| {
+                matches!(url.scheme(), "https" | "ssh" | "git")
+                    && url.host_str().is_some()
+                    && url.password().is_none()
+                    && (url.scheme() == "ssh" || url.username().is_empty())
+                    && url.query().is_none()
+                    && url.fragment().is_none()
+                    && url.path().starts_with('/')
+                    && url.path().len() > 1
+            }))
+}
+
+fn valid_local_remote(remote: &str) -> bool {
+    remote.strip_prefix('/').is_some_and(|path| {
+        path.split('/').all(|part| {
+            !matches!(part, "" | "." | "..")
+                && part
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'-'))
         })
+    })
 }
 
 pub fn encode(value: Value, _: &[String]) -> std::result::Result<String, &'static str> {
@@ -89,7 +101,7 @@ pub fn encode(value: Value, _: &[String]) -> std::result::Result<String, &'stati
     for (name, entry) in &repos {
         if !valid_name(name) || !valid_branch(&entry.branch) || !valid_remote(&entry.remote) {
             return Err(
-                "provide a lowercase repository name, a valid branch, and a Git, HTTPS or SSH URL without credentials",
+                "provide a lowercase repository name, a valid branch, and a Git, HTTPS or SSH URL without credentials or an absolute local repository path",
             );
         }
     }
@@ -296,6 +308,10 @@ async fn execute(mut cmd: Command, action: &'static str, input: Vec<u8>) -> Resu
             "timeout",
             "Git timed out. Check the remote before retrying a push.",
         ),
+        Some(33) => (
+            "local_remote_unavailable",
+            "The local remote must be an accessible bare Git repository under the operator-configured Git root.",
+        ),
         _ => (
             "worker_failed",
             "The Git worker failed. Check the gateway logs.",
@@ -378,6 +394,19 @@ pub fn tool() -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn registration_accepts_absolute_local_remotes() {
+        assert!(valid_remote("/run/bruce-local-git/project.git"));
+        for remote in [
+            "project.git",
+            "file:///run/bruce-local-git/project.git",
+            "/run/bruce-local-git/../project.git",
+            "/run//project.git",
+        ] {
+            assert!(!valid_remote(remote));
+        }
+    }
 
     #[test]
     fn registration_controls_approval_and_rejects_embedded_credentials() {
