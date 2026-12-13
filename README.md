@@ -71,7 +71,7 @@ when proposing a replacement.
 
 ```json
 {
-  "image": "big-bruce-gateway-sandbox:latest",
+  "image": "bruce-gateway-sandbox:latest",
   "network": "none",
   "mounts": [
     {"source": "/srv/bruce/workspaces/bruce", "target": "/workspace"},
@@ -88,7 +88,7 @@ needed before sandbox execution should be supplied via the deployment's
 instructions file, not read by the gateway from a configured host path.
 
 Defaults are no bind mounts, network `none`, and image
-`big-bruce-gateway-sandbox:latest`. Use an existing local image with `/bin/sh`,
+the deployment’s `BRUCE_SANDBOX_IMAGE` or `bruce-gateway-sandbox:latest`. Use an existing local image with `/bin/sh`,
 a GNU-compatible `/usr/bin/timeout`, and a long-running default command.
 Network choices include `none`, `bridge`, and a supported Docker network name
 or ID. Domain-level egress policy belongs in the network infrastructure.
@@ -142,7 +142,9 @@ teach the agent how to verify a deployment after the remote accepts a push.
 
 ## Additional Slack agents
 
-The main agent keeps the existing deployment environment and Slack secrets.
+The primary agent reads `BRUCE_AGENT_ID` from the deployment and defaults to `bruce`.
+Set `BRUCE_CODEX_INSTRUCTIONS_FILE` to the primary workspace’s `AGENTS.md`
+path as seen inside the gateway.
 Set `BRUCE_AGENTS_CONFIG` to an optional JSON file inside the gateway container
 to run additional agents alongside it. The gateway reads the file at startup.
 Restart it after changing the file or rotating a Slack token.
@@ -174,14 +176,14 @@ Restart it after changing the file or rotating a Slack token.
 - Mount the JSON and token files read-only in the gateway. Provision a
   distinct writable state directory for each agent. Use paths as seen inside
   the gateway. Agent IDs must be unique and contain 1–63 lowercase letters,
-  digits or hyphens. The ID `bruce` is reserved.
+  digits or hyphens, including the primary agent’s ID.
 - Use the configuration tool to set the agent's sandbox network. If upgrading a config
   that used `sandbox_container` or `sandbox`, remove those fields. To carry over existing
   files, configure that agent's existing workspace directory as a
   `/workspace` bind and preserve UID/GID 1000:1000.
-- All agents use the existing ChatGPT OAuth login in the main Codex home
-  (`/auth-secrets/agents/adrian/codex`). Remove `codex_home` from any
-  agent config created from the previous example.
+- All agents share the deployment’s `CODEX_HOME` and its ChatGPT OAuth login.
+  Mount that directory persistently in the gateway. Without `CODEX_HOME`,
+  the subprocess uses `/tmp/.codex`.
 - Each agent stores its conversation history, queues, settings and approvals
   in its own `gateway.sqlite`. GitHub sign-in writes to the agent's state
   directory. The optional instructions file appends agent-specific Codex

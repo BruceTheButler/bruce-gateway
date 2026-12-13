@@ -546,17 +546,29 @@ time.sleep(30)
     bot_file = state / "secondary-bot-token"
     app_file.write_text("xapp-secondary\n")
     bot_file.write_text("secondary-bot\n")
+    primary_instructions = state / "primary" / "AGENTS.md"
+    primary_instructions.parent.mkdir()
+    primary_instructions.write_text("Primary fixture persona")
+    secondary_instructions = agent_state / "AGENTS.md"
+    secondary_instructions.write_text("Secondary fixture persona")
     config = state / "agents.json"
     agent = {
         "id": "secondary",
         "state_dir": str(agent_state),
+        "instructions_file": str(secondary_instructions),
         "slack": {
             "team_id": "T2", "user_id": "U2",
             "app_token_file": str(app_file), "bot_token_file": str(bot_file),
         },
     }
     config.write_text(json.dumps({"agents": [agent]}))
-    env["BRUCE_AGENTS_CONFIG"] = str(config)
+    env.pop("BRUCE_TEST_CODEX_HOME")
+    env.update(CODEX_HOME=str(codex_home), BRUCE_AGENT_ID="primary",
+               BRUCE_AGENTS_CONFIG=str(config), BRUCE_SANDBOX_IMAGE="fixture-sandbox:deployment",
+               BRUCE_CODEX_INSTRUCTIONS_FILE=str(primary_instructions))
+    duplicate = subprocess.run([binary], env=dict(env, BRUCE_AGENT_ID="secondary"),
+                               cwd=gateway_cwd, capture_output=True, text=True, timeout=5)
+    assert duplicate.returncode != 0 and "invalid_or_duplicate_agent_id" in duplicate.stderr
     proc = subprocess.Popen([binary], env=env, cwd=gateway_cwd)
     try:
         assert connections.get(timeout=8)
@@ -590,7 +602,17 @@ time.sleep(30)
         assert (reply["channel"], reply["thread_ts"], reply["text"]) == (
             "D2", "21.0", "echo: Shared Codex login",
         )
+        send(frame("primary-codex", "D1", "im", "21.0", "Primary Codex login", user="U1"))
+        assert sent.get(timeout=8)["text"] == "echo: Primary Codex login"
+        calls = [json.loads(line) for line in codex_log.read_text().splitlines()]
+        for prompt, persona, other in [
+            ("Shared Codex login", "Secondary fixture persona", "Primary fixture persona"),
+            ("Primary Codex login", "Primary fixture persona", "Secondary fixture persona"),
+        ]:
+            call = next(call for call in reversed(calls) if prompt in call["prompt"])
+            assert persona in call["instructions"] and other not in call["instructions"]
         sandbox = json.loads(sandbox_state.read_text())
+        assert sandbox["Image"] == "sha256:deployment-image"
         assert sandbox["Mounts"] == [{
             "Destination": "/repos", "Type": "bind", "RW": True,
             "Source": str(gateway_cwd / "host-repos/secondary"),

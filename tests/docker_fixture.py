@@ -30,8 +30,9 @@ args = sys.argv[1:]
 assert args[:2] == ["--host", "unix:///var/run/docker.sock"], args
 verb = args[2]
 image_ids = {
-    "big-bruce-gateway-sandbox:latest": "sha256:sandbox-image",
+    "bruce-gateway-sandbox:latest": "sha256:sandbox-image",
     "fixture-sandbox:custom": "sha256:sandbox-image",
+    "fixture-sandbox:deployment": "sha256:deployment-image",
     "fixture-sandbox:updated": "sha256:updated-image",
 }
 if verb == "image":
@@ -83,7 +84,7 @@ if verb == "create":
         row = conn.execute("SELECT value FROM settings WHERE key='sandbox'").fetchone()
     settings = json.loads(row[0]) if row else {}
     network = settings.get("network", "none")
-    image_id = image_ids[settings.get("image", "big-bruce-gateway-sandbox:latest")]
+    image_id = image_ids[settings.get("image", os.environ.get("BRUCE_SANDBOX_IMAGE", "bruce-gateway-sandbox:latest"))]
     assert args[args.index("--network") + 1] == network, args
     assert args[-1] == image_id, args
     expected = []

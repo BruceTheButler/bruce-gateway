@@ -6,8 +6,6 @@ use std::{
 };
 use tokio::process::{Child, Command};
 
-pub const CODEX_HOME: &str = "/auth-secrets/agents/adrian/codex";
-
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Config {
@@ -32,10 +30,36 @@ struct Slack {
     bot_token_file: PathBuf,
 }
 
-pub const DEFAULT_AGENT_ID: &str = "bruce";
+const DEFAULT_AGENT_ID: &str = "bruce";
 
 pub fn secondary() -> bool {
     env::var_os("BRUCE_INTERNAL_AGENT_ID").is_some()
+}
+
+pub fn id() -> String {
+    env::var("BRUCE_INTERNAL_AGENT_ID")
+        .or_else(|_| env::var("BRUCE_AGENT_ID"))
+        .unwrap_or_else(|_| DEFAULT_AGENT_ID.into())
+}
+
+fn valid_id(id: &str) -> bool {
+    (1..=63).contains(&id.len())
+        && id
+            .bytes()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
+}
+
+pub fn validate_id() -> io::Result<()> {
+    let key = if secondary() {
+        "BRUCE_INTERNAL_AGENT_ID"
+    } else {
+        "BRUCE_AGENT_ID"
+    };
+    if env::var_os(key).is_some_and(|value| !value.to_str().is_some_and(valid_id)) {
+        crate::diagnostics::event("agents", "startup", "invalid_agent_id");
+        return Err(io::Error::other(format!("invalid {key}")));
+    }
+    Ok(())
 }
 
 fn directory(path: &Path) -> io::Result<PathBuf> {
@@ -79,20 +103,14 @@ pub fn start(
         .and_then(|p| Path::new(&p).canonicalize().ok())
         .into_iter()
         .collect();
-    let mut ids = BTreeSet::from([DEFAULT_AGENT_ID.to_owned()]);
+    let mut ids = BTreeSet::from([id()]);
     let mut apps: BTreeSet<_> = main_app.into_iter().map(str::to_owned).collect();
     let mut bots = BTreeSet::from([main_bot.to_owned()]);
     let executable = env::current_exe()?;
     let mut commands = Vec::new();
     for (index, agent) in config.agents.into_iter().enumerate() {
-        if agent.id.is_empty()
-            || agent.id.len() > 63
-            || !agent
-                .id
-                .bytes()
-                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
-            || !ids.insert(agent.id.clone())
-        {
+        if !valid_id(&agent.id) || !ids.insert(agent.id.clone()) {
+            crate::diagnostics::event("agents", "startup", "invalid_or_duplicate_agent_id");
             return Err(io::Error::other(format!(
                 "invalid or duplicate agent ID at index {index}"
             )));

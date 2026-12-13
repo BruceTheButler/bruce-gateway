@@ -123,7 +123,7 @@ pub fn slack_sender_allowed(
 const SANDBOX: Setting = Setting {
     key: "sandbox",
     label: "sandbox settings",
-    description: "Per-agent Docker settings. Approved changes take effect on next use. Defaults are no mounts, network none, and big-bruce-gateway-sandbox:latest.",
+    description: "Per-agent Docker settings. Approved changes take effect on next use. Defaults are no mounts, network none, and the deployment image (or bruce-gateway-sandbox:latest).",
     value_schema: |_| {
         json!({
             "type": "object",
