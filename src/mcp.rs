@@ -73,9 +73,29 @@ pub struct Server {
     editable_url: Option<String>,
     github_oauth: bool,
     linked_token: bool,
+    bearer: Option<BearerSetup>,
     slack_sender: Option<String>,
     tools: BTreeMap<String, Tool>,
     stateful_connection: Option<tokio::sync::Mutex<Option<Connection>>>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct BearerSetup {
+    pub validation_path: String,
+    token_env: String,
+}
+
+impl BearerSetup {
+    fn valid(&self) -> bool {
+        self.validation_path.starts_with('/')
+            && self.validation_path.split('/').skip(1).all(filename)
+            && self.token_env.ends_with("_TOKEN")
+            && self
+                .token_env
+                .bytes()
+                .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit() || byte == b'_')
+    }
 }
 
 fn builtin_runtime(name: &str) -> Result<Server, &'static str> {
@@ -96,6 +116,10 @@ fn builtin_runtime(name: &str) -> Result<Server, &'static str> {
                 .env
                 .insert("GRAFANA_USAGE_STATS".into(), "disabled".into());
             server.editable_url = Some("GRAFANA_URL".into());
+            server.bearer = Some(BearerSetup {
+                validation_path: "/api/datasources".into(),
+                token_env: "GRAFANA_SERVICE_ACCOUNT_TOKEN".into(),
+            });
             server.secret_files.insert(
                 "GRAFANA_SERVICE_ACCOUNT_TOKEN_FILE".into(),
                 "/run/bruce-mcp/grafana-token".into(),
@@ -156,6 +180,7 @@ struct Options {
     secret_files: Option<BTreeMap<String, String>>,
     stateful: Option<bool>,
     linked_token: Option<bool>,
+    bearer: Option<BearerSetup>,
     allow_tools: Option<BTreeSet<String>>,
     default_tool_policy: Option<ToolPolicy>,
     tool_policies: Option<BTreeMap<String, ToolPolicy>>,
@@ -170,7 +195,11 @@ pub fn settings_schema(_: &[String]) -> Value {
             "executable":{"type":"string","description":"Filename of a trusted stdio executable installed in /opt/bruce-mcp"},
             "args":{"type":"array","items":{"type":"string"}},
             "secret_files":{"type":"object","additionalProperties":{"type":"string","description":"Credential filename from the agent's MCP credential directory"}},
-            "linked_token":{"type":"boolean","description":"Use the requesting Slack user’s Settings credential for Grafana"},
+            "bearer":{"type":"object","additionalProperties":false,"required":["validation_path","token_env"],"properties":{
+                "validation_path":{"type":"string","description":"Read-only JSON endpoint path relative to the connector URL"},
+                "token_env":{"type":"string","description":"Connector environment variable ending in _TOKEN"}
+            }},
+            "linked_token":{"type":"boolean","description":"Use the requesting Slack user’s saved bearer credential"},
             "stateful":{"type":"boolean","description":"Reuse the tool-call connection within a turn"},
             "allow_tools":{"type":"array","items":{"type":"string"},"description":"Legacy shorthand for default reject and explicit allow entries. Use by itself."},
             "default_tool_policy":policy,
@@ -214,6 +243,7 @@ fn configured_runtime(
             || options.args.is_some()
             || options.secret_files.is_some()
             || options.stateful.is_some()
+            || options.bearer.is_some()
         {
             return Err("builtin_runtime_launch_options");
         }
@@ -246,6 +276,8 @@ fn configured_runtime(
         command: format!("{connector_dir}/{executable}"),
         args,
         secret_files,
+        editable_url: options.bearer.as_ref().map(|_| "CONNECTOR_URL".into()),
+        bearer: options.bearer.clone(),
         stateful_connection: options
             .stateful
             .unwrap_or_default()
@@ -287,14 +319,21 @@ fn configured_servers(value: Value, connector_dir: &str) -> Result<Vec<Server>, 
             return Err("invalid_mcp_runtime_name");
         }
         let mut server = configured_runtime(&name, &options, connector_dir)?;
+        if server.bearer.as_ref().is_some_and(|setup| !setup.valid()) {
+            return Err("invalid_bearer_setup");
+        }
         if options.linked_token.unwrap_or_default() {
-            if name != "grafana" {
-                return Err("linked bearer credentials are supported by the Grafana runtime");
+            let setup = server
+                .bearer
+                .as_ref()
+                .ok_or("linked_token_requires_bearer_setup")?;
+            if server.stateful_connection.is_some() {
+                return Err("linked_token_requires_stateless_connector");
             }
             server.linked_token = true;
             server
                 .secret_files
-                .remove("GRAFANA_SERVICE_ACCOUNT_TOKEN_FILE");
+                .remove(&format!("{}_FILE", setup.token_env));
         }
         scope_credentials(&mut server)?;
         if let Some(url) = options.url {
@@ -335,7 +374,7 @@ fn configured_servers(value: Value, connector_dir: &str) -> Result<Vec<Server>, 
                 .as_ref()
                 .is_some_and(|key| !server.env.contains_key(key))
             {
-                return Err("provide the Grafana URL to register Grafana");
+                return Err("provide the connector URL to register this connector");
             }
             enabled.push(server);
         }
@@ -386,13 +425,26 @@ pub fn encode_options(value: Value, _: &[String]) -> Result<String, &'static str
     Ok(raw)
 }
 
-pub fn grafana_endpoint(db: &rusqlite::Connection) -> Option<String> {
-    configured_servers(crate::model::mcp_options(db).ok()?, CONNECTOR_DIR)
+pub fn bearer_connection(db: &rusqlite::Connection, name: &str) -> Option<(String, BearerSetup)> {
+    let server = configured_servers(crate::model::mcp_options(db).ok()?, CONNECTOR_DIR)
         .ok()?
         .into_iter()
-        .find(|server| server.name == "grafana")?
-        .env
-        .remove("GRAFANA_URL")
+        .find(|server| server.name == name)?;
+    Some((
+        server.env.get(server.editable_url.as_ref()?)?.clone(),
+        server.bearer?,
+    ))
+}
+
+pub fn bearer_connections(db: &rusqlite::Connection) -> Vec<String> {
+    crate::model::mcp_options(db)
+        .ok()
+        .and_then(|options| configured_servers(options, CONNECTOR_DIR).ok())
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|server| server.bearer.is_some())
+        .map(|server| server.name)
+        .collect()
 }
 
 pub async fn catalog(db: &crate::Db, sender: Option<&str>) -> Vec<Server> {
@@ -476,7 +528,7 @@ impl Server {
         crate::auth::linked_bearer(
             &db,
             &self.name,
-            self.env.get("GRAFANA_URL")?,
+            self.env.get(self.editable_url.as_ref()?)?,
             &issuer,
             &team,
             sender,
@@ -701,11 +753,11 @@ impl Connection {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
-        if server.linked_token {
+        if let Some(setup) = server.bearer.as_ref().filter(|_| server.linked_token) {
             let token = server
                 .personal_token(db)
-                .ok_or_else(|| std::io::Error::other("Linked Grafana credential required"))?;
-            command.env("GRAFANA_SERVICE_ACCOUNT_TOKEN", token);
+                .ok_or_else(|| std::io::Error::other("Linked connector credential required"))?;
+            command.env(&setup.token_env, token);
         }
         if server.github_oauth {
             let token = crate::auth::bearer_token(
@@ -1103,6 +1155,7 @@ for line in sys.stdin:
             editable_url: None,
             github_oauth: false,
             linked_token: false,
+            bearer: None,
             slack_sender: None,
             tools: BTreeMap::new(),
             stateful_connection: None,
