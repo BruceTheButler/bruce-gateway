@@ -65,14 +65,6 @@ the initial member.
 
 Use `configuration` to propose the complete `mcp_servers` registration object,
 then approve it in Slack. Each agent keeps its approved list in SQLite.
-The deployment image can provide named bearer-token runtimes as JSON files in
-`/etc/bruce-mcp/runtimes`. Each file declares an executable basename in
-`/opt/bruce-mcp`, optional `args`, `env` and `secret_files`, the `url_env`
-variable, a `bearer` object with `validation_path` and `token_env`, and a default
-`allow_tools` list. Deploy these files with the connector executable under
-operator control. Registration can then supply the URL and override the tool
-policy without changing the gateway image's source.
-
 The runtime image can install additional trusted stdio MCP executables in
 `/opt/bruce-mcp`. Keep that directory under deployment control and install only
 connector entry points intended to accept administrator-configured arguments.
@@ -109,8 +101,7 @@ to keep secrets out of call arguments.
 
 Existing `allow_tools` lists still work as shorthand for default `reject`
 with explicit `allow` entries. An empty list exposes no tools. Specify either
-the shorthand or the policy fields for a connector. Deployment runtimes use
-their declared allowlist when a registration omits a tool policy.
+the shorthand or the policy fields for a connector.
 
 ## Per-agent sandbox configuration
 
@@ -371,14 +362,16 @@ Other signed-in users can see their own link status.
 
 ### Linked bearer credentials
 
-Ask Bruce to connect a registered integration. The Settings page uses your
-verified Google–Slack link, validates the token with the connector's read-only
-JSON endpoint, and stores it for your linked identity, connector and URL.
+Ask Bruce to connect a registered integration. Settings stores the token for the
+verified Google–Slack identity and the configured connection and endpoint.
+Saving makes no request to the integration.
 
-Custom stdio connectors can register a `url` and a `bearer` object with
-`validation_path` and `token_env` in the approved `mcp_servers` setting.
-The subprocess receives the configured base URL in `CONNECTOR_URL`.
-With `linked_token: true` it also receives the requesting user's token in the
-declared environment variable. This mode requires a stateless connector.
-Set up credentials before switching an existing connector to per-user mode.
-Built-in runtimes can supply their own bearer setup metadata.
+Configure a stdio connector with a `url` and a `bearer` object containing
+`token_env` in the approved `mcp_servers` setting. The subprocess receives its
+base URL in `CONNECTOR_URL`. Set `linked_token: true` for a stateless connector
+to pass the requesting Slack user's token in the declared environment variable.
+
+For a registered HTTP connection, set `authentication` to
+`{"kind":"linked_bearer"}` in the approved `http_connections` setting. The
+requesting Slack user's token is sent as an Authorization bearer header
+on requests allowed by the existing origin, route, and agent settings.

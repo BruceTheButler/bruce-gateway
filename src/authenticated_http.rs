@@ -20,7 +20,7 @@ static SESSION: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 type Connections = BTreeMap<String, Connection>;
 type Failure = (&'static str, &'static str);
 
-#[derive(Deserialize)]
+#[derive(Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 struct Connection {
     origin: String,
@@ -29,14 +29,14 @@ struct Connection {
     authentication: Authentication,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 struct Route {
     method: String,
     path: String,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, PartialEq)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum Authentication {
     Header {
@@ -44,12 +44,13 @@ enum Authentication {
     },
     #[serde(rename = "github_oauth")]
     GitHubOAuth,
+    LinkedBearer,
     Cookies {
         check: Option<SessionCheck>,
     },
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 struct SessionCheck {
     path: String,
@@ -179,10 +180,40 @@ pub fn schema(_: &[String]) -> Value {
                     "type":"object","required":["path","pointer","equals","renew_path"],"additionalProperties":false,
                     "properties":{"path":{"type":"string"},"pointer":{"type":"string"},"equals":{},"renew_path":{"type":"string"}}
                 }},"additionalProperties":false},
+                {"type":"object","required":["kind"],"properties":{"kind":{"const":"linked_bearer"}},"additionalProperties":false},
                 {"type":"object","required":["kind"],"properties":{"kind":{"const":"github_oauth"}},"additionalProperties":false}
             ]}
         }
     }})
+}
+
+fn configured_connections(db: &rusqlite::Connection) -> Result<Connections, Failure> {
+    let raw = crate::model::http_connections(db)
+        .map_err(|_| ("configuration", "settings_read_failed"))?;
+    serde_json::from_str(&raw)
+        .ok()
+        .and_then(|value| parse(value).ok())
+        .ok_or(("configuration", "invalid_settings"))
+}
+
+pub fn bearer_connection(db: &rusqlite::Connection, name: &str) -> Option<String> {
+    let connection = configured_connections(db).ok()?.remove(name)?;
+    (matches!(connection.authentication, Authentication::LinkedBearer)
+        && connection.accounts.contains_key(&crate::agents::id()))
+    .then_some(connection.origin)
+}
+
+pub fn bearer_connections(db: &rusqlite::Connection) -> Vec<String> {
+    let agent = crate::agents::id();
+    configured_connections(db)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|(_, connection)| {
+            matches!(connection.authentication, Authentication::LinkedBearer)
+                && connection.accounts.contains_key(&agent)
+        })
+        .map(|(name, _)| format!("http:{name}"))
+        .collect()
 }
 
 pub fn tool() -> Value {
@@ -196,9 +227,9 @@ pub fn tool() -> Value {
     })
 }
 
-pub async fn call(db: &crate::Db, args: &Value) -> Value {
+pub async fn call(db: &crate::Db, sender: Option<&str>, args: &Value) -> Value {
     let agent = crate::agents::id();
-    match execute(db, &agent, args).await {
+    match execute(db, &agent, sender, args).await {
         Ok(result) => result,
         Err((stage, reason)) => {
             crate::diagnostics::event("authenticated_http", stage, reason);
@@ -207,15 +238,15 @@ pub async fn call(db: &crate::Db, args: &Value) -> Value {
     }
 }
 
-async fn execute(db: &crate::Db, agent: &str, args: &Value) -> Result<Value, Failure> {
+async fn execute(
+    db: &crate::Db,
+    agent: &str,
+    sender: Option<&str>,
+    args: &Value,
+) -> Result<Value, Failure> {
     let action =
         serde_json::from_value(args.clone()).map_err(|_| ("arguments", "invalid_arguments"))?;
-    let raw = crate::model::http_connections(&db.lock().expect("db lock"))
-        .map_err(|_| ("configuration", "settings_read_failed"))?;
-    let config = serde_json::from_str(&raw)
-        .ok()
-        .and_then(|value| parse(value).ok())
-        .ok_or(("configuration", "invalid_settings"))?;
+    let config = configured_connections(&db.lock().expect("db lock"))?;
     let Call::Request {
         connection: name,
         method,
@@ -280,12 +311,7 @@ async fn execute(db: &crate::Db, agent: &str, args: &Value) -> Result<Value, Fai
     }
     match &connection.authentication {
         Authentication::GitHubOAuth => {
-            let Some(token) = crate::auth::bearer_token(
-                db,
-                crate::auth::BearerSource::GitHubOAuth {
-                    expected_login: Some(account),
-                },
-            ) else {
+            let Some(token) = crate::github::access_token(db, Some(account)) else {
                 crate::diagnostics::event(
                     "authenticated_http",
                     "credential",
@@ -305,6 +331,26 @@ async fn execute(db: &crate::Db, agent: &str, args: &Value) -> Result<Value, Fai
                 None,
             )
             .await
+        }
+        Authentication::LinkedBearer => {
+            let sender = sender.ok_or(("credential", "linked_slack_sender_required"))?;
+            let token = {
+                let db = db.lock().expect("db lock");
+                // Recheck the approved connection before releasing a stored token.
+                let current = configured_connections(&db)?;
+                if current.get(&name) != Some(connection) {
+                    return Err(("authorize", "connection_configuration_changed"));
+                }
+                crate::auth::token_for_sender(
+                    &db,
+                    &format!("http:{name}"),
+                    &connection.origin,
+                    sender,
+                )
+                .map_err(|_| ("credential", "credential_lookup_failed"))?
+                .ok_or(("credential", "linked_bearer_required"))?
+            };
+            send(request.bearer_auth(token), "request", None).await
         }
         Authentication::Header { name } => {
             let key = read_secret(&secret)?;
@@ -557,7 +603,7 @@ mod tests {
         )
         .unwrap();
         let db = Arc::new(Mutex::new(db));
-        let result = execute(&db, "family", &json!({"action":"list"}))
+        let result = execute(&db, "family", Some("U1"), &json!({"action":"list"}))
             .await
             .unwrap();
         assert_eq!(
@@ -570,18 +616,18 @@ mod tests {
         let request =
             json!({"action":"request","connection":"shop","method":"GET","path":"/products/42"});
         assert_eq!(
-            execute(&db, "unbound", &request).await,
+            execute(&db, "unbound", Some("U1"), &request).await,
             Err(("authorize", "connection_unavailable"))
         );
         let mut request = request;
         request["path"] = json!("/products/42%2fcheckout");
         assert_eq!(
-            execute(&db, "family", &request).await,
+            execute(&db, "family", Some("U1"), &request).await,
             Err(("authorize", "route_not_allowed"))
         );
         request["account"] = json!("personal");
         assert_eq!(
-            execute(&db, "family", &request).await,
+            execute(&db, "family", Some("U1"), &request).await,
             Err(("arguments", "invalid_arguments"))
         );
     }
