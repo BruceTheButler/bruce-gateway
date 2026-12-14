@@ -12,9 +12,15 @@ CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS codex_threads(channel TEXT NOT NULL, thread TEXT NOT NULL, native_id TEXT NOT NULL, tool_catalog TEXT NOT NULL, PRIMARY KEY(channel,thread));
 CREATE TABLE IF NOT EXISTS codex_checkpoints(id INTEGER PRIMARY KEY REFERENCES updates(id), evidence TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS turn_replies(id INTEGER PRIMARY KEY, answer TEXT NOT NULL);
-INSERT INTO outbox(channel,thread,text) SELECT channel,thread,'The previous turn was interrupted; its result is unknown. Check the workspace before retrying.' FROM updates WHERE state='running';
+CREATE TABLE IF NOT EXISTS approval_updates(id INTEGER PRIMARY KEY REFERENCES updates(id));
+CREATE TABLE IF NOT EXISTS resumed_updates(id INTEGER PRIMARY KEY REFERENCES updates(id));
+INSERT OR IGNORE INTO resumed_updates SELECT id FROM updates WHERE state='running';
+UPDATE updates SET state='steered' WHERE state='steering' AND id IN (
+    SELECT s.id FROM turn_steers s JOIN updates u ON u.id=s.turn_id WHERE u.state='running'
+);
+UPDATE updates SET state='queued' WHERE state='running';
 UPDATE updates SET state='cancelled' WHERE state='cancelling';
-UPDATE updates SET state='interrupted' WHERE state IN ('running','building','approved','deploying','staged');
+UPDATE updates SET state='interrupted' WHERE state IN ('building','approved','deploying','staged');
 UPDATE updates SET state='steer_interrupted' WHERE state='steering';
 COMMIT;")
 }
@@ -50,6 +56,26 @@ pub fn enqueue(
     Ok(None)
 }
 
+pub fn enqueue_approval(
+    c: &Connection,
+    channel: &str,
+    thread: &str,
+    sender: &str,
+    result: &str,
+) -> rusqlite::Result<()> {
+    c.execute(
+        "INSERT INTO updates(channel,thread,request,state) VALUES (?1,?2,?3,'queued')",
+        params![channel, thread, result],
+    )?;
+    let id = c.last_insert_rowid();
+    c.execute("INSERT INTO approval_updates VALUES (?1)", [id])?;
+    c.execute(
+        "INSERT INTO update_senders VALUES (?1,?2)",
+        params![id, sender],
+    )?;
+    Ok(())
+}
+
 // Only the next queued message can steer, and only with the active sender's
 // identity. The Codex turn retains its original sender for requester-specific replies.
 pub fn claim_steer(db: &super::Db, turn: i64) -> rusqlite::Result<Option<(i64, String)>> {
@@ -60,7 +86,9 @@ pub fn claim_steer(db: &super::Db, turn: i64) -> rusqlite::Result<Option<(i64, S
          FROM updates a JOIN updates q USING(channel,thread)
          JOIN update_senders s ON s.id=a.id
          JOIN update_senders qs ON qs.id=q.id AND qs.sender=s.sender
-         WHERE a.id=?1 AND a.state='running' AND q.id=(
+         WHERE a.id=?1 AND a.state='running'
+         AND NOT EXISTS (SELECT 1 FROM approval_updates WHERE id=q.id)
+         AND q.id=(
              SELECT min(id) FROM updates WHERE channel=a.channel AND thread=a.thread AND state='queued'
          )",
         [turn],
@@ -138,7 +166,7 @@ async fn worker(
     loop {
         let job = claim(&mut db.lock().expect("db lock"))?;
         if let Some((id, channel, thread, task, sender, tagged)) = job {
-            let (history, model_name) = {
+            let (history, model_name, recovered_steers) = {
                 let c = db.lock().expect("db lock");
                 let mut statement = c.prepare("SELECT request,answer,(SELECT json_group_array(request) FROM (SELECT q.request FROM turn_steers s JOIN updates q ON q.id=s.id WHERE s.turn_id=h.id AND q.state='steered' ORDER BY q.id)),(SELECT evidence FROM codex_checkpoints WHERE id=h.id) FROM (SELECT u.id,u.request,COALESCE(t.answer, CASE u.state WHEN 'silent' THEN NULL WHEN 'interrupted' THEN 'Turn interrupted; workspace changes may be partial. Inspect existing work before retrying.' ELSE 'Turn failed; workspace changes may be partial. Inspect existing work before retrying.' END) AS answer FROM updates u LEFT JOIN turn_replies t USING(id) WHERE u.channel=?1 AND u.thread=?2 AND u.id<?3 AND (t.answer IS NOT NULL OR u.state IN ('failed','interrupted','silent')) ORDER BY u.id DESC LIMIT 6) h ORDER BY id")?;
                 let history = statement
@@ -170,7 +198,23 @@ async fn worker(
                     .into_iter()
                     .flatten()
                     .collect::<Vec<_>>();
-                (history, crate::model::selected(&c)?)
+                let recovered_steers = c
+                    .query_row(
+                        "SELECT (SELECT json_group_array(request) FROM (
+                        SELECT q.request FROM turn_steers s JOIN updates q ON q.id=s.id
+                        WHERE s.turn_id=?1 AND q.state='steered' ORDER BY q.id
+                    )) FROM resumed_updates WHERE id=?1",
+                        [id],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .optional()?;
+                (history, crate::model::selected(&c)?, recovered_steers)
+            };
+            let task = match recovered_steers {
+                Some(steers) => format!(
+                    "The gateway restarted while this turn was running. Continue the task after checking existing work and verifying the outcome of any previous actions before retrying them. If an outcome cannot be verified and repeating the action could have side effects, pause that action and report the uncertainty.\n\nOriginal request:\n{task}\n\nFollow-up messages received before restart (JSON array, oldest first):\n{steers}"
+                ),
+                None => task,
             };
             let cancelled = async {
                 loop {
@@ -311,7 +355,7 @@ mod tests {
     }
 
     #[test]
-    fn restart_never_replays_shell_work_or_old_releases() {
+    fn restart_recovers_running_turns_without_notifying_slack_or_replaying_legacy_releases() {
         let db = Connection::open_in_memory().unwrap();
         crate::init(&db).unwrap();
         db.execute_batch(
@@ -321,17 +365,21 @@ mod tests {
             ('C1','t3','fresh turn','queued');",
         )
         .unwrap();
+        db.execute("INSERT INTO updates(channel,thread,request,state) VALUES ('C1','t4','crashed turn','running')", []).unwrap();
         crate::init(&db).unwrap();
         crate::init(&db).unwrap();
         let count = |sql| db.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap();
         assert_eq!(
             count("SELECT count(*) FROM updates WHERE state='interrupted'"),
-            2
+            1
         );
         assert_eq!(
             count("SELECT count(*) FROM updates WHERE state='queued'"),
-            1
+            3
         );
-        assert_eq!(count("SELECT count(*) FROM outbox WHERE thread='t1'"), 1);
+        assert_eq!(count("SELECT count(*) FROM resumed_updates WHERE id=1"), 1);
+        assert_eq!(count("SELECT count(*) FROM outbox WHERE thread='t1'"), 0);
+        assert_eq!(count("SELECT count(*) FROM resumed_updates"), 2);
+        assert_eq!(count("SELECT count(*) FROM outbox WHERE thread='t4'"), 0);
     }
 }
