@@ -1,4 +1,5 @@
 //! Transfer Git bundles between offline checkouts and trusted remote operations.
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use std::{fs, io, process::Stdio, time::Duration};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
@@ -326,7 +327,18 @@ async fn execute(mut cmd: Command, action: &'static str, input: Vec<u8>) -> Resu
     Err(message.into())
 }
 
+fn github_https(remote: &str) -> bool {
+    reqwest::Url::parse(remote).is_ok_and(|url| {
+        url.scheme() == "https"
+            && url.host_str() == Some("github.com")
+            && url.port().is_none()
+            && url.username().is_empty()
+            && url.password().is_none()
+    })
+}
+
 async fn remote(
+    db: &crate::Db,
     action: &'static str,
     repo: &Repo,
     input: Vec<u8>,
@@ -343,23 +355,43 @@ async fn remote(
         commit,
         base,
     ]);
+    if github_https(&repo.registration.remote) {
+        let source = crate::auth::BearerSource::GitHubOAuth {
+            expected_login: None,
+        };
+        if let Some(token) = crate::auth::bearer_token(db, source) {
+            let credentials = STANDARD.encode(format!("x-access-token:{token}"));
+            cmd.env("GIT_CONFIG_COUNT", "3")
+                .env("GIT_CONFIG_KEY_0", "http.https://github.com/.extraHeader")
+                .env("GIT_CONFIG_VALUE_0", "")
+                .env("GIT_CONFIG_KEY_1", "http.https://github.com/.extraHeader")
+                .env(
+                    "GIT_CONFIG_VALUE_1",
+                    format!("Authorization: Basic {credentials}"),
+                )
+                .env("GIT_CONFIG_KEY_2", "http.followRedirects")
+                .env("GIT_CONFIG_VALUE_2", "false");
+        } else {
+            crate::diagnostics::event("git", action, "github_sign_in_unavailable");
+        }
+    }
     execute(cmd, action, input).await
 }
 
-pub async fn read(action: &'static str, repo: &Repo) -> Result<String> {
+pub async fn read(db: &crate::Db, action: &'static str, repo: &Repo) -> Result<String> {
     let _guard = BUSY.lock().await;
-    let bundle = remote("export", repo, vec![], "", "").await?;
+    let bundle = remote(db, "export", repo, vec![], "", "").await?;
     Ok(String::from_utf8(offline(action, repo, bundle, "").await?)?)
 }
 
-pub async fn prepare(repo: Repo, commit: &str) -> Result<(Push, String)> {
+pub async fn prepare(db: &crate::Db, repo: Repo, commit: &str) -> Result<(Push, String)> {
     let _guard = BUSY.lock().await;
     let preview = String::from_utf8_lossy(&offline("inspect", &repo, vec![], commit).await?)
         .chars()
         .filter(|c| *c == '\n' || !c.is_control())
         .take(1500)
         .collect();
-    let base = String::from_utf8(remote("head", &repo, vec![], "", "").await?)?;
+    let base = String::from_utf8(remote(db, "head", &repo, vec![], "", "").await?)?;
     Ok((
         Push {
             repo,
@@ -370,10 +402,10 @@ pub async fn prepare(repo: Repo, commit: &str) -> Result<(Push, String)> {
     ))
 }
 
-pub async fn push(plan: &Push, commit: &str) -> Result<String> {
+pub async fn push(db: &crate::Db, plan: &Push, commit: &str) -> Result<String> {
     let _guard = BUSY.lock().await;
     let bundle = offline("bundle", &plan.repo, vec![], commit).await?;
-    remote("push", &plan.repo, bundle, commit, &plan.base).await?;
+    remote(db, "push", &plan.repo, bundle, commit, &plan.base).await?;
     Ok(format!(
         "Pushed {commit} to {} on {}.",
         plan.repo.registration.branch, plan.repo.name
@@ -394,6 +426,20 @@ pub fn tool() -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn managed_git_credentials_are_scoped_to_github_https() {
+        assert!(github_https("https://github.com/owner/repo.git"));
+        for remote in [
+            "/run/bruce-local-git/project.git",
+            "ssh://git@github.com/owner/repo.git",
+            "https://github.com.example/owner/repo.git",
+            "https://github.com:8443/owner/repo.git",
+            "https://github.com@example.org/owner/repo.git",
+        ] {
+            assert!(!github_https(remote));
+        }
+    }
 
     #[test]
     fn registration_accepts_absolute_local_remotes() {
