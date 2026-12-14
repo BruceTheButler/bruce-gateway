@@ -199,7 +199,7 @@ async fn worker(
                     db.clone(),
                     sender.as_deref().unwrap_or(bootstrap_user),
                     (&channel, &thread),
-                    crate::behavior::SlackTurn { identity, tagged, api: Some(slack_api) },
+                    crate::behavior::SlackTurn { identity, tagged, api: Some(slack_api), requester: sender.as_deref() },
                 )) => Some(reply),
             };
             let mut c = db.lock().expect("db lock");

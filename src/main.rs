@@ -137,6 +137,7 @@ fn init(conn: &Connection) -> rusqlite::Result<()> {
     github::init(conn)?;
     turns::init(conn)?;
     settings::init(conn)?;
+    auth::init(conn)?;
     mcp::migrate(conn)
 }
 

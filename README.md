@@ -366,3 +366,16 @@ username resolves when it appears in the workspace directory. Bruce retains
 the Access issuer and subject and Slack workspace and member IDs once resolved.
 Links do not grant Slack, Cloudflare Access, agent, or connection permissions.
 Other signed-in users can see their own link status.
+
+### Grafana credentials in Settings
+
+Once Slack and Google identities are linked, a request to connect Grafana
+returns the Settings link for saving a service account token. The gateway tests
+the token against the registered Grafana instance's data source API before
+saving it under the linked identity.
+
+To switch the Grafana MCP to per-user credentials, set `linked_token: true` on
+its existing `mcp_servers` entry through configuration approval. Users can save
+tokens before the switch. With this mode active, Grafana tools require a saved
+credential for the current Slack sender and instance. Existing registrations
+without the option continue to use the mounted token.
