@@ -455,7 +455,7 @@ async fn run(
     let saved_id: Option<String> = crate::diagnostics::check(
         "codex", "thread_mapping_read",
         db.lock().expect("db lock").query_row(
-            "SELECT native_id FROM codex_threads WHERE channel=?1 AND thread=?2 AND tool_catalog=?3",
+            "SELECT native_id FROM codex_threads WHERE agent_id=gateway_agent() AND channel=?1 AND thread=?2 AND tool_catalog=?3",
             params![origin.0, origin.1, tool_catalog],
             |row| row.get(0),
         ).optional(),
@@ -514,8 +514,8 @@ async fn run(
         crate::diagnostics::check(
             "codex", "thread_mapping_write",
             db.lock().expect("db lock").execute(
-                "INSERT INTO codex_threads(channel,thread,native_id,tool_catalog) VALUES (?1,?2,?3,?4)
-                 ON CONFLICT(channel,thread) DO UPDATE SET native_id=excluded.native_id,tool_catalog=excluded.tool_catalog",
+                "INSERT INTO codex_threads(agent_id,channel,thread,native_id,tool_catalog) VALUES (gateway_agent(),?1,?2,?3,?4)
+                 ON CONFLICT(agent_id,channel,thread) DO UPDATE SET native_id=excluded.native_id,tool_catalog=excluded.tool_catalog",
                 params![origin.0, origin.1, thread, tool_catalog],
             ),
         )?;

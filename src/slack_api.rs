@@ -310,13 +310,12 @@ mod tests {
         use std::sync::{Arc, Mutex};
 
         let db = Arc::new(Mutex::new(rusqlite::Connection::open_in_memory().unwrap()));
-        db.lock()
-            .unwrap()
-            .execute_batch(
-                r#"CREATE TABLE settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);
-             INSERT INTO settings VALUES ('slack_denied_methods', '["chat.delete"]');"#,
-            )
-            .unwrap();
+        {
+            let conn = db.lock().unwrap();
+            crate::init(&conn).unwrap();
+            crate::model::write_setting(&conn, "slack_denied_methods", r#"["chat.delete"]"#)
+                .unwrap();
+        }
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let api = SlackApi {
             endpoint: format!("http://{}/api", listener.local_addr().unwrap()),

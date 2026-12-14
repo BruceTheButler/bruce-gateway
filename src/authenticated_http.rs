@@ -595,10 +595,9 @@ mod tests {
     #[tokio::test]
     async fn discovery_and_requests_enforce_runtime_agent_bindings() {
         let db = rusqlite::Connection::open_in_memory().unwrap();
-        db.execute_batch("CREATE TABLE settings(key TEXT PRIMARY KEY, value TEXT NOT NULL)")
-            .unwrap();
+        crate::init(&db).unwrap();
         db.execute(
-            "INSERT INTO settings VALUES ('http_connections', ?1)",
+            "INSERT INTO agent_settings VALUES (gateway_agent(),'http_connections', ?1)",
             [fixtures().to_string()],
         )
         .unwrap();

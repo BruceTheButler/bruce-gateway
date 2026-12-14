@@ -79,29 +79,6 @@ pub fn access_token(db: &Db, expected_login: Option<&str>) -> Option<String> {
     Some(config.credential()?.access)
 }
 
-pub fn init(conn: &Connection) -> rusqlite::Result<()> {
-    conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS github_commands(
-        id INTEGER PRIMARY KEY, channel TEXT NOT NULL, thread TEXT NOT NULL, action TEXT NOT NULL
-    );
-    CREATE TABLE IF NOT EXISTS github_username_requests(
-        channel TEXT NOT NULL, thread TEXT NOT NULL, approval_id INTEGER UNIQUE,
-        PRIMARY KEY(channel, thread)
-    )",
-    )?;
-    for table in ["github_commands", "github_username_requests"] {
-        let exists: bool = conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name='sender')",
-            [table],
-            |row| row.get(0),
-        )?;
-        if !exists {
-            conn.execute(&format!("ALTER TABLE {table} ADD COLUMN sender TEXT"), [])?;
-        }
-    }
-    Ok(())
-}
-
 pub fn command(
     conn: &rusqlite::Transaction<'_>,
     sender: &str,
@@ -126,7 +103,7 @@ pub fn command(
         _ => return collect_username(conn, channel, thread, sender, text),
     };
     if action == "disconnect" {
-        conn.execute("DELETE FROM github_username_requests WHERE channel=?1 AND thread=?2 AND approval_id IS NULL", params![channel, thread])?;
+        conn.execute("DELETE FROM github_username_requests WHERE agent_id=gateway_agent() AND channel=?1 AND thread=?2 AND approval_id IS NULL", params![channel, thread])?;
     }
     enqueue(conn, channel, thread, action, sender)?;
     Ok(true)
@@ -142,10 +119,12 @@ pub fn sign_in_tool(
         return json!({"error":"GitHub sign-in takes no arguments."});
     }
     let mut conn = db.lock().expect("db lock");
-    let result = conn.transaction().and_then(|tx| {
-        start_sign_in(&tx, channel, thread, sender)?;
-        tx.commit()
-    });
+    let result = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .and_then(|tx| {
+            start_sign_in(&tx, channel, thread, sender)?;
+            tx.commit()
+        });
     match result {
         Ok(()) => {
             json!({"status":"queued","message":"The gateway handles the next step in this Slack thread."})
@@ -164,7 +143,7 @@ fn start_sign_in(
         return enqueue(conn, channel, thread, "connect", sender);
     }
     let waiting = conn.execute(
-        "INSERT OR IGNORE INTO github_username_requests(channel,thread,sender) VALUES (?1,?2,?3)",
+        "INSERT OR IGNORE INTO github_username_requests(agent_id,channel,thread,sender) VALUES (gateway_agent(),?1,?2,?3)",
         params![channel, thread, sender],
     )?;
     if waiting == 1 {
@@ -186,7 +165,7 @@ fn collect_username(
     text: &str,
 ) -> rusqlite::Result<bool> {
     let waiting: bool = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM github_username_requests WHERE channel=?1 AND thread=?2 AND approval_id IS NULL AND (sender IS NULL OR sender=?3))",
+        "SELECT EXISTS(SELECT 1 FROM github_username_requests WHERE agent_id=gateway_agent() AND channel=?1 AND thread=?2 AND approval_id IS NULL AND (sender IS NULL OR sender=?3))",
         params![channel, thread, sender],
         |r| r.get(0),
     )?;
@@ -195,7 +174,7 @@ fn collect_username(
     }
     if crate::model::github_username(tx).is_some() {
         tx.execute(
-            "DELETE FROM github_username_requests WHERE channel=?1 AND thread=?2",
+            "DELETE FROM github_username_requests WHERE agent_id=gateway_agent() AND channel=?1 AND thread=?2",
             params![channel, thread],
         )?;
         enqueue(tx, channel, thread, "connect", sender)?;
@@ -211,12 +190,12 @@ fn collect_username(
             &username,
         )?;
         tx.execute(
-            "UPDATE github_username_requests SET approval_id=?3,sender=?4 WHERE channel=?1 AND thread=?2",
+            "UPDATE github_username_requests SET approval_id=?3,sender=?4 WHERE agent_id=gateway_agent() AND channel=?1 AND thread=?2",
             params![channel, thread, approval["approval_id"].as_i64(), sender],
         )?;
     } else if text.eq_ignore_ascii_case("cancel") {
         tx.execute(
-            "DELETE FROM github_username_requests WHERE channel=?1 AND thread=?2",
+            "DELETE FROM github_username_requests WHERE agent_id=gateway_agent() AND channel=?1 AND thread=?2",
             params![channel, thread],
         )?;
         prompt(tx, channel, thread, "GitHub sign-in cancelled.")?;
@@ -238,13 +217,13 @@ pub fn finish_username_approval(
 ) -> rusqlite::Result<()> {
     if approved {
         conn.execute(
-            "INSERT INTO github_commands(channel,thread,action,sender)
-             SELECT channel,thread,'connect',sender FROM github_username_requests WHERE approval_id=?1",
+            "INSERT INTO github_commands(agent_id,channel,thread,action,sender)
+             SELECT gateway_agent(),channel,thread,'connect',sender FROM github_username_requests WHERE agent_id=gateway_agent() AND approval_id=?1",
             [id],
         )?;
     }
     conn.execute(
-        "DELETE FROM github_username_requests WHERE approval_id=?1",
+        "DELETE FROM github_username_requests WHERE agent_id=gateway_agent() AND approval_id=?1",
         [id],
     )?;
     Ok(())
@@ -252,7 +231,7 @@ pub fn finish_username_approval(
 
 fn prompt(conn: &Connection, channel: &str, thread: &str, text: &str) -> rusqlite::Result<()> {
     conn.execute(
-        "INSERT INTO outbox(channel,thread,text) VALUES (?1,?2,?3)",
+        "INSERT INTO outbox(agent_id,channel,thread,text) VALUES (gateway_agent(),?1,?2,?3)",
         params![channel, thread, text],
     )?;
     Ok(())
@@ -266,7 +245,7 @@ fn enqueue(
     sender: &str,
 ) -> rusqlite::Result<()> {
     conn.execute(
-        "INSERT INTO github_commands(channel,thread,action,sender) VALUES (?1,?2,?3,?4)",
+        "INSERT INTO github_commands(agent_id,channel,thread,action,sender) VALUES (gateway_agent(),?1,?2,?3,?4)",
         params![channel, thread, action, sender],
     )?;
     Ok(())
@@ -284,7 +263,7 @@ impl Reply {
 
     fn send_message(&self, db: &Db, text: &str, blocks: Option<Value>) -> rusqlite::Result<()> {
         db.lock().expect("db lock").execute(
-            "INSERT INTO outbox(channel,thread,text,blocks) VALUES (?1,?2,?3,?4)",
+            "INSERT INTO outbox(agent_id,channel,thread,text,blocks) VALUES (gateway_agent(),?1,?2,?3,?4)",
             params![
                 self.channel,
                 self.thread,
@@ -298,10 +277,10 @@ impl Reply {
 
 fn take_command(db: &Db) -> rusqlite::Result<Option<(Reply, String)>> {
     let mut conn = db.lock().expect("db lock");
-    let tx = conn.transaction()?;
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let row = tx
         .query_row(
-            "SELECT id,channel,thread,action FROM github_commands ORDER BY id LIMIT 1",
+            "SELECT id,channel,thread,action FROM github_commands WHERE agent_id=gateway_agent() ORDER BY id LIMIT 1",
             [],
             |r| {
                 Ok((

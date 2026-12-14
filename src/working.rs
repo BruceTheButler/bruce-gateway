@@ -5,27 +5,18 @@ use std::time::Duration;
 
 const METHOD: &str = "agents.sessions.setStatus";
 
-pub fn init(conn: &Connection) -> rusqlite::Result<()> {
-    conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS working_sessions(
-            channel TEXT NOT NULL, thread TEXT NOT NULL, confirmed INTEGER NOT NULL DEFAULT 0,
-            PRIMARY KEY(channel,thread)
-        );",
-    )
-}
-
 fn changes(conn: &Connection) -> rusqlite::Result<Vec<(String, String, bool)>> {
     let mut statement = conn.prepare(
         "WITH active AS (
-            SELECT channel,thread FROM inbox WHERE done=0 AND NOT EXISTS (SELECT 1 FROM inbox_shared WHERE id=inbox.id AND tagged=0)
-            UNION SELECT channel,thread FROM updates WHERE state IN ('queued','running','cancelling') AND NOT EXISTS (SELECT 1 FROM shared_updates WHERE id=updates.id AND tagged=0)
-            UNION SELECT channel,thread FROM outbox WHERE state IN ('pending','sending')
-            UNION SELECT channel,thread FROM config_approvals WHERE status IN ('authorized','pushing')
+            SELECT channel,thread FROM inbox WHERE agent_id=gateway_agent() AND done=0 AND NOT EXISTS (SELECT 1 FROM inbox_shared WHERE agent_id=inbox.agent_id AND id=inbox.id AND tagged=0)
+            UNION SELECT channel,thread FROM updates WHERE agent_id=gateway_agent() AND state IN ('queued','running','cancelling') AND NOT EXISTS (SELECT 1 FROM shared_updates WHERE id=updates.id AND tagged=0)
+            UNION SELECT channel,thread FROM outbox WHERE agent_id=gateway_agent() AND state IN ('pending','sending')
+            UNION SELECT channel,thread FROM config_approvals WHERE outbox_id IN (SELECT id FROM outbox WHERE agent_id=gateway_agent()) AND status IN ('authorized','pushing')
         )
         SELECT channel,thread,1 FROM active
-        EXCEPT SELECT channel,thread,1 FROM working_sessions WHERE confirmed=1
+        EXCEPT SELECT channel,thread,1 FROM working_sessions WHERE agent_id=gateway_agent() AND confirmed=1
         UNION ALL
-        SELECT channel,thread,0 FROM working_sessions
+        SELECT channel,thread,0 FROM working_sessions WHERE agent_id=gateway_agent()
         EXCEPT SELECT channel,thread,0 FROM active",
     )?;
     statement
@@ -45,27 +36,27 @@ pub fn stop(
         crate::log_slack_event("skipped", "unauthorised_stop_sender", Some(id), None);
         return Ok(());
     }
-    let tx = conn.transaction()?;
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     // Slack authorizes access to the channel. Only accept stops for sessions
     // this gateway is tracking, and process each delivery once.
     let inserted = tx.execute(
-        "INSERT OR IGNORE INTO inbox(id,channel,thread,text,done)
-         SELECT ?1,?2,?3,'',1 FROM working_sessions WHERE channel=?2 AND thread=?3",
+        "INSERT OR IGNORE INTO inbox(agent_id,id,channel,thread,text,done)
+         SELECT gateway_agent(),?1,?2,?3,'',1 FROM working_sessions WHERE agent_id=gateway_agent() AND channel=?2 AND thread=?3",
         params![id, channel, thread],
     )?;
     if inserted == 1 {
         let inbox = tx.execute(
-            "UPDATE inbox SET done=1 WHERE channel=?1 AND thread=?2 AND done=0",
+            "UPDATE inbox SET done=1 WHERE agent_id=gateway_agent() AND channel=?1 AND thread=?2 AND done=0",
             params![channel, thread],
         )?;
         let turns = tx.execute(
             "UPDATE updates SET state=CASE state WHEN 'running' THEN 'cancelling' ELSE 'cancelled' END
-             WHERE channel=?1 AND thread=?2 AND state IN ('queued','running','steering')",
+             WHERE agent_id=gateway_agent() AND channel=?1 AND thread=?2 AND state IN ('queued','running','steering')",
             params![channel, thread],
         )?;
         if inbox + turns > 0 {
             tx.execute(
-                "INSERT INTO outbox(channel,thread,text) VALUES (?1,?2,'Stopped the requested work.')",
+                "INSERT INTO outbox(agent_id,channel,thread,text) VALUES (gateway_agent(),?1,?2,'Stopped the requested work.')",
                 params![channel, thread],
             )?;
         }
@@ -94,7 +85,7 @@ pub async fn run(db: Db, token: String) -> Result<(), Box<dyn std::error::Error 
             if active {
                 // Record intent so a restart can clear an ambiguous Slack write.
                 db.lock().expect("db lock").execute(
-                    "INSERT OR IGNORE INTO working_sessions(channel,thread) VALUES (?1,?2)",
+                    "INSERT OR IGNORE INTO working_sessions(agent_id,channel,thread) VALUES (gateway_agent(),?1,?2)",
                     params![channel, thread],
                 )?;
             }
@@ -174,9 +165,9 @@ pub async fn run(db: Db, token: String) -> Result<(), Box<dyn std::error::Error 
                 eprintln!("{context} result=accepted");
             }
             let sql = if active {
-                "UPDATE working_sessions SET confirmed=1 WHERE channel=?1 AND thread=?2"
+                "UPDATE working_sessions SET confirmed=1 WHERE agent_id=gateway_agent() AND channel=?1 AND thread=?2"
             } else {
-                "DELETE FROM working_sessions WHERE channel=?1 AND thread=?2"
+                "DELETE FROM working_sessions WHERE agent_id=gateway_agent() AND channel=?1 AND thread=?2"
             };
             db.lock()
                 .expect("db lock")
@@ -195,9 +186,9 @@ mod tests {
         let db = Connection::open_in_memory().unwrap();
         crate::init(&db).unwrap();
         db.execute_batch(
-            "INSERT INTO inbox(id,channel,thread,text) VALUES ('event','D1','1.0','request');
-             INSERT INTO updates(channel,thread,request,state) VALUES
-                 ('D1','1.0','request','running'), ('C1','1.0','other request','queued');",
+            "INSERT INTO inbox(agent_id,id,channel,thread,text) VALUES (gateway_agent(),'event','D1','1.0','request');
+             INSERT INTO updates(agent_id,channel,thread,request,state) VALUES
+                 (gateway_agent(),'D1','1.0','request','running'), (gateway_agent(),'C1','1.0','other request','queued');",
         )
         .unwrap();
 
@@ -205,10 +196,10 @@ mod tests {
         let channel = ("C1".into(), "1.0".into(), true);
         assert_eq!(changes(&db).unwrap(), vec![channel.clone(), dm]);
         db.execute_batch(
-            "INSERT INTO working_sessions VALUES ('D1','1.0',1);
+            "INSERT INTO working_sessions(agent_id,channel,thread,confirmed) VALUES (gateway_agent(),'D1','1.0',1);
              UPDATE inbox SET done=1;
              UPDATE updates SET state='answered' WHERE channel='D1';
-             INSERT INTO outbox(channel,thread,text,state) VALUES ('D1','1.0','answer','sending');",
+             INSERT INTO outbox(agent_id,channel,thread,text,state) VALUES (gateway_agent(),'D1','1.0','answer','sending');",
         )
         .unwrap();
         assert_eq!(changes(&db).unwrap(), vec![channel.clone()]);

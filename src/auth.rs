@@ -1,16 +1,4 @@
 //! Resolve gateway-managed credentials for integration transports.
-pub fn init(db: &rusqlite::Connection) -> rusqlite::Result<()> {
-    db.execute_batch(
-        "CREATE TABLE IF NOT EXISTS integration_bearer_credentials (
-            provider TEXT NOT NULL, endpoint TEXT NOT NULL,
-            issuer TEXT NOT NULL, subject TEXT NOT NULL,
-            slack_team TEXT NOT NULL, slack_id TEXT NOT NULL,
-            token TEXT NOT NULL,
-            PRIMARY KEY (provider, endpoint, issuer, subject, slack_team, slack_id)
-        );",
-    )
-}
-
 pub fn linked_slack_id(
     db: &rusqlite::Connection,
     issuer: &str,

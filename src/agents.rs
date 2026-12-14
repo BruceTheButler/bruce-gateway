@@ -117,7 +117,6 @@ pub fn start(
         }
         let prepare = || -> io::Result<Command> {
             let state = directory(&agent.state_dir)?;
-            let db = state.join("gateway.sqlite");
             let app = token(&agent.slack.app_token_file)?;
             let bot = token(&agent.slack.bot_token_file)?;
             if [&agent.slack.team_id, &agent.slack.user_id]
@@ -128,9 +127,7 @@ pub fn start(
                     "Slack IDs must be nonempty without whitespace",
                 ));
             }
-            if db == main_db
-                || fs::symlink_metadata(&db).is_ok_and(|m| !m.is_file())
-                || !states.insert(state.clone())
+            if !states.insert(state.clone())
                 || !apps.insert(app.clone())
                 || !bots.insert(bot.clone())
             {
@@ -143,13 +140,12 @@ pub fn start(
                 .arg("--agent-worker")
                 .kill_on_drop(true)
                 .env("BRUCE_INTERNAL_AGENT_ID", &agent.id)
-                .env("BRUCE_INTERNAL_PRIMARY_DB", &main_db)
                 .env("SLACK_TEAM_ID", &agent.slack.team_id)
                 .env_remove("SLACK_USER_ID")
                 .env("BRUCE_INTERNAL_AGENT_SLACK_USER_ID", &agent.slack.user_id)
                 .env("SLACK_APP_TOKEN", app)
                 .env("SLACK_BOT_TOKEN", bot)
-                .env("BRUCE_DB", db)
+                .env("BRUCE_DB", &main_db)
                 .env("BRUCE_GITHUB_STATE_DIR", state)
                 .env_remove("BRUCE_AGENTS_CONFIG")
                 .env_remove("SLACK_SIGNING_SECRET");

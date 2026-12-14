@@ -44,14 +44,7 @@ const ADDITIONAL_INSTRUCTIONS: Setting = Setting {
 };
 
 pub fn additional_instructions(db: &crate::Db) -> rusqlite::Result<String> {
-    let stored = if let Some(path) = std::env::var_os("BRUCE_INTERNAL_PRIMARY_DB") {
-        let primary =
-            Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-        primary.busy_timeout(std::time::Duration::from_millis(750))?;
-        ADDITIONAL_INSTRUCTIONS.read(&primary)?
-    } else {
-        ADDITIONAL_INSTRUCTIONS.read(&db.lock().expect("db lock"))?
-    };
+    let stored = ADDITIONAL_INSTRUCTIONS.read(&db.lock().expect("db lock"))?;
     Ok(stored.unwrap_or_default())
 }
 
@@ -274,14 +267,51 @@ pub fn mcp_options(db: &Connection) -> Result<Value, &'static str> {
     }
 }
 
+// Global settings are administered by the primary gateway. The model has a
+// global default, with an optional override owned by a secondary agent.
+fn global_setting(key: &str) -> bool {
+    matches!(key, "web_settings" | "additional_instructions")
+}
+
+pub fn read_setting(db: &Connection, key: &str) -> rusqlite::Result<Option<String>> {
+    if !global_setting(key) && (key != MODEL.key || crate::agents::secondary()) {
+        let value = db
+            .query_row(
+                "SELECT value FROM agent_settings WHERE agent_id=?1 AND key=?2",
+                rusqlite::params![crate::agents::id(), key],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if key != MODEL.key || value.is_some() {
+            return Ok(value);
+        }
+    }
+    db.query_row("SELECT value FROM settings WHERE key=?1", [key], |row| {
+        row.get(0)
+    })
+    .optional()
+}
+
+pub fn write_setting(db: &Connection, key: &str, value: &str) -> rusqlite::Result<()> {
+    if global_setting(key) || (key == MODEL.key && !crate::agents::secondary()) {
+        db.execute(
+            "INSERT INTO settings(key,value) VALUES (?1,?2)
+             ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            rusqlite::params![key, value],
+        )?;
+    } else {
+        db.execute(
+            "INSERT INTO agent_settings(agent_id,key,value) VALUES (?1,?2,?3)
+             ON CONFLICT(agent_id,key) DO UPDATE SET value=excluded.value",
+            rusqlite::params![crate::agents::id(), key, value],
+        )?;
+    }
+    Ok(())
+}
+
 impl Setting {
     fn read(&self, db: &Connection) -> rusqlite::Result<Option<String>> {
-        db.query_row(
-            "SELECT value FROM settings WHERE key=?1",
-            [self.key],
-            |row| row.get(0),
-        )
-        .optional()
+        read_setting(db, self.key)
     }
 
     fn default(&self) -> Value {
@@ -337,9 +367,9 @@ pub fn config_call(
     let Ok(args) = serde_json::from_value::<ConfigArgs>(args.clone()) else {
         return json!({"error":"invalid configuration operation; use list, get with key, or propose with key and value"});
     };
-    let mut settings = SETTINGS.iter().filter(|setting| {
-        setting.key != ADDITIONAL_INSTRUCTIONS.key || !crate::agents::secondary()
-    });
+    let mut settings = SETTINGS
+        .iter()
+        .filter(|setting| !global_setting(setting.key) || !crate::agents::secondary());
     let (key, proposal) = match args {
         ConfigArgs::List {} => {
             return json!({"settings": settings.map(|setting| setting.metadata(available_models)).collect::<Vec<_>>()});

@@ -67,7 +67,7 @@ with tempfile.TemporaryDirectory() as tmp:
             with sqlite3.connect(db) as conn:
                 assert conn.execute("select count(*) from inbox").fetchone() == (0,)
                 if not restart:
-                    conn.execute("insert into outbox(channel,thread,text,state) values ('D1','1.0','fixture','sending')")
+                    conn.execute("insert into outbox(agent_id,channel,thread,text,state) values ('bruce','D1','1.0','fixture','sending')")
                 else:
                     assert conn.execute("select state from outbox").fetchone() == ("unknown",)
         finally:

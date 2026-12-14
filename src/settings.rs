@@ -78,24 +78,6 @@ pub fn encode(value: Value, _: &[String]) -> Result<String, &'static str> {
     Ok(value.to_string())
 }
 
-pub fn init(db: &Connection) -> rusqlite::Result<()> {
-    db.execute_batch(
-        "
-        CREATE TABLE IF NOT EXISTS settings_google_accounts(
-            issuer TEXT NOT NULL, subject TEXT NOT NULL, email TEXT NOT NULL,
-            PRIMARY KEY (issuer, subject));
-        CREATE TABLE IF NOT EXISTS settings_people(
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            issuer TEXT NOT NULL, google_email TEXT NOT NULL, google_subject TEXT,
-            slack_team TEXT NOT NULL, slack_username TEXT NOT NULL, slack_id TEXT,
-            UNIQUE(issuer, google_email), UNIQUE(issuer, google_subject),
-            UNIQUE(slack_team, slack_id));
-        CREATE UNIQUE INDEX IF NOT EXISTS settings_pending_slack
-            ON settings_people(slack_team, slack_username) WHERE slack_id IS NULL;
-    ",
-    )
-}
-
 #[derive(Deserialize)]
 struct Claims {
     iss: String,
@@ -422,7 +404,7 @@ fn reconcile_slack(
 }
 
 fn record_login(db: &mut Connection, claims: &Claims) -> rusqlite::Result<()> {
-    let tx = db.transaction()?;
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     tx.execute(
         "INSERT INTO settings_google_accounts VALUES (?1,?2,?3)
         ON CONFLICT(issuer,subject) DO UPDATE SET email=excluded.email",
@@ -723,7 +705,7 @@ mod tests {
     #[test]
     fn pending_links_bind_once_to_verified_subject_and_workspace_member() {
         let mut db = Connection::open_in_memory().unwrap();
-        init(&db).unwrap();
+        crate::init(&db).unwrap();
         db.execute(
             "INSERT INTO settings_people (issuer,google_email,slack_team,slack_username)
             VALUES ('issuer','person@example.com','T1','member')",
@@ -763,8 +745,7 @@ mod tests {
     #[tokio::test]
     async fn settings_requires_a_valid_cloudflare_signature() {
         let db = Connection::open_in_memory().unwrap();
-        db.execute_batch("CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
-            .unwrap();
+        crate::init(&db).unwrap();
         db.execute(
             "INSERT INTO settings VALUES ('web_settings', ?1)",
             [json!({
@@ -817,10 +798,8 @@ mod tests {
         let endpoint = "http://127.0.0.1:1/fixture";
         {
             let db = web.app.db.lock().unwrap();
-            init(&db).unwrap();
-            crate::auth::init(&db).unwrap();
             db.execute(
-                "INSERT INTO settings VALUES ('mcp_servers', ?1)",
+                "INSERT INTO agent_settings VALUES (gateway_agent(),'mcp_servers', ?1)",
                 [json!({"fixture":{"url":endpoint,"linked_token":true,"executable":"fixture","bearer":{"token_env":"FIXTURE_TOKEN"}}}).to_string()],
             )
             .unwrap();
@@ -829,7 +808,7 @@ mod tests {
         {
             let db = web.app.db.lock().unwrap();
             db.execute(
-                "INSERT INTO settings VALUES ('http_connections', ?1)",
+                "INSERT INTO agent_settings VALUES (gateway_agent(),'http_connections', ?1)",
                 [json!({"reports":{"origin":http_origin,
                     "routes":[{"method":"GET","path":"/reports"}],
                     "accounts":{(crate::agents::id()):"reports"},

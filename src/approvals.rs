@@ -1,39 +1,17 @@
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 
-pub fn init(db: &Connection) -> rusqlite::Result<()> {
-    db.execute_batch(
-        "CREATE TABLE IF NOT EXISTS config_approvals(
-      id INTEGER PRIMARY KEY, outbox_id INTEGER NOT NULL UNIQUE REFERENCES outbox(id),
-      channel TEXT NOT NULL, thread TEXT NOT NULL, previous TEXT NOT NULL, proposed TEXT NOT NULL,
-      status TEXT NOT NULL DEFAULT 'pending', setting_key TEXT NOT NULL DEFAULT 'model', label TEXT NOT NULL DEFAULT 'default model');",
-    )?;
-    let mut schema = db.prepare("PRAGMA table_info(config_approvals)")?;
-    let columns = schema
-        .query_map([], |r| r.get::<_, String>(1))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    if !columns.iter().any(|x| x == "setting_key") {
-        db.execute(
-            "ALTER TABLE config_approvals ADD COLUMN setting_key TEXT NOT NULL DEFAULT 'model'",
-            [],
-        )?;
-    }
-    if !columns.iter().any(|x| x == "label") {
-        db.execute(
-            "ALTER TABLE config_approvals ADD COLUMN label TEXT NOT NULL DEFAULT 'default model'",
-            [],
-        )?;
-    }
+pub fn recover(db: &Connection) -> rusqlite::Result<()> {
     db.execute(
-        "UPDATE config_approvals SET status='unknown' WHERE status='pushing'",
+        "UPDATE config_approvals SET status='unknown' WHERE status='pushing' AND outbox_id IN (SELECT id FROM outbox WHERE agent_id=gateway_agent())",
         [],
     )?;
     db.execute(
-        "UPDATE config_approvals SET status='stale' WHERE setting_key='$deploy' AND status IN ('pending','authorized')",
+        "UPDATE config_approvals SET status='stale' WHERE setting_key='$deploy' AND status IN ('pending','authorized') AND outbox_id IN (SELECT id FROM outbox WHERE agent_id=gateway_agent())",
         [],
     )?;
     db.execute(
-        "UPDATE config_approvals SET status='stale' WHERE setting_key=?1 AND status='pending'",
+        "UPDATE config_approvals SET status='stale' WHERE setting_key=?1 AND status='pending' AND outbox_id IN (SELECT id FROM outbox WHERE agent_id=gateway_agent())",
         [MCP_CALL],
     )?;
     Ok(())
@@ -50,7 +28,7 @@ pub fn propose_config(
     previous: &str,
     proposed: &str,
 ) -> rusqlite::Result<Value> {
-    let tx = db.transaction()?;
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let result = queue_config(&tx, origin, key, label, previous, proposed)?;
     tx.commit()?;
     Ok(result)
@@ -69,7 +47,7 @@ pub fn queue_config(
         return Ok(json!({"key":key,"value":previous,"status":"unchanged"}));
     }
     tx.execute(
-        "INSERT INTO outbox(channel,thread,text) VALUES (?1,?2,?3)",
+        "INSERT INTO outbox(agent_id,channel,thread,text) VALUES (gateway_agent(),?1,?2,?3)",
         params![
             channel,
             thread,
@@ -140,9 +118,9 @@ pub fn handle(app: &crate::App, payload: Value) -> rusqlite::Result<()> {
     if !crate::model::slack_sender_allowed(&db, user, &app.user)? {
         return Ok(());
     }
-    let tx = db.transaction()?;
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let row = tx.query_row(
-        "SELECT a.channel,a.thread,a.previous,a.proposed,o.receipt,a.setting_key,a.label FROM config_approvals a JOIN outbox o ON o.id=a.outbox_id WHERE a.id=?1 AND a.status='pending'",
+        "SELECT a.channel,a.thread,a.previous,a.proposed,o.receipt,a.setting_key,a.label FROM config_approvals a JOIN outbox o ON o.id=a.outbox_id WHERE o.agent_id=gateway_agent() AND a.id=?1 AND a.status='pending'",
         [id], |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,Option<String>>(4)?,r.get::<_,String>(5)?,r.get::<_,String>(6)?))
     ).optional()?;
     let Some((channel, thread, previous, proposed, receipt, key, label)) = row else {
@@ -180,11 +158,7 @@ pub fn handle(app: &crate::App, payload: Value) -> rusqlite::Result<()> {
             format!("Approved push of {proposed}. Waiting for the Git worker."),
         )
     } else {
-        let current: Option<String> = tx
-            .query_row("SELECT value FROM settings WHERE key=?1", [&key], |r| {
-                r.get(0)
-            })
-            .optional()?;
+        let current = crate::model::read_setting(&tx, &key)?;
         let current = current
             .as_deref()
             .or_else(|| crate::model::default_raw(&key));
@@ -194,10 +168,7 @@ pub fn handle(app: &crate::App, payload: Value) -> rusqlite::Result<()> {
                 format!("Approval {id} was not applied: {label} changed since it was requested."),
             )
         } else {
-            tx.execute(
-                "INSERT OR REPLACE INTO settings(key,value) VALUES (?1,?2)",
-                params![key, proposed],
-            )?;
+            crate::model::write_setting(&tx, &key, &proposed)?;
             (
                 "approved",
                 format!("Approved. The {label} is now {proposed}."),
@@ -228,8 +199,8 @@ pub fn resolve(
         params![status, id],
     )?;
     tx.execute(
-        "INSERT INTO outbox(channel,thread,text,progress_post)
-         SELECT a.channel,a.thread,?1 || char(10) || char(10) ||
+        "INSERT INTO outbox(agent_id,channel,thread,text,progress_post)
+         SELECT gateway_agent(),a.channel,a.thread,?1 || char(10) || char(10) ||
              CASE WHEN o.text LIKE 'Approval requested: %' THEN substr(o.text,21) ELSE o.text END,
              a.outbox_id
          FROM config_approvals a JOIN outbox o ON o.id=a.outbox_id WHERE a.id=?2",
@@ -249,7 +220,7 @@ impl Drop for PendingMcpCall<'_> {
     fn drop(&mut self) {
         let result = (|| {
             let mut db = self.db.lock().expect("db lock");
-            let tx = db.transaction()?;
+            let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             let pending = tx.query_row(
                 "SELECT status='pending' FROM config_approvals WHERE id=?1",
                 [self.id],
@@ -283,9 +254,9 @@ pub async fn approve_mcp_call(
     }
     let queue = || {
         let mut db = db.lock().expect("db lock");
-        let tx = db.transaction()?;
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         tx.execute(
-            "INSERT INTO outbox(channel,thread,text) VALUES (?1,?2,?3)",
+            "INSERT INTO outbox(agent_id,channel,thread,text) VALUES (gateway_agent(),?1,?2,?3)",
             params![channel, thread, text],
         )?;
         let outbox = tx.last_insert_rowid();
@@ -347,9 +318,9 @@ pub async fn run_pushes(db: crate::Db) -> Result<(), Box<dyn std::error::Error +
     loop {
         let job = {
             let mut c = db.lock().expect("db lock");
-            let tx = c.transaction()?;
+            let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             let row = tx.query_row(
-                "SELECT id,channel,thread,proposed,previous FROM config_approvals WHERE setting_key=?1 AND status='authorized' ORDER BY id LIMIT 1",
+                "SELECT id,channel,thread,proposed,previous FROM config_approvals WHERE outbox_id IN (SELECT id FROM outbox WHERE agent_id=gateway_agent()) AND setting_key=?1 AND status='authorized' ORDER BY id LIMIT 1",
                 [GIT_PUSH], |r| Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?))
             ).optional()?;
             if let Some((id, ..)) = &row {
@@ -380,13 +351,13 @@ pub async fn run_pushes(db: crate::Db) -> Result<(), Box<dyn std::error::Error +
                 Err(error) => ("unsuccessful", format!("Git push for {commit}: {error}")),
             };
             let mut c = db.lock().expect("db lock");
-            let tx = c.transaction()?;
+            let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             tx.execute(
                 "UPDATE config_approvals SET status=?1 WHERE id=?2",
                 params![status, id],
             )?;
             tx.execute(
-                "INSERT INTO outbox(channel,thread,text) VALUES (?1,?2,?3)",
+                "INSERT INTO outbox(agent_id,channel,thread,text) VALUES (gateway_agent(),?1,?2,?3)",
                 params![channel, thread, text],
             )?;
             tx.commit()?;
@@ -512,7 +483,7 @@ mod tests {
             db.execute("UPDATE outbox SET receipt='2.0'", []).unwrap();
             crate::init(&db).unwrap();
             db.execute(
-                "INSERT INTO settings VALUES (?1, ?2)",
+                "INSERT INTO agent_settings VALUES (gateway_agent(),?1,?2)",
                 ["slack_allowed_users", r#"["U3"]"#],
             )
             .unwrap();

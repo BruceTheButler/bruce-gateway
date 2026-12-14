@@ -460,7 +460,7 @@ mod tests {
             "direct":{"remote":"https://example.org/direct.git","branch":"main","require_push_approval":false}
         }), &[]).unwrap();
         db.execute(
-            "INSERT INTO settings VALUES ('git_repositories', ?1)",
+            "INSERT INTO agent_settings VALUES (gateway_agent(),'git_repositories', ?1)",
             [&raw],
         )
         .unwrap();

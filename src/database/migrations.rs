@@ -1,0 +1,152 @@
+use rusqlite::Connection;
+
+// Append new migrations. The position in this list is the SQLite schema version.
+pub(super) const ALL: &[super::Migration] = &[version_001];
+
+fn version_001(db: &Connection) -> rusqlite::Result<()> {
+    // Adopt databases created by the unversioned agent-scope migration.
+    let already_scoped: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('updates') WHERE name='agent_id')",
+        [],
+        |row| row.get(0),
+    )?;
+    if already_scoped {
+        return Ok(());
+    }
+    legacy_schema(db)?;
+    db.execute_batch(include_str!("001-agent-scope.sql"))
+}
+
+pub(super) fn legacy_schema(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch("CREATE TABLE IF NOT EXISTS inbox(id TEXT PRIMARY KEY, channel TEXT NOT NULL, thread TEXT NOT NULL, text TEXT NOT NULL, done INTEGER NOT NULL DEFAULT 0);
+    CREATE TABLE IF NOT EXISTS inbox_senders(id TEXT PRIMARY KEY REFERENCES inbox(id), sender TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS inbox_shared(id TEXT PRIMARY KEY REFERENCES inbox(id), tagged INTEGER NOT NULL);
+    CREATE TABLE IF NOT EXISTS outbox(id INTEGER PRIMARY KEY, channel TEXT NOT NULL, thread TEXT NOT NULL, text TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'pending', receipt TEXT);
+")?;
+    for (column, sql_type) in [
+        ("update_ts", "TEXT"),
+        ("blocks", "TEXT"),
+        ("text_format", "TEXT"),
+        ("progress_post", "INTEGER"),
+    ] {
+        let exists: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('outbox') WHERE name=?1)",
+            [column],
+            |r| r.get(0),
+        )?;
+        if !exists {
+            conn.execute(
+                &format!("ALTER TABLE outbox ADD COLUMN {column} {sql_type}"),
+                [],
+            )?;
+        }
+    }
+    legacy_working(conn)?;
+    legacy_approvals(conn)?;
+    legacy_github(conn)?;
+    legacy_turns(conn)?;
+    legacy_settings(conn)?;
+    legacy_auth(conn)
+}
+
+fn legacy_working(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS working_sessions(
+            channel TEXT NOT NULL, thread TEXT NOT NULL, confirmed INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY(channel,thread)
+        );",
+    )
+}
+
+fn legacy_approvals(db: &Connection) -> rusqlite::Result<()> {
+    db.execute_batch(
+        "CREATE TABLE IF NOT EXISTS config_approvals(
+      id INTEGER PRIMARY KEY, outbox_id INTEGER NOT NULL UNIQUE REFERENCES outbox(id),
+      channel TEXT NOT NULL, thread TEXT NOT NULL, previous TEXT NOT NULL, proposed TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'pending', setting_key TEXT NOT NULL DEFAULT 'model', label TEXT NOT NULL DEFAULT 'default model');",
+    )?;
+    let mut schema = db.prepare("PRAGMA table_info(config_approvals)")?;
+    let columns = schema
+        .query_map([], |r| r.get::<_, String>(1))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    if !columns.iter().any(|x| x == "setting_key") {
+        db.execute(
+            "ALTER TABLE config_approvals ADD COLUMN setting_key TEXT NOT NULL DEFAULT 'model'",
+            [],
+        )?;
+    }
+    if !columns.iter().any(|x| x == "label") {
+        db.execute(
+            "ALTER TABLE config_approvals ADD COLUMN label TEXT NOT NULL DEFAULT 'default model'",
+            [],
+        )?;
+    }
+    Ok(())
+}
+
+fn legacy_github(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS github_commands(
+        id INTEGER PRIMARY KEY, channel TEXT NOT NULL, thread TEXT NOT NULL, action TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS github_username_requests(
+        channel TEXT NOT NULL, thread TEXT NOT NULL, approval_id INTEGER UNIQUE,
+        PRIMARY KEY(channel, thread)
+    )",
+    )?;
+    for table in ["github_commands", "github_username_requests"] {
+        let exists: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name='sender')",
+            [table],
+            |row| row.get(0),
+        )?;
+        if !exists {
+            conn.execute(&format!("ALTER TABLE {table} ADD COLUMN sender TEXT"), [])?;
+        }
+    }
+    Ok(())
+}
+
+fn legacy_turns(c: &Connection) -> rusqlite::Result<()> {
+    c.execute_batch("CREATE TABLE IF NOT EXISTS updates(id INTEGER PRIMARY KEY AUTOINCREMENT, channel TEXT NOT NULL, thread TEXT NOT NULL, request TEXT NOT NULL, state TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS shared_updates(id INTEGER PRIMARY KEY REFERENCES updates(id), tagged INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS update_senders(id INTEGER PRIMARY KEY REFERENCES updates(id), sender TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS turn_steers(id INTEGER PRIMARY KEY REFERENCES updates(id), turn_id INTEGER NOT NULL REFERENCES updates(id));
+CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS codex_threads(channel TEXT NOT NULL, thread TEXT NOT NULL, native_id TEXT NOT NULL, tool_catalog TEXT NOT NULL, PRIMARY KEY(channel,thread));
+CREATE TABLE IF NOT EXISTS codex_checkpoints(id INTEGER PRIMARY KEY REFERENCES updates(id), evidence TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS turn_replies(id INTEGER PRIMARY KEY, answer TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS approval_updates(id INTEGER PRIMARY KEY REFERENCES updates(id));
+CREATE TABLE IF NOT EXISTS resumed_updates(id INTEGER PRIMARY KEY REFERENCES updates(id));
+")
+}
+
+fn legacy_settings(db: &Connection) -> rusqlite::Result<()> {
+    db.execute_batch(
+        "
+        CREATE TABLE IF NOT EXISTS settings_google_accounts(
+            issuer TEXT NOT NULL, subject TEXT NOT NULL, email TEXT NOT NULL,
+            PRIMARY KEY (issuer, subject));
+        CREATE TABLE IF NOT EXISTS settings_people(
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            issuer TEXT NOT NULL, google_email TEXT NOT NULL, google_subject TEXT,
+            slack_team TEXT NOT NULL, slack_username TEXT NOT NULL, slack_id TEXT,
+            UNIQUE(issuer, google_email), UNIQUE(issuer, google_subject),
+            UNIQUE(slack_team, slack_id));
+        CREATE UNIQUE INDEX IF NOT EXISTS settings_pending_slack
+            ON settings_people(slack_team, slack_username) WHERE slack_id IS NULL;
+    ",
+    )
+}
+
+fn legacy_auth(db: &Connection) -> rusqlite::Result<()> {
+    db.execute_batch(
+        "CREATE TABLE IF NOT EXISTS integration_bearer_credentials (
+            provider TEXT NOT NULL, endpoint TEXT NOT NULL,
+            issuer TEXT NOT NULL, subject TEXT NOT NULL,
+            slack_team TEXT NOT NULL, slack_id TEXT NOT NULL,
+            token TEXT NOT NULL,
+            PRIMARY KEY (provider, endpoint, issuer, subject, slack_team, slack_id)
+        );",
+    )
+}

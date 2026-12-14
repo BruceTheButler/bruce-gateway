@@ -1,0 +1,61 @@
+# Gateway data ownership
+
+The gateway and its agent workers open the same SQLite file at `BRUCE_DB`.
+The primary gateway owns schema migration and assigns legacy operational rows
+and scoped settings to its configured agent ID. This migration covers a
+deployment with one existing agent. Secondary SQLite files are outside its
+scope. Keep a consistent pre-upgrade database backup if rollback to a binary
+with the old schema is required.
+
+## Schema migrations
+
+The primary applies migrations before starting workers. SQLite's
+`PRAGMA user_version` records the latest committed version. Each migration
+and its version update commit in the same transaction, so a failure leaves
+that step pending. A gateway refuses to start against a newer schema.
+
+Append future steps to `src/database/migrations.rs` in version order and keep
+the earlier steps unchanged. Version 1 handles fresh databases, upgrades
+the original single-agent schema, and adopts databases already converted by
+the unversioned agent-scoping migration.
+
+## SQLite records
+
+| Record | Scope | Current handling |
+| --- | --- | --- |
+| Inbox, sender and shared-channel metadata | Always agent-specific | Scoped by agent and Slack event ID. An event delivered to two bots is recorded independently. |
+| Turns and history | Always agent-specific | `updates.agent_id` scopes queue claims, recovery, steering and history. Sender, tagged state, steers, checkpoints, replies, approval and recovery markers inherit ownership from their turn IDs. |
+| Outgoing messages and delivery state | Always agent-specific | Each outbox row belongs to the agent that will send it. Delivery receipts and progress edits follow the original message. |
+| Approval records | Always agent-specific | Config changes, MCP calls and Git pushes inherit ownership from their outbox rows. Workers recover and act on their own approvals. |
+| Working indicators and stop requests | Always agent-specific | Scoped by agent and Slack conversation. |
+| Codex thread mappings | Always agent-specific | Scoped by agent, channel and thread. |
+| GitHub sign-in commands and username collection | Always agent-specific | Commands and requests belong to the agent collecting the login. |
+| Settings Access configuration and shared instructions | Always global | Shared configuration, administered through the primary gateway. |
+| Model | Global default with agent override | Primary sets the deployment default. A secondary can set its own model through the existing configuration flow. |
+| Slack member allowlist and API denials | Always agent-specific | Membership and method policy follow each bot and its audience. |
+| Sandbox configuration | Always agent-specific | Image, network and bind mounts follow the runtime agent. |
+| MCP registrations and tool policies | Always agent-specific in this migration | Each agent retains its own connector and tool exposure. Credential availability is a separate decision. |
+| Authenticated HTTP registrations | Always agent-specific in this migration | Each agent retains its configuration and existing account mapping checks. |
+| Git repository registrations and GitHub login name | Always agent-specific | Repository and sign-in policies remain with the agent that uses them. |
+| Verified browser identities and Slack identity links | Always global | These describe people and Slack workspace memberships. A link does not confer access to an agent. |
+| Existing Settings integration tokens | Person and connector specific today | Retain existing issuer, subject, Slack workspace/user and connector endpoint checks. Credential-to-agent bindings are follow-up work. |
+
+## Persistent data outside SQLite
+
+- **Agent-specific** GitHub OAuth credentials obtained through the GitHub sign-in
+  flow, workspace files, sandbox container and mounted state, private Git
+  checkouts, connector caches and provider-specific session or cookie state.
+  File-backed connector auth follows its existing deployment bindings.
+- **Deployment-wide** gateway configuration and Slack app bootstrap files. Each
+  bot's Slack app and signing material belongs to its own bot or ingress.
+  The configured shared Codex home carries the ChatGPT login and Codex runtime
+  files. The gateway scopes access to native conversations through its own
+  agent-specific thread mappings. Log storage is deployment-wide and may
+  contain agent-specific operational diagnostics.
+- **Credential access by user choice** is the follow-up category for integration
+  accounts. A credential should be assignable to an explicit set of agents.
+  Different agents can use different credentials for the same service. The
+  browser identity authorises administration and the runtime agent identifies
+  the consumer. The credential format and how agents are selected are
+  independent of the service. The database migration leaves credential formats,
+  grant semantics and file-backed integrations in place for that follow-up.

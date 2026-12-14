@@ -22,6 +22,7 @@ mod auth;
 mod authenticated_http;
 mod behavior;
 mod codex;
+mod database;
 mod diagnostics;
 mod executor;
 mod github;
@@ -104,40 +105,21 @@ fn verify(secret: &str, timestamp: &str, signature: &str, body: &[u8], now: u64)
 }
 
 fn init(conn: &Connection) -> rusqlite::Result<()> {
-    conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;
-    CREATE TABLE IF NOT EXISTS inbox(id TEXT PRIMARY KEY, channel TEXT NOT NULL, thread TEXT NOT NULL, text TEXT NOT NULL, done INTEGER NOT NULL DEFAULT 0);
-    CREATE TABLE IF NOT EXISTS inbox_senders(id TEXT PRIMARY KEY REFERENCES inbox(id), sender TEXT NOT NULL);
-    CREATE TABLE IF NOT EXISTS inbox_shared(id TEXT PRIMARY KEY REFERENCES inbox(id), tagged INTEGER NOT NULL);
-    CREATE TABLE IF NOT EXISTS outbox(id INTEGER PRIMARY KEY, channel TEXT NOT NULL, thread TEXT NOT NULL, text TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'pending', receipt TEXT);
-    UPDATE outbox SET state='unknown' WHERE state='sending';")?;
-    for (column, sql_type) in [
-        ("update_ts", "TEXT"),
-        ("blocks", "TEXT"),
-        ("text_format", "TEXT"),
-        ("progress_post", "INTEGER"),
-    ] {
-        let exists: bool = conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('outbox') WHERE name=?1)",
-            [column],
-            |r| r.get(0),
-        )?;
-        if !exists {
-            conn.execute(
-                &format!("ALTER TABLE outbox ADD COLUMN {column} {sql_type}"),
-                [],
-            )?;
-        }
-    }
-    conn.execute(
-        "UPDATE outbox SET state='pending' WHERE state='unknown' AND update_ts IS NOT NULL",
-        [],
+    database::configure(conn, &agents::id())?;
+    conn.execute_batch("PRAGMA journal_mode=WAL;")?;
+    database::migrate(conn)?;
+    recover(conn)
+}
+
+fn recover(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(
+        "UPDATE outbox SET state=CASE WHEN update_ts IS NULL THEN 'unknown' ELSE 'pending' END
+         WHERE agent_id=gateway_agent() AND state='sending';
+         UPDATE outbox SET state='pending' WHERE agent_id=gateway_agent()
+            AND state='unknown' AND update_ts IS NOT NULL;",
     )?;
-    working::init(conn)?;
-    approvals::init(conn)?;
-    github::init(conn)?;
-    turns::init(conn)?;
-    settings::init(conn)?;
-    auth::init(conn)
+    approvals::recover(conn)?;
+    turns::recover(conn)
 }
 
 fn log_slack_event(outcome: &str, reason: &str, id: Option<&str>, ts: Option<&str>) {
@@ -231,19 +213,19 @@ fn enqueue(app: &App, msg: Envelope) -> rusqlite::Result<()> {
     if !model::slack_sender_allowed(&conn, user, &app.user)? {
         return skip("unauthorised_sender");
     }
-    let tx = conn.transaction()?;
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let inserted = tx.execute(
-        "INSERT OR IGNORE INTO inbox(id,channel,thread,text) VALUES (?1,?2,?3,?4)",
+        "INSERT OR IGNORE INTO inbox(agent_id,id,channel,thread,text) VALUES (gateway_agent(),?1,?2,?3,?4)",
         params![id, channel, thread, text],
     )?;
     if inserted == 1 {
         tx.execute(
-            "INSERT INTO inbox_senders(id,sender) VALUES (?1,?2)",
+            "INSERT INTO inbox_senders(agent_id,id,sender) VALUES (gateway_agent(),?1,?2)",
             params![id, user],
         )?;
         if is_channel {
             tx.execute(
-                "INSERT INTO inbox_shared(id,tagged) VALUES (?1,?2)",
+                "INSERT INTO inbox_shared(agent_id,id,tagged) VALUES (gateway_agent(),?1,?2)",
                 params![id, app.identity.tagged(text, e.blocks.as_ref())],
             )?;
         }
@@ -260,10 +242,10 @@ fn enqueue(app: &App, msg: Envelope) -> rusqlite::Result<()> {
 
 type Job = (String, String, String, String, Option<String>, Option<bool>);
 fn process(conn: &mut Connection, bootstrap_user: &str) -> rusqlite::Result<bool> {
-    let tx = conn.transaction()?;
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let job: Option<Job> = tx
         .query_row(
-            "SELECT i.id,i.channel,i.thread,i.text,s.sender,g.tagged FROM inbox i LEFT JOIN inbox_senders s USING(id) LEFT JOIN inbox_shared g USING(id) WHERE i.done=0 ORDER BY i.rowid LIMIT 1",
+            "SELECT i.id,i.channel,i.thread,i.text,s.sender,g.tagged FROM inbox i LEFT JOIN inbox_senders s USING(agent_id,id) LEFT JOIN inbox_shared g USING(agent_id,id) WHERE i.agent_id=gateway_agent() AND i.done=0 ORDER BY i.rowid LIMIT 1",
             [],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
         )
@@ -290,11 +272,14 @@ fn process(conn: &mut Connection, bootstrap_user: &str) -> rusqlite::Result<bool
     };
     if !answer.is_empty() {
         tx.execute(
-            "INSERT INTO outbox(channel,thread,text) VALUES (?1,?2,?3)",
+            "INSERT INTO outbox(agent_id,channel,thread,text) VALUES (gateway_agent(),?1,?2,?3)",
             params![channel, thread, answer],
         )?;
     }
-    tx.execute("UPDATE inbox SET done=1 WHERE id=?1", [id])?;
+    tx.execute(
+        "UPDATE inbox SET done=1 WHERE agent_id=gateway_agent() AND id=?1",
+        [id],
+    )?;
     tx.commit()?;
     Ok(true)
 }
@@ -310,11 +295,11 @@ type OutboxMessage = (
 );
 
 fn claim(conn: &mut Connection) -> rusqlite::Result<Option<OutboxMessage>> {
-    let tx = conn.transaction()?;
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     // A write with an uncertain outcome must never cause a second progress post.
     tx.execute(
         "UPDATE outbox SET state='failed'
-         WHERE state='pending' AND progress_post IN (
+         WHERE agent_id=gateway_agent() AND state='pending' AND progress_post IN (
              SELECT id FROM outbox WHERE state IN ('failed','unknown') AND receipt IS NULL
          )",
         [],
@@ -324,7 +309,7 @@ fn claim(conn: &mut Connection) -> rusqlite::Result<Option<OutboxMessage>> {
             "SELECT message.id,message.channel,message.thread,message.text,
                     COALESCE(message.update_ts, original.receipt),message.blocks,message.text_format
              FROM outbox AS message LEFT JOIN outbox AS original ON original.id=message.progress_post
-             WHERE message.state='pending'
+             WHERE message.agent_id=gateway_agent() AND message.state='pending'
                  AND (message.progress_post IS NULL OR original.receipt IS NOT NULL)
              ORDER BY message.id LIMIT 1",
             [],
@@ -516,8 +501,28 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let bind = std::env::var("BRUCE_BIND").unwrap_or_else(|_| "127.0.0.1:8080".into());
     let path = env("BRUCE_DB")?;
     let conn = Connection::open(&path)?;
-    conn.busy_timeout(Duration::from_millis(750))?;
-    init(&conn)?;
+    conn.busy_timeout(Duration::from_secs(5))?;
+    let setup = if secondary {
+        database::configure(&conn, &agents::id()).and_then(|()| recover(&conn))
+    } else {
+        init(&conn)
+    };
+    setup.inspect_err(|error| {
+        let reason = if let rusqlite::Error::SqliteFailure(failure, _) = error {
+            format!("sqlite_code_{}", failure.extended_code)
+        } else {
+            "database_setup_failed".to_owned()
+        };
+        diagnostics::event(
+            "database",
+            if secondary {
+                "worker_recovery"
+            } else {
+                "primary_setup"
+            },
+            &reason,
+        );
+    })?;
     let db = Arc::new(Mutex::new(conn));
     let identity = behavior::SlackIdentity::resolve(&slack_endpoint()?, &token, &workspace).await;
     let slack_api = slack_api::SlackApi::new(slack_endpoint()?, token.clone())?;

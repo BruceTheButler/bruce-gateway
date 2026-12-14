@@ -267,7 +267,7 @@ time.sleep(30)
             assert connections.get(timeout=8)
             if launch == "initial":
                 with sqlite3.connect(db) as conn:
-                    conn.execute("INSERT INTO settings(key,value) VALUES ('slack_allowed_users', ?)",
+                    conn.execute("INSERT INTO agent_settings(agent_id,key,value) VALUES ('bruce','slack_allowed_users', ?)",
                                  (json.dumps(["U2"]),))
                 f = frame("a", "C1", "channel", "1.0", "<@U98> Tagged public post")
                 send(f)
@@ -561,7 +561,7 @@ time.sleep(30)
                 ], invocations
                 sandbox_state = docker_log.with_name("bruce-sandbox.json")
                 with sqlite3.connect(db) as conn:
-                    raw, = conn.execute("SELECT value FROM settings WHERE key='sandbox'").fetchone()
+                    raw, = conn.execute("SELECT value FROM agent_settings WHERE agent_id='bruce' AND key='sandbox'").fetchone()
                 workspace, proxy = json.loads(raw)["mounts"]
                 alternate = gateway_cwd / "host-workspaces/bruce/alternate"
                 assert not alternate.exists()
@@ -597,7 +597,7 @@ time.sleep(30)
                         config = {"mounts": config}
                     with sqlite3.connect(db) as conn:
                         conn.execute(
-                            "UPDATE settings SET value=? WHERE key='sandbox'", (json.dumps(config),)
+                            "UPDATE agent_settings SET value=? WHERE agent_id='bruce' AND key='sandbox'", (json.dumps(config),)
                         )
 
                     ts = f"30.{index}"
@@ -651,7 +651,7 @@ time.sleep(30)
     }
     config.write_text(json.dumps({"agents": [agent]}))
     env.pop("BRUCE_TEST_CODEX_HOME")
-    env.update(CODEX_HOME=str(codex_home), BRUCE_AGENT_ID="primary",
+    env.update(CODEX_HOME=str(codex_home), BRUCE_AGENT_ID="bruce",
                BRUCE_AGENTS_CONFIG=str(config), BRUCE_SANDBOX_IMAGE="fixture-sandbox:deployment")
     with sqlite3.connect(db) as conn:
         conn.execute("INSERT INTO settings VALUES (?, ?)",
@@ -680,9 +680,10 @@ time.sleep(30)
         assert (reply["channel"], reply["thread_ts"], reply["text"]) == (
             "D2", "20.0", "Bruce 2.0 is running.",
         )
-        with sqlite3.connect(agent_state / "gateway.sqlite") as conn:
-            assert conn.execute("SELECT id FROM inbox").fetchall() == [("shared-id",)]
-            assert conn.execute("SELECT value FROM settings WHERE key='model'").fetchone() is None
+        with sqlite3.connect(db) as conn:
+            assert conn.execute("SELECT agent_id FROM inbox WHERE id='shared-id' ORDER BY agent_id").fetchall() == [("bruce",), ("secondary",)]
+            assert not (agent_state / "gateway.sqlite").exists()
+            assert conn.execute("SELECT value FROM agent_settings WHERE agent_id='secondary' AND key='model'").fetchone() is None
         assert saved_model() == (NEXT_MODEL,)
 
         sandbox_state = docker_log.with_name("secondary-sandbox.json")
@@ -722,8 +723,8 @@ time.sleep(30)
         card = secondary_sent.get(timeout=8)
         approval = card["blocks"][1]["elements"][0]["value"]
         assert secondary_sent.get(timeout=8)["text"] == "Slack allowed users pending approval."
-        with sqlite3.connect(agent_state / "gateway.sqlite") as conn:
-            assert conn.execute("SELECT value FROM settings WHERE key='slack_allowed_users'").fetchone() is None
+        with sqlite3.connect(db) as conn:
+            assert conn.execute("SELECT value FROM agent_settings WHERE agent_id='secondary' AND key='slack_allowed_users'").fetchone() is None
         secondary_frames.put({"type": "interactive", "envelope_id": "approve-slack-users", "payload": {
             "type": "block_actions", "team": {"id": "T2"}, "user": {"id": "U2"},
             "channel": {"id": "D2"}, "message": {"thread_ts": "25.0", "ts": "10.1"},
@@ -732,8 +733,8 @@ time.sleep(30)
         assert secondary_sent.get(timeout=8)["text"].startswith("Approved. The Slack allowed users")
         followup = secondary_sent.get(timeout=8)
         assert (followup["thread_ts"], followup["text"]) == ("25.0", "Received the approval result.")
-        with sqlite3.connect(agent_state / "gateway.sqlite") as conn:
-            raw, = conn.execute("SELECT value FROM settings WHERE key='slack_allowed_users'").fetchone()
+        with sqlite3.connect(db) as conn:
+            raw, = conn.execute("SELECT value FROM agent_settings WHERE agent_id='secondary' AND key='slack_allowed_users'").fetchone()
             assert json.loads(raw) == ["U3", "U4"]
         for user, channel, kind in [("U3", "D3", "im"), ("U4", "G2", "group"),
                                     ("U2", "C2", "channel")]:
@@ -743,8 +744,8 @@ time.sleep(30)
         send_secondary(frame("denied-default-operator", "C2", "channel", "24.0", "ping", user="U1"))
         send_secondary(frame("denied-dm", "D4", "im", "24.0", "ping", user="U5"))
         send_secondary(frame("denied-channel", "C2", "channel", "24.0", "ping", user="U5"))
-        with sqlite3.connect(agent_state / "gateway.sqlite") as conn:
-            assert conn.execute("SELECT id FROM inbox WHERE id LIKE 'denied-%'").fetchall() == []
+        with sqlite3.connect(db) as conn:
+            assert conn.execute("SELECT id FROM inbox WHERE agent_id='secondary' AND id LIKE 'denied-%'").fetchall() == []
         send(frame("isolated-dm", "D3", "im", "23.0", "ping", user="U3"), ignored=True)
         send(frame("unlisted-channel", "C1", "channel", "24.0", "ping", user="U5"), ignored=True)
         send(frame("allowed-default-dm", "D5", "im", "24.0", "ping", user="U2"))

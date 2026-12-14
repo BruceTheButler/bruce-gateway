@@ -199,7 +199,7 @@ pub fn encode_settings(value: Value, _: &[String]) -> Result<String, &'static st
 }
 
 fn sandbox_config() -> io::Result<SandboxConfig> {
-    // Each gateway process has a separate database and uses the same setting key.
+    // The runtime agent ID selects its sandbox settings in the shared database.
     let db = env::var_os("BRUCE_DB").ok_or_else(|| {
         invalid(
             "settings",

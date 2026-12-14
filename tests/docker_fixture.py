@@ -81,7 +81,7 @@ if verb == "create":
     mounts = [args[i + 1] for i, arg in enumerate(args) if arg == "--mount"]
     assert "--entrypoint" not in args and "--env" not in args, args
     with sqlite3.connect(os.environ["BRUCE_DB"]) as conn:
-        row = conn.execute("SELECT value FROM settings WHERE key='sandbox'").fetchone()
+        row = conn.execute("SELECT value FROM agent_settings WHERE agent_id=? AND key='sandbox'", (agent,)).fetchone()
     settings = json.loads(row[0]) if row else {}
     network = settings.get("network", "none")
     image_id = image_ids[settings.get("image", os.environ.get("BRUCE_SANDBOX_IMAGE", "bruce-gateway-sandbox:latest"))]
@@ -122,7 +122,7 @@ assert json.loads(sandbox_state.read_text())["State"]["Running"], args
 if args[-1] == "if [ -f AGENTS.md ]; then cat -- AGENTS.md; fi":
     workspace = Path.cwd()
     instructions = workspace / "AGENTS.md"
-    if agent == "primary" and instructions.is_file():
+    if agent == "bruce" and instructions.is_file():
         print(instructions.read_text(), end="")
     sys.exit(0)
 if args[-1].startswith("/usr/bin/python3 -I - <<'BRUCE_SKILL_CATALOG'"):

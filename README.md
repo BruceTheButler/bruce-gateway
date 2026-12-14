@@ -222,12 +222,15 @@ Restart it after changing the file or rotating a Slack token.
 - All agents share the deployment’s `CODEX_HOME` and its ChatGPT OAuth login.
   Mount that directory persistently in the gateway. Without `CODEX_HOME`,
   the subprocess uses `/tmp/.codex`.
-- Each agent stores its conversation history, queues, settings and approvals
-  in its own `gateway.sqlite`. GitHub sign-in writes to the agent's state
-  directory. The optional instructions file appends agent-specific Codex
-  instructions. The optional MCP deployment file enables that agent's
-  connectors using the existing MCP deployment format. Big Docker repository
-  tools are available to the main agent's authorised members.
+- All agent workers use the primary gateway database at `BRUCE_DB`. The
+  primary migrates its existing records before starting workers. The migration
+  assumes there is no secondary database to merge. Keep the primary agent ID
+  stable so it continues to own its records.
+- Conversation history, queues, approvals and agent settings are scoped to the
+  runtime agent. The optional instructions file appends agent-specific Codex
+  instructions. GitHub sign-in and connector state still use the agent's state
+  directory. See the [gateway data audit](docs/gateway-data.md) for ownership and
+  the outstanding credential design.
 - Each additional agent runs in a worker process with its own Slack
   connection. Socket Mode reconnects on transient connection failures.
   An unexpected worker exit makes the gateway exit so the deployment's
