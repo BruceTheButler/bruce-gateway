@@ -8,6 +8,7 @@ use tokio::{process::Command, sync::Mutex, time::timeout};
 
 const OWNER: &str = "org.bruce.gateway.sandbox-agent";
 const VERSION: &str = "org.bruce.gateway.sandbox-version";
+const CURRENT_VERSION: &str = "2";
 const REPOS_TARGET: &str = "/repos";
 const IMAGE: &str = "bruce-gateway-sandbox:latest";
 
@@ -418,7 +419,7 @@ async fn provision() -> io::Result<String> {
         let id = sandbox["Id"]
             .as_str()
             .ok_or_else(|| io::Error::other("Docker sandbox has no container ID"))?;
-        if sandbox["Config"]["Labels"][VERSION] == "1"
+        if sandbox["Config"]["Labels"][VERSION] == CURRENT_VERSION
             && matching_mounts(&sandbox["Mounts"], &mounts)
             && sandbox["Image"].as_str() == Some(image_id)
             && sandbox["HostConfig"]["NetworkMode"].as_str() == Some(network_mode.as_str())
@@ -438,7 +439,7 @@ async fn provision() -> io::Result<String> {
     }
 
     let owner = format!("{OWNER}={agent}");
-    let version = format!("{VERSION}=1");
+    let version = format!("{VERSION}={CURRENT_VERSION}");
     let mount_args: Vec<_> = mounts
         .iter()
         .map(|mount| {
@@ -470,7 +471,7 @@ async fn provision() -> io::Result<String> {
         "--memory",
         "2g",
         "--pids-limit",
-        "128",
+        "-1",
         "--init",
     ];
     for mount in &mount_args {
