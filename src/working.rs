@@ -42,6 +42,7 @@ pub fn stop(
 ) -> rusqlite::Result<()> {
     let mut conn = app.db.lock().expect("db lock");
     if !crate::model::slack_sender_allowed(&conn, user, &app.user)? {
+        crate::log_slack_event("skipped", "unauthorised_stop_sender", Some(id), None);
         return Ok(());
     }
     let tx = conn.transaction()?;
@@ -69,7 +70,11 @@ pub fn stop(
             )?;
         }
     }
-    tx.commit()
+    tx.commit()?;
+    if inserted == 0 {
+        crate::log_slack_event("skipped", "duplicate_or_untracked_stop", Some(id), None);
+    }
+    Ok(())
 }
 
 pub async fn run(db: Db, token: String) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
