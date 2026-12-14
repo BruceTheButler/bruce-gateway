@@ -410,7 +410,7 @@ async fn run_push(
         crate::diagnostics::event("git", "push", "registration_changed");
         return Err("The Git repository registration changed. Request a new push.".into());
     }
-    crate::repository::push(plan, commit).await
+    crate::repository::push(db, plan, commit).await
 }
 
 pub async fn repo_tool(db: &crate::Db, origin: (&str, &str), args: &Value) -> Value {
@@ -446,15 +446,15 @@ async fn call_repo(
         .map_err(|_| read_error(()))?
         .ok_or("Unknown Git repository. Check the registrations.")?;
     let output = match action {
-        "clone" => repository::read("clone", &repo).await?,
-        "fetch" => repository::read("fetch", &repo).await?,
-        "pull" => repository::read("pull", &repo).await?,
+        "clone" => repository::read(db, "clone", &repo).await?,
+        "fetch" => repository::read(db, "fetch", &repo).await?,
+        "pull" => repository::read(db, "pull", &repo).await?,
         "push" => {
             let commit = args["commit"]
                 .as_str()
                 .filter(|commit| repository::valid_commit(commit))
                 .ok_or("Specify the full 40-character commit SHA.")?;
-            let (plan, preview) = repository::prepare(repo, commit).await?;
+            let (plan, preview) = repository::prepare(db, repo, commit).await?;
             let registration = &plan.repo.registration;
             if !registration.require_push_approval {
                 return Ok(json!({"result":run_push(db, &plan, commit).await?}));
