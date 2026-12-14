@@ -6,6 +6,13 @@ Apply these guidelines when designing, implementing, or reviewing Bruce changes.
 
 Choose the simplest design that meets the requirement. Prefer clear access rules that users can understand and operators can verify. Avoid fine-grained permissions, special cases, and extra approval steps unless a concrete requirement calls for them. Keep the code direct and easy to maintain.
 
+When a user gives a clear instruction, implement the simplest design that
+satisfies it. Do not add unrequested settings, gates, approvals, or other
+requirements. If you believe an additional complication is necessary, explain
+the specific constraint and obtain the user's confirmation before adding it.
+Follow existing binding requirements and continue any work that can proceed
+without the decision.
+
 ## Build reusable integration components
 
 Use shared interfaces and workflows for capabilities such as connecting, authenticating, configuring, and invoking integrations. Design for new integrations to plug into existing mechanisms through configuration wherever practical. Keep any necessary provider-specific code focused on differences in the provider's protocol or behaviour.
@@ -32,5 +39,8 @@ Log a failure where its cause is known. Include the component, operation,
 stable reason code, and correlation ID when available. Add safe details such
 as HTTP status, process exit status, frame limits, or timeout duration so an
 operator can distinguish likely causes from one log excerpt. Keep credentials,
-private payloads, and raw upstream messages out of logs. Exercise a
-representative failure and inspect the resulting logs before shipping.
+private payloads, and raw upstream messages out of gateway-generated
+diagnostics. For connector stderr, forward the connector's messages with the
+connector and turn identifiers. The connector is responsible for sanitising
+its stderr. Exercise a representative failure and inspect the resulting logs
+before shipping.
