@@ -1,20 +1,22 @@
-const endpoint = '/settings/api/connections/grafana';
+const connector = decodeURIComponent(location.pathname.split('/').pop());
+const endpoint = '/settings/api/connections/' + encodeURIComponent(connector);
+document.getElementById('heading').textContent = 'Connect ' + connector;
 const notice = document.getElementById('notice');
 const token = document.getElementById('token');
 const form = document.getElementById('token-form');
 const errors = {
   verified_slack_link_required: 'Ask a Settings administrator to link your Google and Slack accounts first.',
-  grafana_setup_unavailable: 'Grafana setup is unavailable.',
+  connection_setup_unavailable: 'Connection setup is unavailable.',
   invalid_access_assertion: 'Reload the page to sign in again.',
-  invalid_token: 'Enter a valid Grafana service account token.',
-  grafana_token_rejected: 'Grafana rejected this token. Check that it has permission to read data sources.',
-  grafana_configuration_changed: 'Grafana configuration changed. Reload the page and try again.',
+  invalid_token: 'Enter a valid access token.',
+  connection_token_rejected: 'The integration rejected this token. Check its permissions.',
+  connection_configuration_changed: 'Integration configuration changed. Reload the page and try again.',
 };
 
 async function request(options) {
   const response = await fetch(endpoint, options);
   const data = await response.json();
-  if (!response.ok) throw new Error(errors[data.error] || 'Grafana setup failed. Try again shortly.');
+  if (!response.ok) throw new Error(errors[data.error] || 'Connection setup failed. Try again shortly.');
   return data;
 }
 
@@ -28,7 +30,7 @@ form.addEventListener('submit', async event => {
   event.preventDefault();
   const button = form.querySelector('button');
   button.disabled = true;
-  notice.textContent = 'Checking the token with Grafana…';
+  notice.textContent = 'Checking the access token…';
   try {
     await request({
       method: 'POST',
@@ -36,7 +38,7 @@ form.addEventListener('submit', async event => {
       body: JSON.stringify({token: token.value}),
     });
     form.reset();
-    notice.textContent = 'Grafana credential saved.';
+    notice.textContent = 'Credential saved.';
   } catch (error) {
     notice.textContent = error.message;
   } finally {

@@ -419,9 +419,9 @@ async fn run(
             "inputSchema":{"type":"object","properties":{},"additionalProperties":false}
         }));
     tools.as_array_mut().expect("tool array").push(json!({
-        "type":"function","name":"grafana_connect",
-        "description":"Get the secure Settings link when a user asks to connect Grafana or update their Grafana credential. Never ask for the token in chat.",
-        "inputSchema":{"type":"object","properties":{},"additionalProperties":false}
+        "type":"function","name":"connect_integration",
+        "description":"Get the secure Settings link when a user asks to connect a registered integration or update its bearer credential. Never ask for the token in chat.",
+        "inputSchema":{"type":"object","properties":{"connector":{"type":"string","description":"Registered integration name"}},"additionalProperties":false}
     }));
     tools
         .as_array_mut()
@@ -615,7 +615,7 @@ async fn run(
             if !seen.insert(call_id.to_owned())
                 || (connector.is_none()
                     && !(tool == Some("slack_api") && slack.api.is_some())
-                    && !matches!(tool, Some("github_sign_in" | "grafana_connect"))
+                    && !matches!(tool, Some("github_sign_in" | "connect_integration"))
                     && !matches!(
                         tool,
                         Some(
@@ -636,8 +636,8 @@ async fn run(
                     server.call(&db, origin, entry, args).await
                 } else if tool == Some("github_sign_in") {
                     crate::github::sign_in_tool(&db, sender, origin, args)
-                } else if tool == Some("grafana_connect") {
-                    crate::settings::grafana_connect(&db)
+                } else if tool == Some("connect_integration") {
+                    crate::settings::connect_integration(&db, args["connector"].as_str())
                 } else if let Some(api) = slack.api.filter(|_| tool == Some("slack_api")) {
                     api.call(&db, origin, args).await
                 } else if tool == Some("authenticated_http") {
