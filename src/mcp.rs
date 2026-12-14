@@ -771,6 +771,8 @@ fn connector_failure_reason(line: &[u8]) -> Option<&'static str> {
         .and_then(|line| line.split_once("] "))
         .filter(|(pid, _)| !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit()))
         .map_or(line, |(_, message)| message);
+    let fatal = message.strip_prefix("Fatal error: ");
+    let message = fatal.unwrap_or(message);
     if message.starts_with("The remote server answered 401 Unauthorized, and --no-oauth is set") {
         Some("upstream_unauthorized")
     } else if let Some((status, _)) = message
@@ -793,6 +795,16 @@ fn connector_failure_reason(line: &[u8]) -> Option<&'static str> {
         Some("upstream_fetch_failed")
     } else if message.starts_with("Error: Could not read the header file ") {
         Some("header_file_unreadable")
+    } else if message.starts_with("SystemError [ERR_SYSTEM_ERROR]: A system error occurred: uv_os_homedir returned ")
+        || message.starts_with("Error creating config directory: SystemError [ERR_SYSTEM_ERROR]: A system error occurred: uv_os_homedir returned ")
+    {
+        Some("connector_home_directory_unavailable")
+    } else if message.starts_with("Error creating config directory:") {
+        Some("connector_config_directory_unavailable")
+    } else if message.starts_with("Error: Cannot find module ") {
+        Some("connector_module_missing")
+    } else if fatal.is_some() {
+        Some("unclassified_connector_fatal_error")
     } else {
         None
     }
@@ -813,7 +825,7 @@ async fn monitor_connector_stderr(server: &str, stderr: ChildStderr) {
         }
         let complete = line.ends_with(b"\n");
         if !partial
-            && complete
+            && (complete || line.len() < 4096)
             && let Some(reason) = connector_failure_reason(&line)
             && reported.insert(reason)
         {
@@ -850,6 +862,20 @@ mod tests {
         assert_eq!(
             connector_failure_reason(b"[345] Received error (status 503): private response"),
             Some("upstream_server_error")
+        );
+        assert_eq!(
+            connector_failure_reason(
+                b"[471] Fatal error: Error: Could not read the header file /private: ENOENT"
+            ),
+            Some("header_file_unreadable")
+        );
+        assert_eq!(
+            connector_failure_reason(b"[1352] Error creating config directory: SystemError [ERR_SYSTEM_ERROR]: A system error occurred: uv_os_homedir returned ENOENT (no such file or directory)"),
+            Some("connector_home_directory_unavailable")
+        );
+        assert_eq!(
+            connector_failure_reason(b"[471] Fatal error: Error: private unrecognised payload"),
+            Some("unclassified_connector_fatal_error")
         );
         assert_eq!(
             connector_failure_reason(b"Authorization: Bearer private"),
