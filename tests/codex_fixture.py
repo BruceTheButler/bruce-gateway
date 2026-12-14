@@ -227,8 +227,19 @@ def serve():
                 for index, text in enumerate((
                     "Found the relevant Slack event.",
                     "Verified the update timestamp.",
+                    "Verified the update timestamp.",
+                    "Checked the first steer.",
+                    "Checked the second steer.",
                     "Confirmed the final reply uses a separate post.",
                 )):
+                    if index in (2, 4):
+                        steer = json.loads(next(requests))
+                        assert steer["method"] == "turn/steer", steer
+                        assert steer["params"] == {
+                            "threadId": thread_id, "expectedTurnId": turn_id,
+                            "input": [{"type": "text", "text": f"Steer {index}", "textElements": []}],
+                        }, steer
+                        reply(steer, turnId=turn_id)
                     update = dict(progress, id=f"progress-{index}", text=text)
                     message(method="item/completed",
                             params={"threadId": thread_id, "turnId": turn_id, "item": update})
