@@ -17,7 +17,6 @@ const MAX_FRAME: u64 = 512 * 1024;
 const MAX_TOOLS_LIST_FRAME: u64 = 8 * 1024 * 1024;
 
 const RUNTIMES: [&str; 2] = ["github", "paprika"];
-const RUNTIME_DIR: &str = "/etc/bruce-mcp/runtimes";
 
 const CONNECTOR_DIR: &str = "/opt/bruce-mcp";
 #[derive(Default)]
@@ -42,15 +41,14 @@ pub struct Server {
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct BearerSetup {
-    pub validation_path: String,
+    #[serde(default, rename = "validation_path")]
+    _legacy_validation_path: Option<String>,
     token_env: String,
 }
 
 impl BearerSetup {
     fn valid(&self) -> bool {
-        self.validation_path.starts_with('/')
-            && self.validation_path.split('/').skip(1).all(filename)
-            && self.token_env.ends_with("_TOKEN")
+        self.token_env.ends_with("_TOKEN")
             && self
                 .token_env
                 .bytes()
@@ -134,8 +132,7 @@ pub fn settings_schema(_: &[String]) -> Value {
             "executable":{"type":"string","description":"Filename of a trusted stdio executable installed in /opt/bruce-mcp"},
             "args":{"type":"array","items":{"type":"string"}},
             "secret_files":{"type":"object","additionalProperties":{"type":"string","description":"Credential filename from the agent's MCP credential directory"}},
-            "bearer":{"type":"object","additionalProperties":false,"required":["validation_path","token_env"],"properties":{
-                "validation_path":{"type":"string","description":"Read-only JSON endpoint path relative to the connector URL"},
+            "bearer":{"type":"object","additionalProperties":false,"required":["token_env"],"properties":{
                 "token_env":{"type":"string","description":"Connector environment variable ending in _TOKEN"}
             }},
             "linked_token":{"type":"boolean","description":"Use the requesting Slack user’s saved bearer credential"},
@@ -147,83 +144,13 @@ pub fn settings_schema(_: &[String]) -> Value {
     }})
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct DeploymentRuntime {
-    executable: String,
-    #[serde(default)]
-    args: Vec<String>,
-    #[serde(default)]
-    env: BTreeMap<String, String>,
-    #[serde(default)]
-    secret_files: BTreeMap<String, String>,
-    url_env: String,
-    bearer: BearerSetup,
-    allow_tools: Vec<String>,
-}
-
-fn deployment_runtime(name: &str) -> Result<Option<DeploymentRuntime>, &'static str> {
-    match std::fs::read(format!("{RUNTIME_DIR}/{name}.json")) {
-        Ok(raw) => serde_json::from_slice(&raw)
-            .map(Some)
-            .map_err(|_| "invalid_deployment_runtime"),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(_) => Err("deployment_runtime_unreadable"),
-    }
-}
-
-impl DeploymentRuntime {
-    fn into_server(self, name: &str, connector_dir: &str) -> Result<Server, &'static str> {
-        if !filename(&self.executable) || !self.secret_files.values().all(|name| filename(name)) {
-            return Err("invalid_deployment_runtime_filename");
-        }
-        Ok(Server {
-            name: name.into(),
-            command: format!("{connector_dir}/{}", self.executable),
-            args: self.args,
-            env: self.env,
-            secret_files: self
-                .secret_files
-                .into_iter()
-                .map(|(key, basename)| (key, format!("/run/bruce-mcp/{basename}")))
-                .collect(),
-            editable_url: Some(self.url_env),
-            bearer: Some(self.bearer),
-            default_tool_policy: ToolPolicy::Reject,
-            tool_policies: self
-                .allow_tools
-                .into_iter()
-                .map(|tool| (tool, ToolPolicy::Allow))
-                .collect(),
-            ..Server::default()
-        })
-    }
-}
-
 pub fn available_runtimes() -> Value {
-    let mut runtimes = serde_json::Map::new();
-    for name in RUNTIMES {
-        if let Ok(server) = builtin_runtime(name) {
-            runtimes.insert(
-                name.into(),
-                json!({"requires_url": server.editable_url.is_some()}),
-            );
-        }
-    }
-    if let Ok(entries) = std::fs::read_dir(RUNTIME_DIR) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.extension().and_then(|extension| extension.to_str()) == Some("json")
-                && let Some(name) = path.file_stem().and_then(|stem| stem.to_str())
-                && filename(name)
-                && !runtimes.contains_key(name)
-                && matches!(deployment_runtime(name), Ok(Some(_)))
-            {
-                runtimes.insert(name.into(), json!({"requires_url": true}));
-            }
-        }
-    }
-    Value::Object(runtimes)
+    Value::Object(
+        RUNTIMES
+            .into_iter()
+            .map(|name| (name.into(), json!({"requires_url": false})))
+            .collect(),
+    )
 }
 
 fn filename(value: &str) -> bool {
@@ -239,8 +166,7 @@ fn configured_runtime(
     options: &Options,
     connector_dir: &str,
 ) -> Result<Server, &'static str> {
-    let deployment = deployment_runtime(name)?;
-    if RUNTIMES.contains(&name) || deployment.is_some() {
+    if RUNTIMES.contains(&name) {
         if options.executable.is_some()
             || options.args.is_some()
             || options.secret_files.is_some()
@@ -249,10 +175,7 @@ fn configured_runtime(
         {
             return Err("builtin_runtime_launch_options");
         }
-        return match deployment {
-            Some(runtime) if !RUNTIMES.contains(&name) => runtime.into_server(name, connector_dir),
-            _ => builtin_runtime(name),
-        };
+        return builtin_runtime(name);
     }
 
     let executable = options
@@ -397,15 +320,13 @@ pub fn encode_options(value: Value, _: &[String]) -> Result<String, &'static str
     Ok(raw)
 }
 
-pub fn bearer_connection(db: &rusqlite::Connection, name: &str) -> Option<(String, BearerSetup)> {
+pub fn bearer_connection(db: &rusqlite::Connection, name: &str) -> Option<String> {
     let server = configured_servers(crate::model::mcp_options(db).ok()?, CONNECTOR_DIR)
         .ok()?
         .into_iter()
         .find(|server| server.name == name)?;
-    Some((
-        server.env.get(server.editable_url.as_ref()?)?.clone(),
-        server.bearer?,
-    ))
+    server.bearer?;
+    server.env.get(server.editable_url.as_ref()?).cloned()
 }
 
 pub fn bearer_connections(db: &rusqlite::Connection) -> Vec<String> {
@@ -494,15 +415,11 @@ impl Server {
 
     fn personal_token(&self, db: &crate::Db) -> Option<String> {
         let sender = self.slack_sender.as_deref()?;
-        let team = std::env::var("SLACK_TEAM_ID").ok()?;
         let db = db.lock().expect("db lock");
-        let issuer = crate::settings::configured_issuer(&db)?;
-        crate::auth::linked_bearer(
+        crate::auth::token_for_sender(
             &db,
             &self.name,
             self.env.get(self.editable_url.as_ref()?)?,
-            &issuer,
-            &team,
             sender,
         )
         .inspect_err(|_| {
@@ -732,13 +649,8 @@ impl Connection {
             command.env(&setup.token_env, token);
         }
         if server.github_oauth {
-            let token = crate::auth::bearer_token(
-                db,
-                crate::auth::BearerSource::GitHubOAuth {
-                    expected_login: None,
-                },
-            )
-            .ok_or_else(|| std::io::Error::other("GitHub sign-in required"))?;
+            let token = crate::github::access_token(db, None)
+                .ok_or_else(|| std::io::Error::other("GitHub sign-in required"))?;
             command.env("GITHUB_PERSONAL_ACCESS_TOKEN", token);
         }
         let mut child = command.spawn()?;
@@ -876,29 +788,6 @@ mod tests {
 
     fn configured(value: Value) -> Result<Vec<Server>, &'static str> {
         configured_servers(value, CONNECTOR_DIR)
-    }
-
-    #[test]
-    fn deployment_runtime_preserves_credential_and_tool_defaults() {
-        let runtime: DeploymentRuntime = serde_json::from_value(json!({
-            "executable": "reports-mcp",
-            "args": ["--stdio"],
-            "url_env": "REPORTS_URL",
-            "secret_files": {"REPORTS_TOKEN_FILE": "reports-token"},
-            "bearer": {"validation_path": "/api/reports", "token_env": "REPORTS_TOKEN"},
-            "allow_tools": ["list_reports"]
-        }))
-        .unwrap();
-        let server = runtime.into_server("reports", CONNECTOR_DIR).unwrap();
-        assert_eq!(server.command, "/opt/bruce-mcp/reports-mcp");
-        assert_eq!(server.editable_url.as_deref(), Some("REPORTS_URL"));
-        assert_eq!(
-            server.secret_files["REPORTS_TOKEN_FILE"],
-            "/run/bruce-mcp/reports-token"
-        );
-        assert!(server.bearer.as_ref().unwrap().valid());
-        assert_eq!(server.tool_policy("list_reports"), ToolPolicy::Allow);
-        assert_eq!(server.tool_policy("delete_report"), ToolPolicy::Reject);
     }
 
     #[test]
