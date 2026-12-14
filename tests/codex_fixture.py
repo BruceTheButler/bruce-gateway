@@ -110,7 +110,7 @@ def serve():
                                       "instructions": thread["developerInstructions"],
                                       "thread_id": thread_id, "resumed": "threadId" in thread}) + "\n")
             reply(request, turn={"id": turn_id, "items": [], "status": "inProgress"})
-            if prompt == "Wait for Slack Stop":
+            if prompt in ("Wait for Slack Stop", "Wait for gateway restart"):
                 continue
             tools = {item["name"]: item for item in thread.get("dynamicTools", [])}
 
@@ -144,7 +144,14 @@ def serve():
                     break
             if "Follow up" in prompt:
                 answer = "echo: Follow up"
-            if prompt == "Learn a checkout path":
+            latest = prompt.rsplit("\n\nLatest user request:\n", 1)[-1]
+            if latest.startswith("Gateway approval result"):
+                assert "Slack decision=" in latest, latest
+                answer = "Received the approval result."
+            elif latest.startswith("The gateway restarted while this turn was running."):
+                assert "Wait for gateway restart" in latest, latest
+                answer = "Finished after gateway restart."
+            elif prompt == "Learn a checkout path":
                 thread["checkout_checkpoint"] = call(
                     "sandbox_exec", {"command": "pwd", "workdir": "sub dir"})["stdout"].removeprefix("fake stdout: ").strip()
                 answer = "I found the checkout."

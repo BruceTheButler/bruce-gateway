@@ -236,12 +236,22 @@ time.sleep(30)
                 assert other not in call["prompt"], call
         return len(calls)
 
+    def approval_result(thread, decision, model):
+        reply = sent.get(timeout=8)
+        assert (reply["channel"], reply["thread_ts"], reply["text"]) == (
+            "D1", thread, "Received the approval result.")
+        calls = [json.loads(line) for line in codex_log.read_text().splitlines()]
+        assert len(calls) == seen + 1
+        assert calls[-1]["model"] == model
+        assert decision in calls[-1]["prompt"]
+        return len(calls)
+
     def saved_model():
         with sqlite3.connect(db) as conn:
             return conn.execute("SELECT value FROM settings WHERE key='model'").fetchone()
 
     gateway_log = state / "gateway-stderr.log"
-    for restarted in (False, True):
+    for launch in ("initial", "after_shutdown", "after_crash"):
         with gateway_log.open("ab") as stderr:
             proc = subprocess.Popen([binary], env=env, cwd=gateway_cwd, stderr=stderr)
         try:
@@ -255,7 +265,7 @@ time.sleep(30)
             else:
                 raise AssertionError("gateway not healthy")
             assert connections.get(timeout=8)
-            if not restarted:
+            if launch == "initial":
                 with sqlite3.connect(db) as conn:
                     conn.execute("INSERT INTO settings(key,value) VALUES ('slack_allowed_users', ?)",
                                  (json.dumps(["U2"]),))
@@ -387,7 +397,11 @@ time.sleep(30)
                     "actions": [{"action_id": "bruce_approve", "value": github_approval}]}})
                 assert acks.get(timeout=8) == "github-approve"
                 assert sent.get(timeout=8)["text"].startswith("Approved. The GitHub username")
-                resumed = sent.get(timeout=8)
+                github_followups = [sent.get(timeout=8), sent.get(timeout=8)]
+                seen += 1
+                resumed = next(reply for reply in github_followups if "ABCD-1234" in reply["text"])
+                assert any(reply["thread_ts"] == "17.0" and reply["text"] == "Received the approval result."
+                           for reply in github_followups)
                 assert resumed["thread_ts"] == "17.0"
                 assert "ABCD-1234" in resumed["text"]
                 assert "brucethebutler" in resumed["text"].lower()
@@ -427,6 +441,7 @@ time.sleep(30)
 
                 click("U1", "owner-deny", "bruce_deny")
                 check_update(f"Denied approval {approval_id}. No change was applied.")
+                seen = approval_result("12.0", "Slack decision=denied, state=denied", DEFAULT_MODEL)
                 assert saved_model() is None
 
                 send(frame("set-again", "D1", "im", "16.0", SET_MODEL, user="U1"))
@@ -441,6 +456,7 @@ time.sleep(30)
                 check_update("Approved. The default model is now " + NEXT_MODEL + ".")
                 click("U1", "owner-replayed-click", thread="16.0")
                 assert saved_model() == (NEXT_MODEL,)
+                seen = approval_result("16.0", "Slack decision=approved, state=approved", NEXT_MODEL)
                 send(frame("next", "C1", "channel", "13.0", "First turn with the new model"))
                 seen = result("C1", "13.0", "First turn with the new model", model=NEXT_MODEL)
 
@@ -509,7 +525,9 @@ time.sleep(30)
                 saved = json.loads(rollout.read_text())
                 rollout.write_text(json.dumps({key: saved[key] for key in
                                                ("dynamicTools", "checkout_checkpoint")}))
-            else:
+            elif launch == "after_shutdown":
+                seen = result("D1", "61.0", "The gateway restarted while this turn was running.",
+                              model=NEXT_MODEL, answer="Finished after gateway restart.")
                 assert saved_model() == (NEXT_MODEL,)
                 send(frame("h", "C1", "channel", "6.0", "Follow up", thread_ts="1.0"))
                 seen = result("C1", "1.0", "Follow up",
@@ -588,10 +606,29 @@ time.sleep(30)
                     current = json.loads(sandbox_state.read_text())
                     assert current["State"]["Running"]
                     assert current.get("fixture_generation") == (None if replace else index), config
+            else:
+                seen = result("D1", "62.0", "The gateway restarted while this turn was running.",
+                              model=NEXT_MODEL, answer="Finished after gateway restart.")
+            if launch != "after_crash":
+                thread = "61.0" if launch == "initial" else "62.0"
+                send(frame("restart-" + launch, "D1", "im", thread, "Wait for gateway restart", user="U1"))
+                deadline = time.monotonic() + 8
+                while len(codex_log.read_text().splitlines()) == seen:
+                    assert time.monotonic() < deadline
+                    time.sleep(.02)
+                seen += 1
+                assert sent.empty()
         finally:
             frames.put(None)
-            proc.terminate()
+            if launch == "after_shutdown":
+                proc.kill()
+            else:
+                proc.terminate()
             proc.wait(timeout=5)
+        if launch != "after_crash":
+            with sqlite3.connect(db) as conn:
+                assert conn.execute("SELECT state FROM updates WHERE thread=?", (thread,)).fetchone() == ("running",)
+                assert conn.execute("SELECT count(*) FROM outbox WHERE thread=?", (thread,)).fetchone() == (0,)
     agent_state = state / "secondary-state"
     agent_state.mkdir()
     app_file = state / "secondary-app-token"
@@ -693,6 +730,8 @@ time.sleep(30)
             "actions": [{"action_id": "bruce_approve", "value": approval}]}})
         assert secondary_acks.get(timeout=8) == "approve-slack-users"
         assert secondary_sent.get(timeout=8)["text"].startswith("Approved. The Slack allowed users")
+        followup = secondary_sent.get(timeout=8)
+        assert (followup["thread_ts"], followup["text"]) == ("25.0", "Received the approval result.")
         with sqlite3.connect(agent_state / "gateway.sqlite") as conn:
             raw, = conn.execute("SELECT value FROM settings WHERE key='slack_allowed_users'").fetchone()
             assert json.loads(raw) == ["U3", "U4"]

@@ -207,6 +207,13 @@ pub fn handle(app: &crate::App, payload: Value) -> rusqlite::Result<()> {
     resolve(&tx, id, status, &text)?;
     // Other approval types inherit the same in-place Slack update.
     crate::github::finish_username_approval(&tx, id, status == "approved")?;
+    let result = format!(
+        "Gateway approval result for {key} (approval {id}): Slack decision={}, state={status}. {text} Use this result as context for any remaining work in this thread. The decision applies only to the original operation.",
+        if approve { "approved" } else { "denied" },
+    );
+    crate::turns::enqueue_approval(&tx, &channel, &thread, user, &result).inspect_err(|_| {
+        crate::diagnostics::event("slack", "approval_followup_enqueue", "database_error");
+    })?;
     tx.commit()
 }
 
