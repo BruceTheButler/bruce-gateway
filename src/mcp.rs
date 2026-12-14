@@ -773,14 +773,21 @@ fn connector_failure_reason(line: &[u8]) -> Option<&'static str> {
         .map_or(line, |(_, message)| message);
     let fatal = message.strip_prefix("Fatal error: ");
     let message = fatal.unwrap_or(message);
+    let message = message.strip_prefix("Error: ").unwrap_or(message);
     if message.starts_with("The remote server answered 401 Unauthorized, and --no-oauth is set") {
         Some("upstream_unauthorized")
     } else if let Some((status, _)) = message
         .strip_prefix("Received error (status ")
         .and_then(|message| message.split_once("):"))
+        .or_else(|| {
+            message
+                .strip_prefix("data: { status: ")?
+                .split_once(", statusText:")
+        })
     {
         match status.parse::<u16>().ok()? {
             400 => Some("upstream_bad_request"),
+            401 => Some("upstream_unauthorized"),
             403 => Some("upstream_forbidden"),
             404 => Some("upstream_not_found"),
             429 => Some("upstream_rate_limited"),
@@ -793,7 +800,7 @@ fn connector_failure_reason(line: &[u8]) -> Option<&'static str> {
         Some("upstream_connect_failed")
     } else if message.starts_with("Connection error: TypeError: fetch failed") {
         Some("upstream_fetch_failed")
-    } else if message.starts_with("Error: Could not read the header file ") {
+    } else if message.starts_with("Could not read the header file ") {
         Some("header_file_unreadable")
     } else if message.starts_with("SystemError [ERR_SYSTEM_ERROR]: A system error occurred: uv_os_homedir returned ")
         || message.starts_with("Error creating config directory: SystemError [ERR_SYSTEM_ERROR]: A system error occurred: uv_os_homedir returned ")
@@ -801,7 +808,7 @@ fn connector_failure_reason(line: &[u8]) -> Option<&'static str> {
         Some("connector_home_directory_unavailable")
     } else if message.starts_with("Error creating config directory:") {
         Some("connector_config_directory_unavailable")
-    } else if message.starts_with("Error: Cannot find module ") {
+    } else if message.starts_with("Cannot find module ") {
         Some("connector_module_missing")
     } else if fatal.is_some() {
         Some("unclassified_connector_fatal_error")
@@ -876,6 +883,10 @@ mod tests {
         assert_eq!(
             connector_failure_reason(b"[471] Fatal error: Error: private unrecognised payload"),
             Some("unclassified_connector_fatal_error")
+        );
+        assert_eq!(
+            connector_failure_reason(b"  data: { status: 403, statusText: 'Forbidden', text: 'private fixture response' }"),
+            Some("upstream_forbidden")
         );
         assert_eq!(
             connector_failure_reason(b"Authorization: Bearer private"),
