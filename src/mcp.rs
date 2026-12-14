@@ -72,7 +72,6 @@ pub struct Server {
     registration: Option<Value>,
     editable_url: Option<String>,
     github_oauth: bool,
-    forward_stderr: bool,
     tools: BTreeMap<String, Tool>,
     stateful_connection: Option<tokio::sync::Mutex<Option<Connection>>>,
 }
@@ -154,7 +153,6 @@ struct Options {
     args: Option<Vec<String>>,
     secret_files: Option<BTreeMap<String, String>>,
     stateful: Option<bool>,
-    forward_stderr: Option<bool>,
     allow_tools: Option<BTreeSet<String>>,
     default_tool_policy: Option<ToolPolicy>,
     tool_policies: Option<BTreeMap<String, ToolPolicy>>,
@@ -169,7 +167,6 @@ pub fn settings_schema(_: &[String]) -> Value {
             "executable":{"type":"string","description":"Filename of a trusted stdio executable installed in /opt/bruce-mcp"},
             "args":{"type":"array","items":{"type":"string"}},
             "secret_files":{"type":"object","additionalProperties":{"type":"string","description":"Credential filename from the agent's MCP credential directory"}},
-            "forward_stderr":{"type":"boolean","description":"Forward this connector’s stderr to gateway logs. The connector is responsible for sanitising its output."},
             "stateful":{"type":"boolean","description":"Reuse the tool-call connection within a turn"},
             "allow_tools":{"type":"array","items":{"type":"string"},"description":"Legacy shorthand for default reject and explicit allow entries. Use by itself."},
             "default_tool_policy":policy,
@@ -213,7 +210,6 @@ fn configured_runtime(
             || options.args.is_some()
             || options.secret_files.is_some()
             || options.stateful.is_some()
-            || options.forward_stderr.is_some()
         {
             return Err("builtin_runtime_launch_options");
         }
@@ -246,7 +242,6 @@ fn configured_runtime(
         command: format!("{connector_dir}/{executable}"),
         args,
         secret_files,
-        forward_stderr: options.forward_stderr.unwrap_or_default(),
         stateful_connection: options
             .stateful
             .unwrap_or_default()
@@ -652,11 +647,7 @@ impl Connection {
             .current_dir("/")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(if server.forward_stderr {
-                Stdio::piped()
-            } else {
-                Stdio::null()
-            })
+            .stderr(Stdio::piped())
             .kill_on_drop(true);
         if server.github_oauth {
             let token = crate::auth::bearer_token(
@@ -669,18 +660,17 @@ impl Connection {
             command.env("GITHUB_PERSONAL_ACCESS_TOKEN", token);
         }
         let mut child = command.spawn()?;
-        if let Some(stderr) = child.stderr.take() {
-            let name = server.name.clone();
-            let turn = crate::diagnostics::TURN.try_with(|id| *id).ok();
-            tokio::spawn(async move {
-                let monitor = monitor_connector_stderr(&name, stderr);
-                if let Some(turn) = turn {
-                    crate::diagnostics::TURN.scope(turn, monitor).await;
-                } else {
-                    monitor.await;
-                }
-            });
-        }
+        let stderr = child.stderr.take().expect("piped stderr");
+        let name = server.name.clone();
+        let turn = crate::diagnostics::TURN.try_with(|id| *id).ok();
+        tokio::spawn(async move {
+            let monitor = monitor_connector_stderr(&name, stderr);
+            if let Some(turn) = turn {
+                crate::diagnostics::TURN.scope(turn, monitor).await;
+            } else {
+                monitor.await;
+            }
+        });
         Ok(Self {
             input: child.stdin.take().expect("piped stdin"),
             output: BufReader::new(child.stdout.take().expect("piped stdout")),
@@ -806,17 +796,6 @@ mod tests {
 
     fn configured(value: Value) -> Result<Vec<Server>, &'static str> {
         configured_servers(value, CONNECTOR_DIR)
-    }
-
-    #[test]
-    fn stderr_forwarding_is_explicit() {
-        let servers = configured(json!({
-            "enabled_connector": {"executable": "enabled", "forward_stderr": true},
-            "other_connector": {"executable": "other"}
-        }))
-        .unwrap();
-        assert!(servers[0].forward_stderr);
-        assert!(!servers[1].forward_stderr);
     }
 
     #[test]
@@ -1063,7 +1042,6 @@ for line in sys.stdin:
             registration: None,
             editable_url: None,
             github_oauth: false,
-            forward_stderr: false,
             tools: BTreeMap::new(),
             stateful_connection: None,
         };
