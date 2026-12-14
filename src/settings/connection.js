@@ -1,6 +1,6 @@
 const connector = decodeURIComponent(location.pathname.split('/').pop());
 const endpoint = '/settings/api/connections/' + encodeURIComponent(connector);
-document.getElementById('heading').textContent = 'Connect ' + connector;
+document.getElementById('heading').textContent = 'Connect ' + connector.replace(/^http:/, '');
 const notice = document.getElementById('notice');
 const token = document.getElementById('token');
 const form = document.getElementById('token-form');
@@ -8,9 +8,7 @@ const errors = {
   verified_slack_link_required: 'Ask a Settings administrator to link your Google and Slack accounts first.',
   connection_setup_unavailable: 'Connection setup is unavailable.',
   invalid_access_assertion: 'Reload the page to sign in again.',
-  invalid_token: 'Enter a valid access token.',
-  connection_token_rejected: 'The integration rejected this token. Check its permissions.',
-  connection_configuration_changed: 'Integration configuration changed. Reload the page and try again.',
+  invalid_token: 'Enter an access token without spaces.',
 };
 
 async function request(options) {
@@ -30,7 +28,7 @@ form.addEventListener('submit', async event => {
   event.preventDefault();
   const button = form.querySelector('button');
   button.disabled = true;
-  notice.textContent = 'Checking the access token…';
+  notice.textContent = 'Saving the access token…';
   try {
     await request({
       method: 'POST',

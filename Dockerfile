@@ -1,6 +1,5 @@
 FROM docker:29.10.1-cli@sha256:f65e9c50deb9606383e317aabf6ea5336a5e81721ff038de7ec988b998a6336c AS docker-cli
 
-FROM grafana/mcp-grafana:2.7.0@sha256:e01df3c489fd9efcc93c768b0bcc6db7d4884e2b814bd64a7c61f97f8249d67b AS grafana-mcp
 
 FROM ghcr.io/github/github-mcp-server:v2.3.0@sha256:f8ee4dedc7d5c8cb32854ab91cc92a31c55a8a5510708cf8742e9f9427588ca6 AS github-mcp
 
@@ -51,6 +50,5 @@ COPY --from=codex-cli /usr/local/bin/codex /usr/local/bin/codex-code-mode-host /
 COPY --from=compile /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
 COPY --from=docker-cli /usr/local/bin/docker /usr/local/bin/docker
 COPY --from=release /source/target/release/bruce-gateway /opt/bruce-gateway
-COPY --from=grafana-mcp /app/mcp-grafana /usr/local/bin/mcp-grafana
 COPY --from=github-mcp /server/github-mcp-server /usr/local/bin/github-mcp-server
 CMD ["/opt/bruce-gateway"]

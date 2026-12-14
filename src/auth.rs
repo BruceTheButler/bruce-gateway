@@ -1,18 +1,4 @@
 //! Resolve gateway-managed credentials for integration transports.
-use crate::Db;
-
-pub enum BearerSource<'a> {
-    GitHubOAuth { expected_login: Option<&'a str> },
-}
-
-pub fn bearer_token(db: &Db, source: BearerSource<'_>) -> Option<String> {
-    match source {
-        BearerSource::GitHubOAuth { expected_login } => {
-            crate::github::access_token(db, expected_login)
-        }
-    }
-}
-
 pub fn init(db: &rusqlite::Connection) -> rusqlite::Result<()> {
     db.execute_batch(
         "CREATE TABLE IF NOT EXISTS integration_bearer_credentials (
@@ -91,4 +77,19 @@ pub fn linked_bearer(
         [provider, endpoint, issuer, team, sender],
         |row| row.get(0),
     ).optional()
+}
+
+pub fn token_for_sender(
+    db: &rusqlite::Connection,
+    connection: &str,
+    endpoint: &str,
+    sender: &str,
+) -> rusqlite::Result<Option<String>> {
+    let (Some(issuer), Ok(team)) = (
+        crate::settings::configured_issuer(db),
+        std::env::var("SLACK_TEAM_ID"),
+    ) else {
+        return Ok(None);
+    };
+    linked_bearer(db, connection, endpoint, &issuer, &team, sender)
 }

@@ -573,11 +573,18 @@ pub fn configured_issuer(db: &Connection) -> Option<String> {
 
 pub fn connect_integration(db: &crate::Db, connector: Option<&str>) -> Value {
     let db = db.lock().expect("db lock");
-    let available = crate::mcp::bearer_connections(&db);
+    let mut available = crate::mcp::bearer_connections(&db);
+    available.extend(crate::authenticated_http::bearer_connections(&db));
     let requested = connector.and_then(|name| {
         available
             .iter()
             .find(|registered| registered.eq_ignore_ascii_case(name))
+            .or_else(|| {
+                available.iter().find(|key| {
+                    key.strip_prefix("http:")
+                        .is_some_and(|registered| registered.eq_ignore_ascii_case(name))
+                })
+            })
     });
     if let (Some(config), Some(name)) = (stored_config(&db), requested) {
         return json!({
@@ -616,16 +623,23 @@ const CONNECTION_UNAVAILABLE: Failure = (
 );
 
 fn connection_account(
-    web: &Web,
+    db: &mut Connection,
+    workspace: &str,
     claims: &Claims,
     connector: &str,
-) -> ResultWeb<(String, (String, crate::mcp::BearerSetup))> {
-    let mut db = web.app.db.lock().expect("db lock");
-    record_login(&mut db, claims).map_err(|_| DATABASE)?;
-    let slack_id = crate::auth::linked_slack_id(&db, &claims.iss, &claims.sub, &web.app.workspace)
+) -> ResultWeb<(String, String)> {
+    if configured_issuer(db).as_deref() != Some(&claims.iss) {
+        return Err(CONNECTION_UNAVAILABLE);
+    }
+    record_login(db, claims).map_err(|_| DATABASE)?;
+    let slack_id = crate::auth::linked_slack_id(db, &claims.iss, &claims.sub, workspace)
         .map_err(|_| DATABASE)?
         .ok_or(LINK_REQUIRED)?;
-    let endpoint = crate::mcp::bearer_connection(&db, connector).ok_or(CONNECTION_UNAVAILABLE)?;
+    let endpoint = match connector.strip_prefix("http:") {
+        Some(name) => crate::authenticated_http::bearer_connection(db, name),
+        None => crate::mcp::bearer_connection(db, connector),
+    }
+    .ok_or(CONNECTION_UNAVAILABLE)?;
     Ok((slack_id, endpoint))
 }
 
@@ -637,8 +651,9 @@ async fn connection_status(
     reply(
         async {
             let (_, claims) = web.authenticate(&headers).await?;
-            let (slack_id, (endpoint, _)) = connection_account(&web, &claims, &connector)?;
-            let db = web.app.db.lock().expect("db lock");
+            let mut db = web.app.db.lock().expect("db lock");
+            let (slack_id, endpoint) =
+                connection_account(&mut db, &web.app.workspace, &claims, &connector)?;
             let connected = crate::auth::linked_bearer(
                 &db,
                 &connector,
@@ -681,63 +696,9 @@ async fn connection_save(
             {
                 return Err((StatusCode::BAD_REQUEST, "invalid_token"));
             }
-            let (slack_id, (endpoint, setup)) = connection_account(&web, &claims, &connector)?;
-            let validation_url = format!(
-                "{}{}",
-                endpoint.trim_end_matches('/'),
-                setup.validation_path
-            );
-            let response = web
-                .client
-                .get(validation_url)
-                .bearer_auth(token)
-                .send()
-                .await
-                .map_err(|err| {
-                    let reason = if err.is_timeout() {
-                        "connection_validation_timeout"
-                    } else {
-                        "connection_unreachable"
-                    };
-                    crate::diagnostics::event(&connector, "connection_validate_token", reason);
-                    (StatusCode::BAD_GATEWAY, reason)
-                })?;
-            let status = response.status();
-            if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
-                crate::diagnostics::detail(
-                    &connector,
-                    "connection_validate_token",
-                    "credential_rejected",
-                    format_args!("upstream_status={}", status.as_u16()),
-                );
-                return Err((
-                    StatusCode::UNPROCESSABLE_ENTITY,
-                    "connection_token_rejected",
-                ));
-            }
-            if status != StatusCode::OK
-                || !response
-                    .headers()
-                    .get(header::CONTENT_TYPE)
-                    .and_then(|value| value.to_str().ok())
-                    .is_some_and(|value| value.split(';').next() == Some("application/json"))
-            {
-                crate::diagnostics::detail(
-                    &connector,
-                    "connection_validate_token",
-                    "unexpected_response",
-                    format_args!("upstream_status={}", status.as_u16()),
-                );
-                return Err((StatusCode::BAD_GATEWAY, "connection_validation_failed"));
-            }
-
-            let db = web.app.db.lock().expect("db lock");
-            if crate::mcp::bearer_connection(&db, &connector) != Some((endpoint.clone(), setup))
-                || configured_issuer(&db).as_deref() != Some(&claims.iss)
-            {
-                crate::diagnostics::event(&connector, "connection_save", "configuration_changed");
-                return Err((StatusCode::CONFLICT, "connection_configuration_changed"));
-            }
+            let mut db = web.app.db.lock().expect("db lock");
+            let (slack_id, endpoint) =
+                connection_account(&mut db, &web.app.workspace, &claims, &connector)?;
             let owner = crate::auth::LinkedIdentity {
                 issuer: &claims.iss,
                 subject: &claims.sub,
@@ -853,35 +814,34 @@ mod tests {
             page(State(web.clone()), headers.clone()).await.status(),
             StatusCode::OK
         );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let endpoint = format!("http://{}/fixture", listener.local_addr().unwrap());
-        let upstream = tokio::spawn(async move {
-            let router = Router::new().route(
-                "/fixture/api/datasources",
-                get(|headers: HeaderMap| async move {
-                    if headers
-                        .get(header::AUTHORIZATION)
-                        .and_then(|value| value.to_str().ok())
-                        == Some("Bearer valid-fixture-token")
-                    {
-                        Json(json!([])).into_response()
-                    } else {
-                        StatusCode::UNAUTHORIZED.into_response()
-                    }
-                }),
-            );
-            axum::serve(listener, router).await.unwrap();
-        });
+        let endpoint = "http://127.0.0.1:1/fixture";
         {
             let db = web.app.db.lock().unwrap();
             init(&db).unwrap();
             crate::auth::init(&db).unwrap();
             db.execute(
                 "INSERT INTO settings VALUES ('mcp_servers', ?1)",
-                [json!({"fixture":{"url":endpoint,"linked_token":true,"executable":"fixture","bearer":{"validation_path":"/api/datasources","token_env":"FIXTURE_TOKEN"}}}).to_string()],
+                [json!({"fixture":{"url":endpoint,"linked_token":true,"executable":"fixture","bearer":{"token_env":"FIXTURE_TOKEN"}}}).to_string()],
             )
             .unwrap();
         }
+        let http_origin = "https://api.example.com";
+        {
+            let db = web.app.db.lock().unwrap();
+            db.execute(
+                "INSERT INTO settings VALUES ('http_connections', ?1)",
+                [json!({"reports":{"origin":http_origin,
+                    "routes":[{"method":"GET","path":"/reports"}],
+                    "accounts":{(crate::agents::id()):"reports"},
+                    "authentication":{"kind":"linked_bearer"}}})
+                .to_string()],
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            connect_integration(&web.app.db, Some("reports"))["url"],
+            "https://settings.example.com/settings/connections/http:reports"
+        );
         assert_eq!(
             connect_integration(&web.app.db, Some("Fixture"))["url"],
             "https://settings.example.com/settings/connections/fixture"
@@ -944,18 +904,38 @@ mod tests {
                 State(web.clone()),
                 Path("fixture".into()),
                 headers.clone(),
-                payload("rejected-fixture-token")
+                payload("replacement-fixture-token")
             )
             .await
             .status(),
-            StatusCode::UNPROCESSABLE_ENTITY
+            StatusCode::OK
+        );
+        assert_eq!(
+            connection_save(
+                State(web.clone()),
+                Path("http:reports".into()),
+                headers.clone(),
+                payload("http-fixture-token")
+            )
+            .await
+            .status(),
+            StatusCode::OK
         );
         {
             let db = web.app.db.lock().unwrap();
+            assert_eq!(
+                crate::auth::linked_bearer(&db, "http:reports", http_origin, issuer, "T1", "U1")
+                    .unwrap()
+                    .as_deref(),
+                Some("http-fixture-token")
+            );
             let token = |team, sender| {
-                crate::auth::linked_bearer(&db, "fixture", &endpoint, issuer, team, sender).unwrap()
+                crate::auth::linked_bearer(&db, "fixture", endpoint, issuer, team, sender).unwrap()
             };
-            assert_eq!(token("T1", "U1").as_deref(), Some("valid-fixture-token"));
+            assert_eq!(
+                token("T1", "U1").as_deref(),
+                Some("replacement-fixture-token")
+            );
             assert!(token("T1", "U2").is_none());
             assert!(token("T2", "U1").is_none());
             db.execute(
@@ -965,7 +945,6 @@ mod tests {
             .unwrap();
             assert!(token("T1", "U1").is_none());
         }
-        upstream.abort();
         let tampered = assertion.rsplit_once('.').unwrap().0.to_owned() + ".AAAA";
         headers.insert("cf-access-jwt-assertion", tampered.parse().unwrap());
         assert_eq!(

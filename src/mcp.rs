@@ -16,50 +16,9 @@ const MAX_FRAME: u64 = 512 * 1024;
 // Some MCP servers return several megabytes of tool schemas in one response.
 const MAX_TOOLS_LIST_FRAME: u64 = 8 * 1024 * 1024;
 
-const RUNTIMES: [&str; 3] = ["grafana", "github", "paprika"];
+const RUNTIMES: [&str; 2] = ["github", "paprika"];
 
 const CONNECTOR_DIR: &str = "/opt/bruce-mcp";
-const LEGACY_GRAFANA_TOOLS: &[&str] = &[
-    "alerting_manage_routing",
-    "alerting_routing_write",
-    "alerting_rules_read",
-    "alerting_rules_write",
-    "alerting_silences_read",
-    "alerting_silences_write",
-    "analyze_loki_labels",
-    "check_datasources_health",
-    "create_annotation",
-    "create_folder",
-    "delete_annotation",
-    "generate_deeplink",
-    "get_annotation_tags",
-    "get_annotations",
-    "get_dashboard_by_uid",
-    "get_dashboard_panel_queries",
-    "get_dashboard_property",
-    "get_dashboard_summary",
-    "get_datasource",
-    "get_query_examples",
-    "list_dashboard_versions",
-    "list_datasources",
-    "list_loki_label_names",
-    "list_loki_label_values",
-    "list_prometheus_label_names",
-    "list_prometheus_label_values",
-    "list_prometheus_metric_metadata",
-    "list_prometheus_metric_names",
-    "query_loki_logs",
-    "query_loki_patterns",
-    "query_loki_stats",
-    "query_prometheus",
-    "query_prometheus_histogram",
-    "run_panel_query",
-    "search_dashboards",
-    "search_folders",
-    "update_annotation",
-    "update_dashboard",
-];
-
 #[derive(Default)]
 pub struct Server {
     name: String,
@@ -82,15 +41,14 @@ pub struct Server {
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct BearerSetup {
-    pub validation_path: String,
+    #[serde(default, rename = "validation_path")]
+    _legacy_validation_path: Option<String>,
     token_env: String,
 }
 
 impl BearerSetup {
     fn valid(&self) -> bool {
-        self.validation_path.starts_with('/')
-            && self.validation_path.split('/').skip(1).all(filename)
-            && self.token_env.ends_with("_TOKEN")
+        self.token_env.ends_with("_TOKEN")
             && self
                 .token_env
                 .bytes()
@@ -104,27 +62,6 @@ fn builtin_runtime(name: &str) -> Result<Server, &'static str> {
         ..Server::default()
     };
     match name {
-        "grafana" => {
-            server.command = "/usr/local/bin/mcp-grafana".into();
-            server.args = [
-                "--transport",
-                "stdio",
-                "--enabled-tools",
-                "search,dashboard,folder,datasource,prometheus,loki,alerting,annotations,navigation,runpanelquery,examples",
-            ].map(String::from).into();
-            server
-                .env
-                .insert("GRAFANA_USAGE_STATS".into(), "disabled".into());
-            server.editable_url = Some("GRAFANA_URL".into());
-            server.bearer = Some(BearerSetup {
-                validation_path: "/api/datasources".into(),
-                token_env: "GRAFANA_SERVICE_ACCOUNT_TOKEN".into(),
-            });
-            server.secret_files.insert(
-                "GRAFANA_SERVICE_ACCOUNT_TOKEN_FILE".into(),
-                "/run/bruce-mcp/grafana-token".into(),
-            );
-        }
         "github" => {
             server.command = "/usr/local/bin/github-mcp-server".into();
             server.args = vec!["stdio".into()];
@@ -195,8 +132,7 @@ pub fn settings_schema(_: &[String]) -> Value {
             "executable":{"type":"string","description":"Filename of a trusted stdio executable installed in /opt/bruce-mcp"},
             "args":{"type":"array","items":{"type":"string"}},
             "secret_files":{"type":"object","additionalProperties":{"type":"string","description":"Credential filename from the agent's MCP credential directory"}},
-            "bearer":{"type":"object","additionalProperties":false,"required":["validation_path","token_env"],"properties":{
-                "validation_path":{"type":"string","description":"Read-only JSON endpoint path relative to the connector URL"},
+            "bearer":{"type":"object","additionalProperties":false,"required":["token_env"],"properties":{
                 "token_env":{"type":"string","description":"Connector environment variable ending in _TOKEN"}
             }},
             "linked_token":{"type":"boolean","description":"Use the requesting Slack user’s saved bearer credential"},
@@ -212,15 +148,7 @@ pub fn available_runtimes() -> Value {
     Value::Object(
         RUNTIMES
             .into_iter()
-            .filter_map(|name| {
-                let server = builtin_runtime(name).ok()?;
-                Some((
-                    name.into(),
-                    json!({
-                        "requires_url":server.editable_url.is_some()
-                    }),
-                ))
-            })
+            .map(|name| (name.into(), json!({"requires_url": false})))
             .collect(),
     )
 }
@@ -355,7 +283,6 @@ fn configured_servers(value: Value, connector_dir: &str) -> Result<Vec<Server>, 
             server.env.insert(key.clone(), parsed.into());
         }
         server.registration = Some(value[&name].clone());
-        server.default_tool_policy = options.default_tool_policy.unwrap_or_default();
         if let Some(tools) = options.allow_tools {
             if options.default_tool_policy.is_some() || options.tool_policies.is_some() {
                 return Err("allow_tools cannot be combined with explicit MCP tool policies");
@@ -365,7 +292,8 @@ fn configured_servers(value: Value, connector_dir: &str) -> Result<Vec<Server>, 
                 .into_iter()
                 .map(|name| (name, ToolPolicy::Allow))
                 .collect();
-        } else {
+        } else if options.default_tool_policy.is_some() || options.tool_policies.is_some() {
+            server.default_tool_policy = options.default_tool_policy.unwrap_or_default();
             server.tool_policies = options.tool_policies.unwrap_or_default();
         }
         if options.enabled.unwrap_or(true) {
@@ -382,39 +310,6 @@ fn configured_servers(value: Value, connector_dir: &str) -> Result<Vec<Server>, 
     Ok(enabled)
 }
 
-// Save the old Grafana filter as ordinary configuration on existing databases.
-pub fn migrate(db: &rusqlite::Connection) -> rusqlite::Result<()> {
-    let tx = db.unchecked_transaction()?;
-    if tx.execute(
-        "INSERT OR IGNORE INTO settings VALUES ('$mcp_explicit_allowlist', '1')",
-        [],
-    )? == 1
-    {
-        let tools = json!(LEGACY_GRAFANA_TOOLS).to_string();
-        tx.execute(
-            "UPDATE settings SET value=json_set(value, '$.grafana.allow_tools', json(?1))
-             WHERE key='mcp_servers' AND CASE WHEN json_valid(value) THEN
-                 json_type(value, '$.grafana')='object'
-                 AND coalesce(json_type(value, '$.grafana.allow_tools'), 'null')='null'
-                 AND json_type(value, '$.grafana.default_tool_policy') IS NULL
-                 AND json_type(value, '$.grafana.tool_policies') IS NULL
-             END",
-            [&tools],
-        )?;
-        // An old approval card did not disclose that omission would expose all tools.
-        tx.execute(
-            "UPDATE config_approvals SET status='stale'
-             WHERE setting_key='mcp_servers' AND status='pending'
-             AND CASE WHEN json_valid(proposed) THEN
-                 json_type(proposed, '$.grafana')='object'
-                 AND coalesce(json_type(proposed, '$.grafana.allow_tools'), 'null')='null'
-             END",
-            [],
-        )?;
-    }
-    tx.commit()
-}
-
 pub fn encode_options(value: Value, _: &[String]) -> Result<String, &'static str> {
     let raw = value.to_string();
     // Keep each registration list readable in the Slack approval message.
@@ -425,15 +320,13 @@ pub fn encode_options(value: Value, _: &[String]) -> Result<String, &'static str
     Ok(raw)
 }
 
-pub fn bearer_connection(db: &rusqlite::Connection, name: &str) -> Option<(String, BearerSetup)> {
+pub fn bearer_connection(db: &rusqlite::Connection, name: &str) -> Option<String> {
     let server = configured_servers(crate::model::mcp_options(db).ok()?, CONNECTOR_DIR)
         .ok()?
         .into_iter()
         .find(|server| server.name == name)?;
-    Some((
-        server.env.get(server.editable_url.as_ref()?)?.clone(),
-        server.bearer?,
-    ))
+    server.bearer?;
+    server.env.get(server.editable_url.as_ref()?).cloned()
 }
 
 pub fn bearer_connections(db: &rusqlite::Connection) -> Vec<String> {
@@ -522,15 +415,11 @@ impl Server {
 
     fn personal_token(&self, db: &crate::Db) -> Option<String> {
         let sender = self.slack_sender.as_deref()?;
-        let team = std::env::var("SLACK_TEAM_ID").ok()?;
         let db = db.lock().expect("db lock");
-        let issuer = crate::settings::configured_issuer(&db)?;
-        crate::auth::linked_bearer(
+        crate::auth::token_for_sender(
             &db,
             &self.name,
             self.env.get(self.editable_url.as_ref()?)?,
-            &issuer,
-            &team,
             sender,
         )
         .inspect_err(|_| {
@@ -760,13 +649,8 @@ impl Connection {
             command.env(&setup.token_env, token);
         }
         if server.github_oauth {
-            let token = crate::auth::bearer_token(
-                db,
-                crate::auth::BearerSource::GitHubOAuth {
-                    expected_login: None,
-                },
-            )
-            .ok_or_else(|| std::io::Error::other("GitHub sign-in required"))?;
+            let token = crate::github::access_token(db, None)
+                .ok_or_else(|| std::io::Error::other("GitHub sign-in required"))?;
             command.env("GITHUB_PERSONAL_ACCESS_TOKEN", token);
         }
         let mut child = command.spawn()?;
@@ -902,66 +786,14 @@ async fn monitor_connector_stderr(server: &str, stderr: ChildStderr, personal: b
 mod tests {
     use super::*;
 
-    fn grafana() -> Server {
-        builtin_runtime("grafana").unwrap()
-    }
-
     fn configured(value: Value) -> Result<Vec<Server>, &'static str> {
         configured_servers(value, CONNECTOR_DIR)
     }
 
     #[test]
-    fn grafana_policy_and_catalog_access_are_explicit() {
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .build()
-            .unwrap();
-        let conn = rusqlite::Connection::open_in_memory().unwrap();
-        crate::init(&conn).unwrap();
-        let db = std::sync::Arc::new(std::sync::Mutex::new(conn));
-        assert!(rt.block_on(catalog(&db, Some("U1"))).is_empty());
-        let allowed = LEGACY_GRAFANA_TOOLS;
-        for name in [
-            "query_loki_logs",
-            "query_prometheus",
-            "update_dashboard",
-            "alerting_rules_write",
-        ] {
-            assert!(allowed.contains(&name));
-        }
-        for name in ["create_datasource", "update_datasource"] {
-            assert!(!allowed.contains(&name));
-        }
-    }
-
-    #[test]
-    fn grafana_registration_preserves_runtime_controls() {
-        let servers = configured(
-            json!({"grafana":{"url":"https://grafana.example/grafana","allow_tools":["query_loki_logs"]}}),
-        ).unwrap();
-        let server = &servers[0];
-        assert_eq!(server.env["GRAFANA_URL"], "https://grafana.example/grafana");
-        assert_eq!(server.command, grafana().command);
-        assert_eq!(server.secret_files, grafana().secret_files);
-        assert_eq!(server.tool_policy("query_loki_logs"), ToolPolicy::Allow);
-        assert!(
-            configured(json!({"grafana":{"enabled":false}}))
-                .unwrap()
-                .is_empty()
-        );
-        for invalid in [
-            json!({"grafana":{"command":"/bin/sh"}}),
-            json!({"grafana":{"args":[]}}),
-            json!({"grafana":{"url":"https://user:secret@grafana.example"}}),
-            json!({"unknown":{"enabled":true}}),
-        ] {
-            assert!(configured(invalid).is_err());
-        }
-    }
-
-    #[test]
     fn installed_runtimes_require_explicit_registration() {
         assert!(configured(json!({})).unwrap().is_empty());
-        assert!(configured(json!({"grafana":{}})).is_err());
+        assert!(configured(json!({"unknown":{}})).is_err());
         let servers = configured(json!({
             "paprika": {},
             "github": {"allow_tools": ["get_me"]}
@@ -975,32 +807,6 @@ mod tests {
             servers[1].secret_files["PAPRIKA_ACCOUNT_FILE"],
             "/run/bruce-mcp/paprika-account.json"
         );
-    }
-
-    #[test]
-    fn migration_preserves_legacy_grafana_filter_once() {
-        let conn = rusqlite::Connection::open_in_memory().unwrap();
-        crate::init(&conn).unwrap();
-        conn.execute(
-            "DELETE FROM settings WHERE key='$mcp_explicit_allowlist'",
-            [],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO settings VALUES ('mcp_servers', ?1)",
-            [json!({"grafana":{"url":"https://grafana.example"},"github":{}}).to_string()],
-        )
-        .unwrap();
-        migrate(&conn).unwrap();
-        let value = crate::model::mcp_options(&conn).unwrap();
-        assert_eq!(value["grafana"]["allow_tools"], json!(LEGACY_GRAFANA_TOOLS));
-        assert_eq!(value["github"], json!({}));
-        conn.execute(
-            "UPDATE settings SET value=json_remove(value, '$.grafana.allow_tools') WHERE key='mcp_servers'", [],
-        ).unwrap();
-        migrate(&conn).unwrap();
-        let servers = configured(crate::model::mcp_options(&conn).unwrap()).unwrap();
-        assert!(servers[0].default_tool_policy == ToolPolicy::Allow);
     }
 
     #[test]
