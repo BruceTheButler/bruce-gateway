@@ -102,7 +102,11 @@ class Fixture(http.server.BaseHTTPRequestHandler):
         (secondary_sent if auth == "Bearer secondary-bot" else sent).put(data)
         if data["text"] == "echo: <@U98> Tagged public post":
             assert finish_first_reply.wait(timeout=8), "test did not release reply"
-        self.reply({"ok": True, "ts": "10.1"})
+        if self.path == "/api/chat.postMessage" and data.get("thread_ts") == "31.0":
+            self.server.progress_posts = getattr(self.server, "progress_posts", 0) + 1
+            self.reply({"ok": True, "ts": f"31.{self.server.progress_posts}"})
+        else:
+            self.reply({"ok": True, "ts": "10.1"})
 
     def reply(self, result):
         body = json.dumps(result).encode()
@@ -286,22 +290,25 @@ time.sleep(30)
                 seen += 1
                 seen = result("C1", "32.0", "Bruce, please help", resumed=True)
                 send(frame("progress", "C1", "channel", "31.0", "<@U98> Exercise live progress"))
-                first = sent.get(timeout=8)
-                assert (first["channel"], first["thread_ts"], first["text"]) == (
-                    "C1", "31.0", "Found the relevant Slack event."), first
-                assert "ts" not in first, first
-                codex_log.with_suffix(".progress-0").touch()
-                edit = sent.get(timeout=8)
-                assert (edit["channel"], edit["ts"], edit["text"]) == (
-                    "C1", "10.1", "Found the relevant Slack event.\n\nVerified the update timestamp."), edit
-                assert "thread_ts" not in edit, edit
-                codex_log.with_suffix(".progress-1").touch()
-                second_edit = sent.get(timeout=8)
-                assert (second_edit["channel"], second_edit["ts"], second_edit["text"]) == (
-                    "C1", "10.1", edit["text"] + "\n\nConfirmed the final reply uses a separate post."
-                ), second_edit
-                assert "thread_ts" not in second_edit, second_edit
-                codex_log.with_suffix(".progress-2").touch()
+                for segment, (first, followup) in enumerate((
+                    ("Found the relevant Slack event.", "Verified the update timestamp."),
+                    ("Verified the update timestamp.", "Checked the first steer."),
+                    ("Checked the second steer.", "Confirmed the final reply uses a separate post."),
+                ), start=1):
+                    index = 2 * (segment - 1)
+                    if index:
+                        send(frame(f"progress-steer-{index}", "C1", "channel", f"31.{index}0",
+                                   f"Steer {index}", thread_ts="31.0"))
+                    post = sent.get(timeout=8)
+                    assert (post["channel"], post["thread_ts"], post["text"]) == (
+                        "C1", "31.0", first), post
+                    assert "ts" not in post, post
+                    codex_log.with_suffix(f".progress-{index}").touch()
+                    edit = sent.get(timeout=8)
+                    assert (edit["channel"], edit["ts"], edit["text"]) == (
+                        "C1", f"31.{segment}", first + "\n\n" + followup), edit
+                    assert "thread_ts" not in edit, edit
+                    codex_log.with_suffix(f".progress-{index + 1}").touch()
                 seen = result("C1", "31.0", "<@U98> Exercise live progress")
                 upload = frame("EvUpload", "D1", "im", "32.1", "Check the screenshot",
                                user="U1", subtype="file_share", thread_ts="32.0",

@@ -566,6 +566,11 @@ async fn run(
         if let Some(turn) = turn_id.as_deref()
             && steering.acknowledge(&db, &frame, turn)?
         {
+            if !steering.rejected {
+                progress_post = None;
+                last_progress.clear();
+                progress_history.clear();
+            }
             if completion_deadline.is_some() {
                 return Ok(slack.finish(answer));
             }
