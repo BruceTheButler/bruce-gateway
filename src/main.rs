@@ -61,7 +61,7 @@ struct Event {
     subtype: Option<String>,
     bot_id: Option<String>,
     user: Option<String>,
-    channel: String,
+    channel: Option<String>,
     channel_type: Option<String>,
     ts: Option<String>,
     thread_ts: Option<String>,
@@ -140,58 +140,121 @@ fn init(conn: &Connection) -> rusqlite::Result<()> {
     mcp::migrate(conn)
 }
 
+fn log_slack_event(outcome: &str, reason: &str, id: Option<&str>, ts: Option<&str>) {
+    let id = id
+        .filter(|id| {
+            id.starts_with("Ev")
+                && (3..=64).contains(&id.len())
+                && id.bytes().all(|b| b.is_ascii_alphanumeric())
+        })
+        .unwrap_or("-");
+    let ts = ts
+        .filter(|ts| {
+            ts.split_once('.').is_some_and(|(seconds, fraction)| {
+                (1..=16).contains(&seconds.len())
+                    && (1..=9).contains(&fraction.len())
+                    && seconds
+                        .bytes()
+                        .chain(fraction.bytes())
+                        .all(|b| b.is_ascii_digit())
+            })
+        })
+        .unwrap_or("-");
+    diagnostics::detail(
+        "slack_event",
+        "admission",
+        outcome,
+        format_args!("reason={reason} event_id={id} message_ts={ts}"),
+    );
+}
+
 fn enqueue(app: &App, msg: Envelope) -> rusqlite::Result<()> {
-    if msg.kind != "event_callback" || msg.team_id.as_deref() != Some(&app.workspace) {
-        return Ok(());
-    }
-    let (Some(id), Some(e)) = (msg.event_id, msg.event) else {
-        return Ok(());
+    let id = msg.event_id.as_deref();
+    let message_ts = msg.event.as_ref().and_then(|e| e.ts.as_deref());
+    let skip = |reason| {
+        log_slack_event("skipped", reason, id, message_ts);
+        Ok(())
     };
-    if e.kind == "agent_session_stopped" {
-        return match (e.thread_ts, e.user) {
-            (Some(thread), Some(user)) => working::stop(app, &id, &e.channel, &thread, &user),
-            _ => Ok(()),
-        };
+    if msg.kind == "app_rate_limited" {
+        return skip("slack_rate_limited");
+    }
+    if msg.kind != "event_callback" {
+        return skip("unsupported_callback_type");
+    }
+    if msg.team_id.as_deref() != Some(&app.workspace) {
+        return skip("workspace_mismatch");
+    }
+    let (Some(id), Some(e)) = (id, msg.event.as_ref()) else {
+        return skip("missing_event_or_id");
+    };
+    if !matches!(e.kind.as_str(), "message" | "agent_session_stopped") {
+        return skip("unsupported_event_type");
+    }
+    let Some(channel) = e.channel.as_deref().filter(|channel| !channel.is_empty()) else {
+        return skip("missing_channel");
+    };
+    if e.kind == "message" && e.bot_id.is_some() {
+        return skip("bot_message");
     }
     let Some(user) = e.user.as_deref().filter(|user| !user.is_empty()) else {
-        return Ok(());
+        return skip("missing_sender");
     };
-    let is_channel = matches!(e.channel_type.as_deref(), Some("channel" | "group"));
-    if e.kind != "message"
-        || e.subtype.is_some()
-        || e.bot_id.is_some()
-        || (!is_channel && e.channel_type.as_deref() != Some("im"))
-    {
-        return Ok(());
+    if e.kind == "agent_session_stopped" {
+        let Some(thread) = e.thread_ts.as_deref().filter(|thread| !thread.is_empty()) else {
+            return skip("missing_stop_thread");
+        };
+        return working::stop(app, id, channel, thread, user);
     }
-    let Some(text) = e.text else {
-        return Ok(());
+    let subtype = e.subtype.as_deref();
+    if !matches!(subtype, None | Some("file_share" | "thread_broadcast")) {
+        return skip("unsupported_message_subtype");
+    }
+    let is_channel = matches!(e.channel_type.as_deref(), Some("channel" | "group"));
+    if !is_channel && e.channel_type.as_deref() != Some("im") {
+        return skip("unsupported_channel_type");
+    }
+    let thread = if subtype == Some("thread_broadcast") {
+        e.thread_ts.as_deref()
+    } else {
+        e.thread_ts.as_deref().or(e.ts.as_deref())
     };
-    let Some(thread) = e.thread_ts.or(e.ts) else {
-        return Ok(());
+    let Some(thread) = thread.filter(|thread| !thread.is_empty()) else {
+        return skip("missing_message_thread");
+    };
+    let text = match (e.text.as_deref(), subtype) {
+        (None, Some("file_share")) => "[Slack file uploaded]",
+        (Some(text), Some("file_share")) if text.trim().is_empty() => "[Slack file uploaded]",
+        (Some(text), _) => text,
+        (None, _) => return skip("missing_message_text"),
     };
     let mut conn = app.db.lock().expect("db lock");
     if !model::slack_sender_allowed(&conn, user, &app.user)? {
-        return Ok(());
+        return skip("unauthorised_sender");
     }
     let tx = conn.transaction()?;
     let inserted = tx.execute(
         "INSERT OR IGNORE INTO inbox(id,channel,thread,text) VALUES (?1,?2,?3,?4)",
-        params![id, e.channel, thread, text],
+        params![id, channel, thread, text],
     )?;
     if inserted == 1 {
         tx.execute(
             "INSERT INTO inbox_senders(id,sender) VALUES (?1,?2)",
             params![id, user],
         )?;
-        if is_channel || e.channel_type.as_deref() == Some("mpim") {
+        if is_channel {
             tx.execute(
                 "INSERT INTO inbox_shared(id,tagged) VALUES (?1,?2)",
-                params![id, app.identity.tagged(&text, e.blocks.as_ref())],
+                params![id, app.identity.tagged(text, e.blocks.as_ref())],
             )?;
         }
     }
     tx.commit()?;
+    if inserted == 0 {
+        return skip("duplicate_event");
+    }
+    if subtype == Some("file_share") {
+        log_slack_event("queued", "file_share", Some(id), message_ts);
+    }
     Ok(())
 }
 
@@ -287,6 +350,7 @@ async fn events(State(app): State<Arc<App>>, headers: HeaderMap, body: Bytes) ->
         &body,
         unix(),
     ) {
+        diagnostics::event("slack_http", "verify_signature", "rejected");
         return StatusCode::UNAUTHORIZED.into_response();
     }
     let Ok(msg) = serde_json::from_slice::<Envelope>(&body) else {
@@ -297,7 +361,10 @@ async fn events(State(app): State<Arc<App>>, headers: HeaderMap, body: Bytes) ->
     }
     match tokio::task::spawn_blocking(move || enqueue(&app, msg)).await {
         Ok(Ok(())) => StatusCode::OK.into_response(),
-        _ => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        _ => {
+            diagnostics::event("slack_http", "admit_event", "failed");
+            StatusCode::SERVICE_UNAVAILABLE.into_response()
+        }
     }
 }
 
@@ -564,6 +631,49 @@ mod tests {
         assert_eq!(claim(&mut c).unwrap().unwrap().2, "t1");
         assert_eq!(claim(&mut c).unwrap().unwrap().2, "t2");
         assert!(claim(&mut c).unwrap().is_none());
+    }
+    #[test]
+    fn slack_file_shares_queue_turns_on_the_original_thread() {
+        let a = app();
+        for (id, subtype, user, caption) in [
+            ("caption", "file_share", "U1", Some("Check this screenshot")),
+            ("file-only", "file_share", "U1", None),
+            ("blank-caption", "file_share", "U1", Some(" ")),
+            ("edit", "message_changed", "U1", Some("Edited caption")),
+            ("unauthorised", "file_share", "U2", Some("Another upload")),
+        ] {
+            let mut payload = json!({
+                "type": "event_callback", "team_id": "T1", "event_id": id,
+                "event": {
+                    "type": "message", "subtype": subtype, "user": user,
+                    "channel": "D1", "channel_type": "im",
+                    "ts": "2.0", "thread_ts": "1.0",
+                    "files": [{"id": "F1", "mimetype": "image/png"}]
+                }
+            });
+            if let Some(caption) = caption {
+                payload["event"]["text"] = json!(caption);
+            }
+            enqueue(&a, serde_json::from_value(payload).unwrap()).unwrap();
+        }
+        let mut c = a.db.lock().unwrap();
+        while process(&mut c, "U1").unwrap() {}
+        let mut stmt = c
+            .prepare("SELECT channel, thread, request FROM updates ORDER BY id")
+            .unwrap();
+        let queued = stmt
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<(String, String, String)>>>()
+            .unwrap();
+        assert_eq!(
+            queued,
+            [
+                ("D1".into(), "1.0".into(), "Check this screenshot".into()),
+                ("D1".into(), "1.0".into(), "[Slack file uploaded]".into()),
+                ("D1".into(), "1.0".into(), "[Slack file uploaded]".into()),
+            ]
+        );
     }
     #[test]
     fn restart_does_not_blindly_replay_ambiguous_delivery() {

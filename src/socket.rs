@@ -32,7 +32,17 @@ async fn accept(app: Arc<App>, frame: Frame) -> Result<Option<Message>, Failure>
         {
             tokio::task::spawn_blocking(move || crate::approvals::handle(&app, payload)).await??;
         }
-        _ => {}
+        ("hello", _) => {}
+        ("interactive", _) => {
+            crate::diagnostics::event("slack_socket", "admit_envelope", "unsupported_interaction");
+        }
+        _ => {
+            crate::diagnostics::event(
+                "slack_socket",
+                "admit_envelope",
+                "unsupported_envelope_type",
+            );
+        }
     }
     Ok(frame
         .envelope_id

@@ -236,8 +236,10 @@ time.sleep(30)
         with sqlite3.connect(db) as conn:
             return conn.execute("SELECT value FROM settings WHERE key='model'").fetchone()
 
+    gateway_log = state / "gateway-stderr.log"
     for restarted in (False, True):
-        proc = subprocess.Popen([binary], env=env, cwd=gateway_cwd)
+        with gateway_log.open("ab") as stderr:
+            proc = subprocess.Popen([binary], env=env, cwd=gateway_cwd, stderr=stderr)
         try:
             for _ in range(100):
                 try:
@@ -301,6 +303,28 @@ time.sleep(30)
                 assert "thread_ts" not in second_edit, second_edit
                 codex_log.with_suffix(".progress-2").touch()
                 seen = result("C1", "31.0", "<@U98> Exercise live progress")
+                upload = frame("EvUpload", "D1", "im", "32.1", "Check the screenshot",
+                               user="U1", subtype="file_share", thread_ts="32.0",
+                               files=[{"id": "F1", "url_private": "https://files.slack.com/private-fixture"}])
+                send(upload)
+                seen = result("D1", "32.0", "Check the screenshot")
+                broadcast = frame("EvBroadcast", "C1", "channel", "33.1", "<@U98> Broadcast reply",
+                                  subtype="thread_broadcast", thread_ts="33.0")
+                send(broadcast)
+                seen = result("C1", "33.0", "<@U98> Broadcast reply")
+                edit = frame("EvEdit", "D1", "im", "32.2", "private-edit-fixture",
+                             user="U1", subtype="message_changed")
+                send(edit, ignored=True)
+                file_notice = frame("EvFileNotice", "D1", "im", "32.3", "")
+                file_notice["payload"]["event"] = {"type": "file_shared", "channel_id": "D1", "file_id": "F1"}
+                send(file_notice, ignored=True)
+                logs = gateway_log.read_text()
+                assert "reason=file_share event_id=EvUpload message_ts=32.1" in logs, logs
+                assert "reason=unsupported_message_subtype event_id=EvEdit message_ts=32.2" in logs, logs
+                assert "reason=unsupported_event_type event_id=EvFileNotice message_ts=-" in logs, logs
+                assert all(secret not in logs for secret in (
+                    "Check the screenshot", "private-edit-fixture", "private-fixture"
+                )), logs
                 send(frame("d", "C1", "channel", "3.0", "bot", bot_id="B1"), ignored=True)
                 send(frame("e", "D2", "im", "4.0", "unlisted DM", user="U5"), ignored=True)
                 wrong_team = frame("f", "C1", "channel", "5.0", "wrong team")
