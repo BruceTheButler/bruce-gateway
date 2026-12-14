@@ -72,6 +72,8 @@ pub struct Server {
     registration: Option<Value>,
     editable_url: Option<String>,
     github_oauth: bool,
+    linked_token: bool,
+    slack_sender: Option<String>,
     tools: BTreeMap<String, Tool>,
     stateful_connection: Option<tokio::sync::Mutex<Option<Connection>>>,
 }
@@ -153,6 +155,7 @@ struct Options {
     args: Option<Vec<String>>,
     secret_files: Option<BTreeMap<String, String>>,
     stateful: Option<bool>,
+    linked_token: Option<bool>,
     allow_tools: Option<BTreeSet<String>>,
     default_tool_policy: Option<ToolPolicy>,
     tool_policies: Option<BTreeMap<String, ToolPolicy>>,
@@ -167,6 +170,7 @@ pub fn settings_schema(_: &[String]) -> Value {
             "executable":{"type":"string","description":"Filename of a trusted stdio executable installed in /opt/bruce-mcp"},
             "args":{"type":"array","items":{"type":"string"}},
             "secret_files":{"type":"object","additionalProperties":{"type":"string","description":"Credential filename from the agent's MCP credential directory"}},
+            "linked_token":{"type":"boolean","description":"Use the requesting Slack user’s Settings credential for Grafana"},
             "stateful":{"type":"boolean","description":"Reuse the tool-call connection within a turn"},
             "allow_tools":{"type":"array","items":{"type":"string"},"description":"Legacy shorthand for default reject and explicit allow entries. Use by itself."},
             "default_tool_policy":policy,
@@ -283,6 +287,15 @@ fn configured_servers(value: Value, connector_dir: &str) -> Result<Vec<Server>, 
             return Err("invalid_mcp_runtime_name");
         }
         let mut server = configured_runtime(&name, &options, connector_dir)?;
+        if options.linked_token.unwrap_or_default() {
+            if name != "grafana" {
+                return Err("linked bearer credentials are supported by the Grafana runtime");
+            }
+            server.linked_token = true;
+            server
+                .secret_files
+                .remove("GRAFANA_SERVICE_ACCOUNT_TOKEN_FILE");
+        }
         scope_credentials(&mut server)?;
         if let Some(url) = options.url {
             let key = server
@@ -373,11 +386,20 @@ pub fn encode_options(value: Value, _: &[String]) -> Result<String, &'static str
     Ok(raw)
 }
 
-pub async fn catalog(db: &crate::Db) -> Vec<Server> {
-    catalog_in(db, CONNECTOR_DIR).await
+pub fn grafana_endpoint(db: &rusqlite::Connection) -> Option<String> {
+    configured_servers(crate::model::mcp_options(db).ok()?, CONNECTOR_DIR)
+        .ok()?
+        .into_iter()
+        .find(|server| server.name == "grafana")?
+        .env
+        .remove("GRAFANA_URL")
 }
 
-async fn catalog_in(db: &crate::Db, connector_dir: &str) -> Vec<Server> {
+pub async fn catalog(db: &crate::Db, sender: Option<&str>) -> Vec<Server> {
+    catalog_in(db, CONNECTOR_DIR, sender).await
+}
+
+async fn catalog_in(db: &crate::Db, connector_dir: &str, sender: Option<&str>) -> Vec<Server> {
     let options = crate::model::mcp_options(&db.lock().expect("db lock"));
     let servers = match options.and_then(|value| configured_servers(value, connector_dir)) {
         Ok(servers) => servers,
@@ -388,6 +410,17 @@ async fn catalog_in(db: &crate::Db, connector_dir: &str) -> Vec<Server> {
     };
     let mut available = Vec::new();
     for mut server in servers {
+        if server.linked_token {
+            server.slack_sender = sender.map(str::to_owned);
+            if server.personal_token(db).is_none() {
+                crate::diagnostics::event(
+                    &server.name,
+                    "mcp_credential",
+                    "linked_token_unavailable",
+                );
+                continue;
+            }
+        }
         let problem = server.secret_files.values().find_map(|path| {
             use std::io::ErrorKind;
             match std::fs::metadata(path) {
@@ -433,6 +466,25 @@ impl Server {
             .get(name)
             .copied()
             .unwrap_or(self.default_tool_policy)
+    }
+
+    fn personal_token(&self, db: &crate::Db) -> Option<String> {
+        let sender = self.slack_sender.as_deref()?;
+        let team = std::env::var("SLACK_TEAM_ID").ok()?;
+        let db = db.lock().expect("db lock");
+        let issuer = crate::settings::configured_issuer(&db)?;
+        crate::auth::linked_bearer(
+            &db,
+            &self.name,
+            self.env.get("GRAFANA_URL")?,
+            &issuer,
+            &team,
+            sender,
+        )
+        .inspect_err(|_| {
+            crate::diagnostics::event(&self.name, "mcp_credential", "credential_lookup_failed")
+        })
+        .ok()?
     }
 
     fn registration_is_current(&self, db: &crate::Db) -> bool {
@@ -649,6 +701,12 @@ impl Connection {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
+        if server.linked_token {
+            let token = server
+                .personal_token(db)
+                .ok_or_else(|| std::io::Error::other("Linked Grafana credential required"))?;
+            command.env("GRAFANA_SERVICE_ACCOUNT_TOKEN", token);
+        }
         if server.github_oauth {
             let token = crate::auth::bearer_token(
                 db,
@@ -662,9 +720,10 @@ impl Connection {
         let mut child = command.spawn()?;
         let stderr = child.stderr.take().expect("piped stderr");
         let name = server.name.clone();
+        let personal = server.linked_token;
         let turn = crate::diagnostics::TURN.try_with(|id| *id).ok();
         tokio::spawn(async move {
-            let monitor = monitor_connector_stderr(&name, stderr);
+            let monitor = monitor_connector_stderr(&name, stderr, personal);
             if let Some(turn) = turn {
                 crate::diagnostics::TURN.scope(turn, monitor).await;
             } else {
@@ -762,14 +821,14 @@ impl Connection {
     }
 }
 
-async fn monitor_connector_stderr(server: &str, stderr: ChildStderr) {
+async fn monitor_connector_stderr(server: &str, stderr: ChildStderr, personal: bool) {
     let mut stderr = BufReader::new(stderr);
     let mut line = Vec::new();
     loop {
         line.clear();
         match (&mut stderr).take(4096).read_until(b'\n', &mut line).await {
             Ok(0) => return,
-            Ok(_) => {
+            Ok(_) if !personal => {
                 let message = String::from_utf8_lossy(line.strip_suffix(b"\n").unwrap_or(&line));
                 crate::diagnostics::detail(
                     server,
@@ -778,6 +837,7 @@ async fn monitor_connector_stderr(server: &str, stderr: ChildStderr) {
                     format_args!("message={message:?}"),
                 );
             }
+            Ok(_) => {}
             Err(error) => {
                 crate::diagnostics::io_error(server, "mcp_connector_stderr", &error);
                 return;
@@ -806,7 +866,7 @@ mod tests {
         let conn = rusqlite::Connection::open_in_memory().unwrap();
         crate::init(&conn).unwrap();
         let db = std::sync::Arc::new(std::sync::Mutex::new(conn));
-        assert!(rt.block_on(catalog(&db)).is_empty());
+        assert!(rt.block_on(catalog(&db, Some("U1"))).is_empty());
         let allowed = LEGACY_GRAFANA_TOOLS;
         for name in [
             "query_loki_logs",
@@ -933,7 +993,7 @@ for line in sys.stdin:
             .enable_all()
             .build()
             .unwrap();
-        let catalog = || rt.block_on(catalog_in(&db, directory.to_str().unwrap()));
+        let catalog = || rt.block_on(catalog_in(&db, directory.to_str().unwrap(), Some("U1")));
         let approve = |value: Value, receipt: &str| {
             let response = crate::model::config_call(
                 &db,
@@ -1042,6 +1102,8 @@ for line in sys.stdin:
             registration: None,
             editable_url: None,
             github_oauth: false,
+            linked_token: false,
+            slack_sender: None,
             tools: BTreeMap::new(),
             stateful_connection: None,
         };

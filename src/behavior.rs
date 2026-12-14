@@ -123,6 +123,7 @@ fn rich_tag(value: &Value, id: &str) -> bool {
 
 pub struct SlackTurn<'a> {
     pub api: Option<&'a crate::slack_api::SlackApi>,
+    pub requester: Option<&'a str>,
     pub identity: &'a SlackIdentity,
     // None denotes a DM or a turn queued before shared-channel metadata existed.
     pub tagged: Option<bool>,
@@ -196,6 +197,7 @@ mod tests {
         let mut prompt = String::new();
         SlackTurn {
             api: None,
+            requester: None,
             identity: &identity,
             tagged: Some(true),
         }
@@ -208,6 +210,7 @@ mod tests {
         let identity = SlackIdentity::default();
         let optional = SlackTurn {
             api: None,
+            requester: None,
             identity: &identity,
             tagged: Some(false),
         };
@@ -219,6 +222,7 @@ mod tests {
         for tagged in [None, Some(true)] {
             let required = SlackTurn {
                 api: None,
+                requester: None,
                 identity: &identity,
                 tagged,
             };

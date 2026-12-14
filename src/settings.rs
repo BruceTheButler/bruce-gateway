@@ -178,6 +178,12 @@ impl Web {
             .route("/settings/identities", get(page))
             .route("/settings/settings.js", get(script))
             .route("/settings/settings.css", get(style))
+            .route("/settings/connections/grafana", get(grafana_page))
+            .route("/settings/grafana.js", get(grafana_script))
+            .route(
+                "/settings/api/connections/grafana",
+                get(grafana_status).post(grafana_save),
+            )
             .route("/settings/api/identities", get(list).post(save))
             .layer(DefaultBodyLimit::max(4096))
             .with_state(self.clone());
@@ -556,6 +562,168 @@ async fn save(
     }.await)
 }
 
+fn stored_config(db: &Connection) -> Option<Config> {
+    let value = crate::model::web_settings(db).ok()??;
+    config(serde_json::from_str(&value).ok()?).ok()?
+}
+
+pub fn configured_issuer(db: &Connection) -> Option<String> {
+    Some(format!("https://{}", stored_config(db)?.team_hostname))
+}
+
+pub fn grafana_connect(db: &crate::Db) -> Value {
+    let db = db.lock().expect("db lock");
+    match (stored_config(&db), crate::mcp::grafana_endpoint(&db)) {
+        (Some(config), Some(_)) => json!({
+            "url": format!("{}/settings/connections/grafana", config.origin),
+            "message": "Open the Settings link to enter or replace your Grafana service account token."
+        }),
+        _ => {
+            crate::diagnostics::event("settings", "grafana_connect", "setup_unavailable");
+            json!({"error":"Grafana and the Settings website must both be configured."})
+        }
+    }
+}
+
+async fn grafana_page(State(web): State<Web>, headers: HeaderMap) -> Response {
+    asset(
+        web,
+        headers,
+        "text/html; charset=utf-8",
+        include_str!("settings/grafana.html"),
+    )
+    .await
+}
+
+async fn grafana_script(State(web): State<Web>, headers: HeaderMap) -> Response {
+    asset(
+        web,
+        headers,
+        "text/javascript; charset=utf-8",
+        include_str!("settings/grafana.js"),
+    )
+    .await
+}
+
+const LINK_REQUIRED: Failure = (StatusCode::FORBIDDEN, "verified_slack_link_required");
+const GRAFANA_UNAVAILABLE: Failure = (StatusCode::SERVICE_UNAVAILABLE, "grafana_setup_unavailable");
+
+fn grafana_account(web: &Web, claims: &Claims) -> ResultWeb<(String, String)> {
+    let mut db = web.app.db.lock().expect("db lock");
+    record_login(&mut db, claims).map_err(|_| DATABASE)?;
+    let slack_id = crate::auth::linked_slack_id(&db, &claims.iss, &claims.sub, &web.app.workspace)
+        .map_err(|_| DATABASE)?
+        .ok_or(LINK_REQUIRED)?;
+    let endpoint = crate::mcp::grafana_endpoint(&db).ok_or(GRAFANA_UNAVAILABLE)?;
+    Ok((slack_id, endpoint))
+}
+
+async fn grafana_status(State(web): State<Web>, headers: HeaderMap) -> Response {
+    reply(
+        async {
+            let (_, claims) = web.authenticate(&headers).await?;
+            let (slack_id, endpoint) = grafana_account(&web, &claims)?;
+            let db = web.app.db.lock().expect("db lock");
+            let connected = crate::auth::linked_bearer(
+                &db,
+                "grafana",
+                &endpoint,
+                &claims.iss,
+                &web.app.workspace,
+                &slack_id,
+            )
+            .map_err(|_| DATABASE)?
+            .is_some();
+            Ok(Json(json!({"email":claims.email,"connected":connected})).into_response())
+        }
+        .await,
+    )
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TokenInput {
+    token: String,
+}
+
+async fn grafana_save(
+    State(web): State<Web>,
+    headers: HeaderMap,
+    payload: Result<Json<TokenInput>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    reply(
+        async {
+            let (config, claims) = web.authenticate(&headers).await?;
+            if headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) != Some(&config.origin) {
+                return Err((StatusCode::FORBIDDEN, "invalid_origin"));
+            }
+            let Json(input) = payload.map_err(|_| (StatusCode::BAD_REQUEST, "invalid_token"))?;
+            let token = input.token.trim();
+            if token.is_empty()
+                || token.len() > 2048
+                || !token.bytes().all(|byte| byte.is_ascii_graphic())
+            {
+                return Err((StatusCode::BAD_REQUEST, "invalid_token"));
+            }
+            let (slack_id, endpoint) = grafana_account(&web, &claims)?;
+            let validation_url = format!("{}/api/datasources", endpoint.trim_end_matches('/'));
+            let response = web
+                .client
+                .get(validation_url)
+                .bearer_auth(token)
+                .send()
+                .await
+                .map_err(|err| {
+                    let reason = if err.is_timeout() {
+                        "grafana_validation_timeout"
+                    } else {
+                        "grafana_unreachable"
+                    };
+                    (StatusCode::BAD_GATEWAY, reason)
+                })?;
+            let status = response.status();
+            if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
+                return Err((StatusCode::UNPROCESSABLE_ENTITY, "grafana_token_rejected"));
+            }
+            if status != StatusCode::OK
+                || !response
+                    .headers()
+                    .get(header::CONTENT_TYPE)
+                    .and_then(|value| value.to_str().ok())
+                    .is_some_and(|value| value.split(';').next() == Some("application/json"))
+            {
+                crate::diagnostics::detail(
+                    "settings",
+                    "grafana_validate_token",
+                    "unexpected_response",
+                    format_args!("upstream_status={}", status.as_u16()),
+                );
+                return Err((StatusCode::BAD_GATEWAY, "grafana_validation_failed"));
+            }
+
+            let db = web.app.db.lock().expect("db lock");
+            if crate::mcp::grafana_endpoint(&db).as_deref() != Some(&endpoint)
+                || configured_issuer(&db).as_deref() != Some(&claims.iss)
+            {
+                return Err((StatusCode::CONFLICT, "grafana_configuration_changed"));
+            }
+            let owner = crate::auth::LinkedIdentity {
+                issuer: &claims.iss,
+                subject: &claims.sub,
+                team: &web.app.workspace,
+                slack_id: &slack_id,
+            };
+            if !crate::auth::save_linked_bearer(&db, "grafana", &endpoint, owner, token)
+                .map_err(|_| DATABASE)?
+            {
+                return Err(LINK_REQUIRED);
+            }
+            Ok(Json(json!({"connected":true})).into_response())
+        }
+        .await,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -624,7 +792,13 @@ mod tests {
             identity: crate::behavior::SlackIdentity::resolve("http://127.0.0.1:1", "test", "T1")
                 .await,
         });
-        let web = Web::new(app, slack).unwrap();
+        let mut web = Web::new(app, slack).unwrap();
+        web.client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(8))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
         let mut headers = HeaderMap::new();
         headers.insert(
             "cf-access-authenticated-user-email",
@@ -648,6 +822,106 @@ mod tests {
             page(State(web.clone()), headers.clone()).await.status(),
             StatusCode::OK
         );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}/grafana", listener.local_addr().unwrap());
+        let upstream = tokio::spawn(async move {
+            let router = Router::new().route(
+                "/grafana/api/datasources",
+                get(|headers: HeaderMap| async move {
+                    if headers
+                        .get(header::AUTHORIZATION)
+                        .and_then(|value| value.to_str().ok())
+                        == Some("Bearer valid-fixture-token")
+                    {
+                        Json(json!([])).into_response()
+                    } else {
+                        StatusCode::UNAUTHORIZED.into_response()
+                    }
+                }),
+            );
+            axum::serve(listener, router).await.unwrap();
+        });
+        {
+            let db = web.app.db.lock().unwrap();
+            init(&db).unwrap();
+            crate::auth::init(&db).unwrap();
+            db.execute(
+                "INSERT INTO settings VALUES ('mcp_servers', ?1)",
+                [json!({"grafana":{"url":endpoint,"linked_token":true}}).to_string()],
+            )
+            .unwrap();
+        }
+        let payload = |token: &str| {
+            Ok(Json(TokenInput {
+                token: token.into(),
+            }))
+        };
+        assert_eq!(
+            grafana_save(
+                State(web.clone()),
+                headers.clone(),
+                payload("valid-fixture-token")
+            )
+            .await
+            .status(),
+            StatusCode::FORBIDDEN
+        );
+        headers.insert(
+            header::ORIGIN,
+            "https://settings.example.com".parse().unwrap(),
+        );
+        assert_eq!(
+            grafana_save(
+                State(web.clone()),
+                headers.clone(),
+                payload("valid-fixture-token")
+            )
+            .await
+            .status(),
+            StatusCode::FORBIDDEN
+        );
+        let issuer = "https://example.cloudflareaccess.com";
+        {
+            let db = web.app.db.lock().unwrap();
+            db.execute("INSERT INTO settings_people (issuer,google_email,google_subject,slack_team,slack_username,slack_id)
+                VALUES (?1,'owner@example.com','fixture-user','T1','owner','U1')", [issuer]).unwrap();
+        }
+        assert_eq!(
+            grafana_save(
+                State(web.clone()),
+                headers.clone(),
+                payload("valid-fixture-token")
+            )
+            .await
+            .status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            grafana_save(
+                State(web.clone()),
+                headers.clone(),
+                payload("rejected-fixture-token")
+            )
+            .await
+            .status(),
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+        {
+            let db = web.app.db.lock().unwrap();
+            let token = |team, sender| {
+                crate::auth::linked_bearer(&db, "grafana", &endpoint, issuer, team, sender).unwrap()
+            };
+            assert_eq!(token("T1", "U1").as_deref(), Some("valid-fixture-token"));
+            assert!(token("T1", "U2").is_none());
+            assert!(token("T2", "U1").is_none());
+            db.execute(
+                "UPDATE settings_people SET google_subject='other-subject'",
+                [],
+            )
+            .unwrap();
+            assert!(token("T1", "U1").is_none());
+        }
+        upstream.abort();
         let tampered = assertion.rsplit_once('.').unwrap().0.to_owned() + ".AAAA";
         headers.insert("cf-access-jwt-assertion", tampered.parse().unwrap());
         assert_eq!(
