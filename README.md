@@ -64,12 +64,14 @@ members added through the setting. An empty list or `null` admits only
 the initial member.
 
 Use `configuration` to propose the complete `mcp_servers` registration object,
-then approve it in Slack. For example, `{"github":{},"paprika":{},"grafana":{"url":"https://grafana.example"}}`
-enables all three runtimes on an image with their executables. GitHub uses the
-agent's verified GitHub CLI account. Grafana and Paprika use the credential
-files `grafana-token` and `paprika-account.json` under `/run/bruce-mcp` for the
-default agent and under the agent's `state_dir/mcp` for secondary agents. Each
-agent keeps its approved list in SQLite.
+then approve it in Slack. Each agent keeps its approved list in SQLite.
+The deployment image can provide named bearer-token runtimes as JSON files in
+`/etc/bruce-mcp/runtimes`. Each file declares an executable basename in
+`/opt/bruce-mcp`, optional `args`, `env` and `secret_files`, the `url_env`
+variable, a `bearer` object with `validation_path` and `token_env`, and a default
+`allow_tools` list. Deploy these files with the connector executable under
+operator control. Registration can then supply the URL and override the tool
+policy without changing the gateway image's source.
 
 The runtime image can install additional trusted stdio MCP executables in
 `/opt/bruce-mcp`. Keep that directory under deployment control and install only
@@ -107,8 +109,8 @@ to keep secrets out of call arguments.
 
 Existing `allow_tools` lists still work as shorthand for default `reject`
 with explicit `allow` entries. An empty list exposes no tools. Specify either
-the shorthand or the policy fields for a connector. On upgrade, existing
-Grafana registrations without a filter retain the previous tool list.
+the shorthand or the policy fields for a connector. Deployment runtimes use
+their declared allowlist when a registration omits a tool policy.
 
 ## Per-agent sandbox configuration
 

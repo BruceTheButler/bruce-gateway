@@ -163,7 +163,7 @@ def serve():
             elif prompt == "Could you get my GitHub account connected so you can work with my repos?":
                 settings = call("configuration", {"action": "get", "key": "mcp_servers"})
                 assert settings["value"] == {}, settings
-                assert set(settings["available_runtimes"]) == {"paprika", "grafana", "github"}, settings
+                assert set(settings["available_runtimes"]) == {"paprika", "github"}, settings
                 result = call("github_sign_in", {})
                 assert result["status"] == "queued", result
                 answer = "I'll start GitHub sign-in here."

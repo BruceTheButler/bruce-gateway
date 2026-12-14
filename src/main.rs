@@ -137,8 +137,7 @@ fn init(conn: &Connection) -> rusqlite::Result<()> {
     github::init(conn)?;
     turns::init(conn)?;
     settings::init(conn)?;
-    auth::init(conn)?;
-    mcp::migrate(conn)
+    auth::init(conn)
 }
 
 fn log_slack_event(outcome: &str, reason: &str, id: Option<&str>, ts: Option<&str>) {

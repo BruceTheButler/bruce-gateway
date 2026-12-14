@@ -7,7 +7,6 @@
 !tests/
 !tests/*.py
 !tests/run.sh
-!tests/grafana-fixture.json
 !repository/
 !repository/worker.py
 !sandbox/
