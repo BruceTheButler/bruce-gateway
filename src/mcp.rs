@@ -72,6 +72,7 @@ pub struct Server {
     registration: Option<Value>,
     editable_url: Option<String>,
     github_oauth: bool,
+    forward_stderr: bool,
     tools: BTreeMap<String, Tool>,
     stateful_connection: Option<tokio::sync::Mutex<Option<Connection>>>,
 }
@@ -153,6 +154,7 @@ struct Options {
     args: Option<Vec<String>>,
     secret_files: Option<BTreeMap<String, String>>,
     stateful: Option<bool>,
+    forward_stderr: Option<bool>,
     allow_tools: Option<BTreeSet<String>>,
     default_tool_policy: Option<ToolPolicy>,
     tool_policies: Option<BTreeMap<String, ToolPolicy>>,
@@ -167,6 +169,7 @@ pub fn settings_schema(_: &[String]) -> Value {
             "executable":{"type":"string","description":"Filename of a trusted stdio executable installed in /opt/bruce-mcp"},
             "args":{"type":"array","items":{"type":"string"}},
             "secret_files":{"type":"object","additionalProperties":{"type":"string","description":"Credential filename from the agent's MCP credential directory"}},
+            "forward_stderr":{"type":"boolean","description":"Forward this connector’s stderr to gateway logs. The connector is responsible for sanitising its output."},
             "stateful":{"type":"boolean","description":"Reuse the tool-call connection within a turn"},
             "allow_tools":{"type":"array","items":{"type":"string"},"description":"Legacy shorthand for default reject and explicit allow entries. Use by itself."},
             "default_tool_policy":policy,
@@ -210,6 +213,7 @@ fn configured_runtime(
             || options.args.is_some()
             || options.secret_files.is_some()
             || options.stateful.is_some()
+            || options.forward_stderr.is_some()
         {
             return Err("builtin_runtime_launch_options");
         }
@@ -242,6 +246,7 @@ fn configured_runtime(
         command: format!("{connector_dir}/{executable}"),
         args,
         secret_files,
+        forward_stderr: options.forward_stderr.unwrap_or_default(),
         stateful_connection: options
             .stateful
             .unwrap_or_default()
@@ -647,7 +652,11 @@ impl Connection {
             .current_dir("/")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
+            .stderr(if server.forward_stderr {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
             .kill_on_drop(true);
         if server.github_oauth {
             let token = crate::auth::bearer_token(
@@ -660,17 +669,18 @@ impl Connection {
             command.env("GITHUB_PERSONAL_ACCESS_TOKEN", token);
         }
         let mut child = command.spawn()?;
-        let stderr = child.stderr.take().expect("piped stderr");
-        let name = server.name.clone();
-        let turn = crate::diagnostics::TURN.try_with(|id| *id).ok();
-        tokio::spawn(async move {
-            let monitor = monitor_connector_stderr(&name, stderr);
-            if let Some(turn) = turn {
-                crate::diagnostics::TURN.scope(turn, monitor).await;
-            } else {
-                monitor.await;
-            }
-        });
+        if let Some(stderr) = child.stderr.take() {
+            let name = server.name.clone();
+            let turn = crate::diagnostics::TURN.try_with(|id| *id).ok();
+            tokio::spawn(async move {
+                let monitor = monitor_connector_stderr(&name, stderr);
+                if let Some(turn) = turn {
+                    crate::diagnostics::TURN.scope(turn, monitor).await;
+                } else {
+                    monitor.await;
+                }
+            });
+        }
         Ok(Self {
             input: child.stdin.take().expect("piped stdin"),
             output: BufReader::new(child.stdout.take().expect("piped stdout")),
@@ -762,83 +772,27 @@ impl Connection {
     }
 }
 
-// Child output may contain credentials and remote bodies. Emit only
-// fixed reason codes for recognised mcp-remote and Node diagnostics.
-fn connector_failure_reason(line: &[u8]) -> Option<&'static str> {
-    let line = std::str::from_utf8(line).ok()?.trim();
-    let message = line
-        .strip_prefix('[')
-        .and_then(|line| line.split_once("] "))
-        .filter(|(pid, _)| !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit()))
-        .map_or(line, |(_, message)| message);
-    let fatal = message.strip_prefix("Fatal error: ");
-    let message = fatal.unwrap_or(message);
-    let message = message.strip_prefix("Error: ").unwrap_or(message);
-    if message.starts_with("The remote server answered 401 Unauthorized, and --no-oauth is set") {
-        Some("upstream_unauthorized")
-    } else if let Some((status, _)) = message
-        .strip_prefix("Received error (status ")
-        .and_then(|message| message.split_once("):"))
-        .or_else(|| {
-            message
-                .strip_prefix("data: { status: ")?
-                .split_once(", statusText:")
-        })
-    {
-        match status.parse::<u16>().ok()? {
-            400 => Some("upstream_bad_request"),
-            401 => Some("upstream_unauthorized"),
-            403 => Some("upstream_forbidden"),
-            404 => Some("upstream_not_found"),
-            429 => Some("upstream_rate_limited"),
-            500..=599 => Some("upstream_server_error"),
-            _ => None,
-        }
-    } else if message.starts_with("[cause]: Error: getaddrinfo ") {
-        Some("dns_lookup_failed")
-    } else if message.starts_with("[cause]: Error: connect ") {
-        Some("upstream_connect_failed")
-    } else if message.starts_with("Connection error: TypeError: fetch failed") {
-        Some("upstream_fetch_failed")
-    } else if message.starts_with("Could not read the header file ") {
-        Some("header_file_unreadable")
-    } else if message.starts_with("SystemError [ERR_SYSTEM_ERROR]: A system error occurred: uv_os_homedir returned ")
-        || message.starts_with("Error creating config directory: SystemError [ERR_SYSTEM_ERROR]: A system error occurred: uv_os_homedir returned ")
-    {
-        Some("connector_home_directory_unavailable")
-    } else if message.starts_with("Error creating config directory:") {
-        Some("connector_config_directory_unavailable")
-    } else if message.starts_with("Cannot find module ") {
-        Some("connector_module_missing")
-    } else if fatal.is_some() {
-        Some("unclassified_connector_fatal_error")
-    } else {
-        None
-    }
-}
-
 async fn monitor_connector_stderr(server: &str, stderr: ChildStderr) {
     let mut stderr = BufReader::new(stderr);
-    let mut partial = false;
-    let mut reported = BTreeSet::new();
     let mut line = Vec::new();
     loop {
         line.clear();
-        if matches!(
-            (&mut stderr).take(4096).read_until(b'\n', &mut line).await,
-            Ok(0) | Err(_)
-        ) {
-            return;
+        match (&mut stderr).take(4096).read_until(b'\n', &mut line).await {
+            Ok(0) => return,
+            Ok(_) => {
+                let message = String::from_utf8_lossy(line.strip_suffix(b"\n").unwrap_or(&line));
+                crate::diagnostics::detail(
+                    server,
+                    "mcp_connector",
+                    "stderr",
+                    format_args!("message={message:?}"),
+                );
+            }
+            Err(error) => {
+                crate::diagnostics::io_error(server, "mcp_connector_stderr", &error);
+                return;
+            }
         }
-        let complete = line.ends_with(b"\n");
-        if !partial
-            && (complete || line.len() < 4096)
-            && let Some(reason) = connector_failure_reason(&line)
-            && reported.insert(reason)
-        {
-            crate::diagnostics::event(server, "mcp_connector", reason);
-        }
-        partial = !complete;
     }
 }
 
@@ -855,43 +809,14 @@ mod tests {
     }
 
     #[test]
-    fn connector_diagnostics_use_fixed_reason_codes() {
-        assert_eq!(
-            connector_failure_reason(
-                b"[345] The remote server answered 401 Unauthorized, and --no-oauth is set"
-            ),
-            Some("upstream_unauthorized")
-        );
-        assert_eq!(
-            connector_failure_reason(b"  [cause]: Error: getaddrinfo EAI_AGAIN private.example"),
-            Some("dns_lookup_failed")
-        );
-        assert_eq!(
-            connector_failure_reason(b"[345] Received error (status 503): private response"),
-            Some("upstream_server_error")
-        );
-        assert_eq!(
-            connector_failure_reason(
-                b"[471] Fatal error: Error: Could not read the header file /private: ENOENT"
-            ),
-            Some("header_file_unreadable")
-        );
-        assert_eq!(
-            connector_failure_reason(b"[1352] Error creating config directory: SystemError [ERR_SYSTEM_ERROR]: A system error occurred: uv_os_homedir returned ENOENT (no such file or directory)"),
-            Some("connector_home_directory_unavailable")
-        );
-        assert_eq!(
-            connector_failure_reason(b"[471] Fatal error: Error: private unrecognised payload"),
-            Some("unclassified_connector_fatal_error")
-        );
-        assert_eq!(
-            connector_failure_reason(b"  data: { status: 403, statusText: 'Forbidden', text: 'private fixture response' }"),
-            Some("upstream_forbidden")
-        );
-        assert_eq!(
-            connector_failure_reason(b"Authorization: Bearer private"),
-            None
-        );
+    fn stderr_forwarding_is_explicit() {
+        let servers = configured(json!({
+            "enabled_connector": {"executable": "enabled", "forward_stderr": true},
+            "other_connector": {"executable": "other"}
+        }))
+        .unwrap();
+        assert!(servers[0].forward_stderr);
+        assert!(!servers[1].forward_stderr);
     }
 
     #[test]
@@ -1138,6 +1063,7 @@ for line in sys.stdin:
             registration: None,
             editable_url: None,
             github_oauth: false,
+            forward_stderr: false,
             tools: BTreeMap::new(),
             stateful_connection: None,
         };
