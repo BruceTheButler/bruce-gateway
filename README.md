@@ -367,15 +367,16 @@ the Access issuer and subject and Slack workspace and member IDs once resolved.
 Links do not grant Slack, Cloudflare Access, agent, or connection permissions.
 Other signed-in users can see their own link status.
 
-### Grafana credentials in Settings
+### Linked bearer credentials
 
-Once Slack and Google identities are linked, a request to connect Grafana
-returns the Settings link for saving a service account token. The gateway tests
-the token against the registered Grafana instance's data source API before
-saving it under the linked identity.
+Ask Bruce to connect a registered integration. The Settings page uses your
+verified Google–Slack link, validates the token with the connector's read-only
+JSON endpoint, and stores it for your linked identity, connector and URL.
 
-To switch the Grafana MCP to per-user credentials, set `linked_token: true` on
-its existing `mcp_servers` entry through configuration approval. Users can save
-tokens before the switch. With this mode active, Grafana tools require a saved
-credential for the current Slack sender and instance. Existing registrations
-without the option continue to use the mounted token.
+Custom stdio connectors can register a `url` and a `bearer` object with
+`validation_path` and `token_env` in the approved `mcp_servers` setting.
+The subprocess receives the configured base URL in `CONNECTOR_URL`.
+With `linked_token: true` it also receives the requesting user's token in the
+declared environment variable. This mode requires a stateless connector.
+Set up credentials before switching an existing connector to per-user mode.
+Built-in runtimes can supply their own bearer setup metadata.
