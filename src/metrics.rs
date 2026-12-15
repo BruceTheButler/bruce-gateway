@@ -191,6 +191,22 @@ fn subagent_metrics(db: &Connection, registry: &Registry) -> rusqlite::Result<()
     Ok(())
 }
 
+fn credential_service_metrics(db: &Connection, registry: &Registry) -> rusqlite::Result<()> {
+    let count = db.query_row(
+        "SELECT count(*) FROM agent_settings s, json_each(s.value) WHERE s.key=?1",
+        [crate::credential_services::KEY],
+        |row| row.get(0),
+    )?;
+    let gauge = IntGauge::new(
+        "bruce_gateway_credential_service_definitions",
+        "Configured credential service definitions across agent workers.",
+    )
+    .unwrap();
+    gauge.set(count);
+    registry.register(Box::new(gauge)).unwrap();
+    Ok(())
+}
+
 pub(crate) async fn scrape(State(db): State<Db>) -> Response {
     LazyLock::force(&BUILD);
     LazyLock::force(&HTTP_ACTIVE);
@@ -202,6 +218,7 @@ pub(crate) async fn scrape(State(db): State<Db>) -> Response {
         let db = db.lock().expect("db lock");
         let registry = queue_metrics(&db)?;
         subagent_metrics(&db, &registry)?;
+        credential_service_metrics(&db, &registry)?;
         Ok::<_, rusqlite::Error>((registry, websocket::gather(&db)?))
     })
     .await
