@@ -24,20 +24,20 @@ pub struct LinkedIdentity<'a> {
 
 pub fn save_linked_bearer(
     db: &rusqlite::Connection,
-    provider: &str,
+    service: &str,
     endpoint: &str,
     owner: LinkedIdentity<'_>,
     token: &str,
 ) -> rusqlite::Result<bool> {
     let count = db.execute(
-        "INSERT INTO integration_accounts (provider, endpoint, account, secret, all_agents)
+        "INSERT INTO integration_accounts (service, endpoint, account, secret, all_agents)
          SELECT ?1, ?2, json_array(issuer, google_subject, slack_team, slack_id),
                 json_object('kind', 'bearer', 'token', ?7), 0
          FROM settings_people
          WHERE issuer=?3 AND google_subject=?4 AND slack_team=?5 AND slack_id=?6
          ON CONFLICT DO UPDATE SET secret=excluded.secret",
         rusqlite::params![
-            provider,
+            service,
             endpoint,
             owner.issuer,
             owner.subject,
@@ -51,7 +51,7 @@ pub fn save_linked_bearer(
 
 pub fn linked_bearer(
     db: &rusqlite::Connection,
-    provider: &str,
+    service: &str,
     endpoint: &str,
     issuer: &str,
     team: &str,
@@ -61,8 +61,8 @@ pub fn linked_bearer(
     db.query_row(
         "SELECT json_extract(c.secret, '$.token') FROM integration_accounts c
          JOIN settings_people p ON c.account=json_array(p.issuer,p.google_subject,p.slack_team,p.slack_id)
-         WHERE c.provider=?1 AND c.endpoint=?2 AND p.issuer=?3 AND p.slack_team=?4 AND p.slack_id=?5",
-        [provider, endpoint, issuer, team, sender],
+         WHERE c.service=?1 AND c.endpoint=?2 AND p.issuer=?3 AND p.slack_team=?4 AND p.slack_id=?5",
+        [service, endpoint, issuer, team, sender],
         |row| row.get(0),
     ).optional()
 }
@@ -126,7 +126,7 @@ pub fn new_account_id(db: &rusqlite::Connection) -> rusqlite::Result<String> {
 
 pub fn save_account(
     db: &mut rusqlite::Connection,
-    provider: &str,
+    service: &str,
     endpoint: &str,
     access: &AccountAccess,
     secret: Option<&AccountSecret>,
@@ -139,33 +139,33 @@ pub fn save_account(
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     if let Some(secret) = secret {
         tx.execute(
-            "INSERT INTO integration_accounts (provider,endpoint,account,secret,all_agents,label) VALUES (?1,?2,?3,?4,?5,?6)
-             ON CONFLICT(provider,endpoint,account) DO UPDATE SET secret=excluded.secret,all_agents=excluded.all_agents,label=COALESCE(excluded.label,integration_accounts.label)",
-            params![provider,endpoint,access.account,secret,access.all_agents,access.label],
+            "INSERT INTO integration_accounts (service,endpoint,account,secret,all_agents,label) VALUES (?1,?2,?3,?4,?5,?6)
+             ON CONFLICT(service,endpoint,account) DO UPDATE SET secret=excluded.secret,all_agents=excluded.all_agents,label=COALESCE(excluded.label,integration_accounts.label)",
+            params![service,endpoint,access.account,secret,access.all_agents,access.label],
         )?;
     } else if tx.execute(
-        "UPDATE integration_accounts SET all_agents=?4,label=COALESCE(?5,label) WHERE provider=?1 AND endpoint=?2 AND account=?3",
-        params![provider,endpoint,access.account,access.all_agents,access.label],
+        "UPDATE integration_accounts SET all_agents=?4,label=COALESCE(?5,label) WHERE service=?1 AND endpoint=?2 AND account=?3",
+        params![service,endpoint,access.account,access.all_agents,access.label],
     )? == 0 {
         return Err(rusqlite::Error::QueryReturnedNoRows);
     }
     for table in ["integration_account_grants", "integration_account_defaults"] {
         tx.execute(
-            &format!("DELETE FROM {table} WHERE provider=?1 AND endpoint=?2 AND account=?3"),
-            params![provider, endpoint, access.account],
+            &format!("DELETE FROM {table} WHERE service=?1 AND endpoint=?2 AND account=?3"),
+            params![service, endpoint, access.account],
         )?;
     }
     for agent in &access.agents {
         tx.execute(
             "INSERT INTO integration_account_grants VALUES (?1,?2,?3,?4)",
-            params![provider, endpoint, access.account, agent],
+            params![service, endpoint, access.account, agent],
         )?;
     }
     for agent in &access.defaults {
         tx.execute(
             "INSERT INTO integration_account_defaults VALUES (?1,?2,?3,?4)
-             ON CONFLICT(provider,endpoint,agent_id) DO UPDATE SET account=excluded.account",
-            params![provider, endpoint, agent, access.account],
+             ON CONFLICT(service,endpoint,agent_id) DO UPDATE SET account=excluded.account",
+            params![service, endpoint, agent, access.account],
         )?;
     }
     tx.commit()
@@ -173,27 +173,27 @@ pub fn save_account(
 
 pub fn account_access(
     db: &rusqlite::Connection,
-    provider: &str,
+    service: &str,
     endpoint: &str,
 ) -> rusqlite::Result<Vec<AccountAccess>> {
     let mut statement = db.prepare(
         "SELECT account,all_agents,label FROM integration_accounts
-         WHERE provider=?1 AND endpoint=?2 ORDER BY account",
+         WHERE service=?1 AND endpoint=?2 ORDER BY account",
     )?;
     let mut grants = db.prepare(
-        "SELECT agent_id FROM integration_account_grants WHERE provider=?1 AND endpoint=?2 AND account=?3 ORDER BY agent_id",
+        "SELECT agent_id FROM integration_account_grants WHERE service=?1 AND endpoint=?2 AND account=?3 ORDER BY agent_id",
     )?;
     let mut defaults = db.prepare(
-        "SELECT agent_id FROM integration_account_defaults WHERE provider=?1 AND endpoint=?2 AND account=?3 ORDER BY agent_id",
+        "SELECT agent_id FROM integration_account_defaults WHERE service=?1 AND endpoint=?2 AND account=?3 ORDER BY agent_id",
     )?;
     statement
-        .query_map([provider, endpoint], |row| {
+        .query_map([service, endpoint], |row| {
             let account: String = row.get(0)?;
             let agents = grants
-                .query_map([provider, endpoint, &account], |r| r.get(0))?
+                .query_map([service, endpoint, &account], |r| r.get(0))?
                 .collect::<rusqlite::Result<_>>()?;
             let defaults = defaults
-                .query_map([provider, endpoint, &account], |r| r.get(0))?
+                .query_map([service, endpoint, &account], |r| r.get(0))?
                 .collect::<rusqlite::Result<_>>()?;
             Ok(AccountAccess {
                 account,
@@ -208,7 +208,7 @@ pub fn account_access(
 
 pub fn eligible_accounts(
     db: &rusqlite::Connection,
-    provider: &str,
+    service: &str,
     endpoint: &str,
     agent: &str,
 ) -> rusqlite::Result<Vec<(String, bool)>> {
@@ -216,20 +216,20 @@ pub fn eligible_accounts(
         "SELECT a.account,COALESCE(d.account=a.account,0)
          FROM integration_accounts a
          LEFT JOIN integration_account_defaults d
-           ON d.provider=a.provider AND d.endpoint=a.endpoint AND d.agent_id=?3
-         WHERE a.provider=?1 AND a.endpoint=?2 AND
+           ON d.service=a.service AND d.endpoint=a.endpoint AND d.agent_id=?3
+         WHERE a.service=?1 AND a.endpoint=?2 AND
            (a.all_agents OR EXISTS(SELECT 1 FROM integration_account_grants g
-             WHERE g.provider=a.provider AND g.endpoint=a.endpoint AND g.account=a.account AND g.agent_id=?3))
+             WHERE g.service=a.service AND g.endpoint=a.endpoint AND g.account=a.account AND g.agent_id=?3))
          ORDER BY a.account",
     )?;
     statement
-        .query_map([provider, endpoint, agent], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .query_map([service, endpoint, agent], |r| Ok((r.get(0)?, r.get(1)?)))?
         .collect()
 }
 
 pub fn account_secret(
     db: &rusqlite::Connection,
-    provider: &str,
+    service: &str,
     endpoint: &str,
     agent: &str,
     account: &str,
@@ -237,10 +237,10 @@ pub fn account_secret(
     use rusqlite::OptionalExtension;
     db.query_row(
         "SELECT a.secret FROM integration_accounts a
-         WHERE a.provider=?1 AND a.endpoint=?2 AND a.account=?4 AND
+         WHERE a.service=?1 AND a.endpoint=?2 AND a.account=?4 AND
            (a.all_agents OR EXISTS(SELECT 1 FROM integration_account_grants g
-             WHERE g.provider=a.provider AND g.endpoint=a.endpoint AND g.account=a.account AND g.agent_id=?3))",
-        [provider,endpoint,agent,account],
+             WHERE g.service=a.service AND g.endpoint=a.endpoint AND g.account=a.account AND g.agent_id=?3))",
+        [service,endpoint,agent,account],
         |row| {
             let secret = row.get::<_,String>(0)?;
             serde_json::from_str(&secret).map_err(|error|
@@ -251,7 +251,7 @@ pub fn account_secret(
 
 pub fn replace_account_secret(
     db: &mut rusqlite::Connection,
-    provider: &str,
+    service: &str,
     endpoint: &str,
     agent: &str,
     account: &str,
@@ -259,20 +259,20 @@ pub fn replace_account_secret(
     updated: &AccountSecret,
 ) -> rusqlite::Result<bool> {
     let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    if account_secret(&tx, provider, endpoint, agent, account)?.as_ref() != Some(previous) {
+    if account_secret(&tx, service, endpoint, agent, account)?.as_ref() != Some(previous) {
         return Ok(false);
     }
     let secret = serde_json::to_string(updated)
         .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
     tx.execute(
-        "UPDATE integration_accounts SET secret=?4 WHERE provider=?1 AND endpoint=?2 AND account=?3",
-        rusqlite::params![provider, endpoint, account, secret],
+        "UPDATE integration_accounts SET secret=?4 WHERE service=?1 AND endpoint=?2 AND account=?3",
+        rusqlite::params![service, endpoint, account, secret],
     )?;
     tx.commit()?;
     Ok(true)
 }
 
-const GITHUB_DEVICE_PROVIDER: &str = "github-device";
+const GITHUB_CREDENTIAL_SERVICE: &str = "github";
 const GITHUB_ENDPOINT: &str = "https://github.com/";
 
 pub fn save_github_token(
@@ -286,9 +286,19 @@ pub fn save_github_token(
         return Err(rusqlite::Error::QueryReturnedNoRows);
     }
     let agent = crate::agents::id();
+    crate::credential_services::ensure(
+        db,
+        &agent,
+        GITHUB_CREDENTIAL_SERVICE,
+        &crate::credential_services::Service {
+            kind: crate::credential_services::Kind::Bearer,
+            endpoint: GITHUB_ENDPOINT.into(),
+            oauth: None,
+        },
+    )?;
     save_account(
         db,
-        GITHUB_DEVICE_PROVIDER,
+        GITHUB_CREDENTIAL_SERVICE,
         GITHUB_ENDPOINT,
         &AccountAccess {
             account: agent.clone(),
@@ -311,14 +321,20 @@ pub fn github_token(db: &crate::Db, expected_login: Option<&str>) -> Option<Stri
     let agent = crate::agents::id();
     let result = (|| {
         let login: Option<String> = db.query_row(
-            "SELECT label FROM integration_accounts WHERE provider=?1 AND endpoint=?2 AND account=?3",
-            [GITHUB_DEVICE_PROVIDER, GITHUB_ENDPOINT, &agent],
+            "SELECT label FROM integration_accounts WHERE service=?1 AND endpoint=?2 AND account=?3",
+            [GITHUB_CREDENTIAL_SERVICE, GITHUB_ENDPOINT, &agent],
             |row| row.get(0),
         ).optional()?.flatten();
         if !login.is_some_and(|login| username.eq_ignore_ascii_case(&login)) {
             return Ok(None);
         }
-        account_secret(&db, GITHUB_DEVICE_PROVIDER, GITHUB_ENDPOINT, &agent, &agent)
+        account_secret(
+            &db,
+            GITHUB_CREDENTIAL_SERVICE,
+            GITHUB_ENDPOINT,
+            &agent,
+            &agent,
+        )
     })();
     match result {
         Ok(Some(AccountSecret::Bearer { token })) => Some(token),
@@ -332,9 +348,9 @@ pub fn github_token(db: &crate::Db, expected_login: Option<&str>) -> Option<Stri
 
 pub fn remove_github_token(db: &rusqlite::Connection) -> rusqlite::Result<()> {
     db.execute(
-        "DELETE FROM integration_accounts WHERE provider=?1 AND endpoint=?2 AND account=?3",
+        "DELETE FROM integration_accounts WHERE service=?1 AND endpoint=?2 AND account=?3",
         [
-            GITHUB_DEVICE_PROVIDER,
+            GITHUB_CREDENTIAL_SERVICE,
             GITHUB_ENDPOINT,
             &crate::agents::id(),
         ],
@@ -351,7 +367,7 @@ pub fn oauth_client_secret(
 ) -> rusqlite::Result<Option<String>> {
     use rusqlite::OptionalExtension;
     let stored: Option<String> = db.query_row(
-        "SELECT secret FROM integration_accounts WHERE provider=?1 AND endpoint=?2 AND account=?3",
+        "SELECT secret FROM integration_accounts WHERE service=?1 AND endpoint=?2 AND account=?3",
         [connector, endpoint, account], |row| row.get(0),
     ).optional()?;
     Ok(
@@ -388,7 +404,7 @@ mod tests {
             assert!(
                 account_secret(
                     &conn,
-                    GITHUB_DEVICE_PROVIDER,
+                    GITHUB_CREDENTIAL_SERVICE,
                     GITHUB_ENDPOINT,
                     "different-agent",
                     &crate::agents::id()
@@ -407,7 +423,7 @@ mod tests {
             let conn = db.lock().unwrap();
             remove_github_token(&conn).unwrap();
             assert!(
-                account_access(&conn, GITHUB_DEVICE_PROVIDER, GITHUB_ENDPOINT)
+                account_access(&conn, GITHUB_CREDENTIAL_SERVICE, GITHUB_ENDPOINT)
                     .unwrap()
                     .is_empty()
             );

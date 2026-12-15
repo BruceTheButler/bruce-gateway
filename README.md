@@ -124,8 +124,9 @@ URL scopes any managed credential. Stdio connectors with
 managed auth default to `CONNECTOR_URL`.
 
 Register a Streamable HTTP server with its `url` and no `executable`. Add
-`"bearer": {}` to require a managed Bearer credential over HTTPS. Save the raw
-token in the connector's Settings account. Remote and stdio connectors use
+`"bearer": {}` and reference a named `credential_service` to send a managed
+bearer token over HTTPS. For OAuth use a service of kind `oauth`. Manage its
+accounts in Settings. Remote and stdio connectors use
 the same tool policies and approval workflow.
 
 A managed bearer connector can opt into direct credential storage for a
@@ -358,15 +359,16 @@ For example, this setting grants one agent access to a status endpoint.
     "origin": "https://api.example.com",
     "routes": [{"method": "GET", "path": "/v1/status"}],
     "account": "saved-account-id",
+    "credential_service": "status",
     "authentication": {"kind": "header", "name": "Authorization"}
   }
 }
 ```
 
-In Bruce Settings, open the HTTP connection's accounts page, save the
-credential and grant the appropriate agents access. Set the connection’s
-`account` to the ID shown in Settings. The gateway looks up the account by
-connection name, origin and account ID, and checks the agent grant.
+Define a named service in `credential_services` bound to the connection's
+origin. Open the service in Settings, save its credential and grant agent
+access. Set the HTTP connection's `credential_service` to that service name
+and its `account` to the ID shown in Settings.
 
 Header authentication takes the complete value for `Authorization` or the
 configured `X-…` header. Cookie authentication takes a JSON array of
@@ -462,10 +464,11 @@ Other signed-in users can see their own link status.
 ### Linked bearer credentials
 
 Ask Bruce to connect a registered integration. Settings stores the token for the
-verified Google–Slack identity and the configured connection and endpoint.
+verified Google–Slack identity and the named credential service and endpoint.
 Saving makes no request to the integration.
 
 Configure a stdio connector with a `url` and a `bearer` object containing
-`token_env` in the approved `mcp_servers` setting. The subprocess receives its
+`token_env` in the approved `mcp_servers` setting. Set `credential_service`
+to a bearer service bound to the same URL. The subprocess receives its
 base URL in `CONNECTOR_URL`. Set `linked_token: true` for a stateless connector
 to pass the requesting Slack user's token in the declared environment variable.
