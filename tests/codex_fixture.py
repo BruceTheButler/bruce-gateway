@@ -37,6 +37,9 @@ def serve():
     assert not any(os.environ.get(key) for key in ("OPENAI_API_KEY", "CODEX_API_KEY")), (
         "fixture must not receive API credentials"
     )
+    worker = "features.image_generation=true" in sys.argv
+    assert "skills.bundled.enabled=false" in sys.argv
+    assert worker or "features.image_generation=false" in sys.argv
     requests = iter(sys.stdin)
     threads = {}
     ids = itertools.count(1)
@@ -74,11 +77,16 @@ def serve():
         elif method == "thread/start":
             assert initialized
             guidance = params["developerInstructions"]
-            assert "For the final chat reply delivered to Slack" in guidance, params
-            assert "not files, tool arguments, or other artifacts" in guidance, params
+            if worker:
+                assert params["ephemeral"] is True and params["dynamicTools"] == [], params
+            else:
+                assert "Generate and edit raster images using Bruce's image_gen tool." in guidance
+            if not worker:
+                assert "For the final chat reply delivered to Slack" in guidance, params
+                assert "not files, tool arguments, or other artifacts" in guidance, params
             thread_id = f"fixture-thread-{uuid.uuid4()}"
             threads[thread_id] = params
-            assert params["environments"] == [] and params["ephemeral"] is False, params
+            assert params["environments"] == [] and params["ephemeral"] is worker, params
             assert params["sandbox"] == "read-only" and params["approvalPolicy"] == "never", params
             reply(request, thread={"id": thread_id, "environments": []}, model=params["model"],
                   modelProvider="openai", approvalPolicy="never",
@@ -105,11 +113,30 @@ def serve():
             model = params.get("model") or thread.get("model")
             assert model in (DEFAULT_MODEL, NEXT_MODEL), (params, thread)
             prompt = "\n".join(item["text"] for item in params["input"] if item["type"] == "text")
-            with Path(os.environ["FIXTURE_CODEX_LOG"]).open("a") as log:
-                log.write(json.dumps({"model": model, "prompt": prompt,
-                                      "instructions": thread["developerInstructions"],
-                                      "thread_id": thread_id, "resumed": "threadId" in thread}) + "\n")
+            if not worker:
+                with Path(os.environ["FIXTURE_CODEX_LOG"]).open("a") as log:
+                    log.write(json.dumps({"model": model, "prompt": prompt,
+                                          "instructions": thread["developerInstructions"],
+                                          "thread_id": thread_id, "resumed": "threadId" in thread}) + "\n")
             reply(request, turn={"id": turn_id, "items": [], "status": "inProgress"})
+            if worker:
+                assert "paint a magpie" in prompt and "Transparent background requested: true" in prompt, prompt
+                folder = sessions / "generated_images" / thread_id
+                folder.mkdir(parents=True)
+                path = folder / "worker.png"
+                if "outside" in prompt:
+                    outside = sessions / "outside.png"
+                    outside.write_bytes(b"\x89PNG\r\n\x1a\nfixture outside permitted directory")
+                    path.symlink_to(outside)
+                else:
+                    path.write_bytes(b"\x89PNG\r\n\x1a\nfixture image")
+                item = {"type": "imageGeneration", "id": "worker-image", "status": "completed",
+                        "savedPath": str(path), "result": ""}
+                message(method="item/completed", params={"threadId": thread_id,
+                        "turnId": turn_id, "item": item})
+                message(method="turn/completed", params={"threadId": thread_id,
+                        "turn": {"id": turn_id, "items": [], "status": "completed"}})
+                continue
             if prompt in ("Wait for Slack Stop", "Wait for gateway restart"):
                 continue
             tools = {item["name"]: item for item in thread.get("dynamicTools", [])}
@@ -201,6 +228,17 @@ def serve():
                     assert not unknown and catalog_read and result["value"] == NEXT_MODEL, result
                     assert result["status"].startswith("pending Slack approval"), result
                     answer = "approval requested: " + NEXT_MODEL
+            elif latest.startswith("Exercise image wrapper"):
+                brief = "paint a magpie"
+                if latest.endswith("reject"):
+                    brief += " outside"
+                result = call("image_gen", {"prompt": brief, "transparent_background": True})
+                if latest.endswith("reject"):
+                    assert result == {"ok": False, "error": "an image was generated but could not be saved in the workspace"}, result
+                    answer = "Blocked image outside permitted directory"
+                else:
+                    assert result["ok"] and result["path"].startswith("/workspace/bruce-image-"), result
+                    answer = "Image saved in workspace"
             elif TOOL_TURN in prompt:
                 schema = tools["sandbox_exec"]["inputSchema"]
                 assert set(schema["properties"]) == {"command", "workdir", "timeout_seconds"}, schema

@@ -77,6 +77,7 @@ pub async fn execute(
         workdir,
         timeout_seconds,
         OUTPUT_LIMIT,
+        None,
     )
     .await?;
     if !status.success() {
@@ -98,29 +99,25 @@ async fn run(
     workdir: Option<&str>,
     timeout_seconds: Option<u32>,
     output_limit: usize,
+    input: Option<std::fs::File>,
 ) -> Result<(std::process::ExitStatus, Capture, Capture)> {
     let dir = working_directory(workdir)?;
     let seconds = timeout_seconds.unwrap_or(120);
     let duration = format!("{seconds}s");
     let container = crate::sandbox::container().await?;
     let mut process = Command::new("docker");
-    process.args([
-        "--host",
-        "unix:///var/run/docker.sock",
-        "exec",
-        "--user",
-        "1000:1000",
-        "--workdir",
-        &dir,
-        &container,
-    ]);
+    process.args(["--host", "unix:///var/run/docker.sock", "exec"]);
+    if input.is_some() {
+        process.arg("--interactive");
+    }
+    process.args(["--user", "1000:1000", "--workdir", &dir, &container]);
     if seconds != 0 {
         process.args(["/usr/bin/timeout", "--kill-after=5s", &duration]);
     }
     let mut child = process
         .args(argv)
         .env_remove("DOCKER_CONTEXT")
-        .stdin(Stdio::null())
+        .stdin(input.map_or_else(Stdio::null, Stdio::from))
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true)
@@ -146,6 +143,34 @@ async fn run(
     Ok((status, (stdout, out_cut), (stderr, err_cut)))
 }
 
+// The gateway supplies only an open image file and a generated filename.
+pub async fn save_generated_image(file: std::fs::File, name: &str) -> Result<()> {
+    let (status, _, (stderr, _)) = run(
+        &[
+            "/bin/sh",
+            "-c",
+            r#"set -eu
+umask 077
+tmp=$(mktemp .bruce-image.XXXXXXXX)
+trap 'rm -f -- "$tmp"' EXIT
+cat > "$tmp"
+ln -T -- "$tmp" "$1""#,
+            "save-generated-image",
+            name,
+        ],
+        None,
+        Some(30),
+        OUTPUT_LIMIT,
+        Some(file),
+    )
+    .await?;
+    if !status.success() {
+        crate::diagnostics::event("image_generation", "workspace_save", failure_class(&stderr));
+        return Err("could not save the generated image in the workspace".into());
+    }
+    Ok(())
+}
+
 pub async fn read_upload(path: &str) -> Result<Vec<u8>> {
     let path = path.strip_prefix("/workspace/").unwrap_or(path);
     if path.is_empty()
@@ -167,7 +192,7 @@ pub async fn read_upload(path: &str) -> Result<Vec<u8>> {
         &["/bin/sh", "-c",
           r#"file=$(realpath -e -- "$1") && case "$file" in /workspace/*) test -f "$file" && exec head -c "$2" -- "$file";; *) exit 1;; esac"#,
           "slack-upload", path, &limit],
-        None, Some(15), UPLOAD_LIMIT,
+        None, Some(15), UPLOAD_LIMIT, None,
     ).await?;
     if !status.success() || truncated || bytes.len() > UPLOAD_LIMIT {
         return Err("workspace file is unavailable or exceeds 20 MiB".into());

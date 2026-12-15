@@ -266,6 +266,18 @@ Skill discovery uses /usr/bin/python3 in the workspace container. For deployment
 with separate agent workspaces, mount the same shared directory at
 `/workspace/.agents/global-skills` in each sandbox to share global skills.
 
+### Image generation
+
+The `image_gen` tool generates one raster image and returns its path in the
+requesting agent's workspace. It accepts a prompt, an optional transparency
+flag, and optional workspace paths for reference images. Bruce's
+[imagegen skill](src/imagegen/SKILL.md) supplies the usage guidance.
+
+The gateway disables bundled Codex skills and exposes the native generator
+only to a dedicated image worker. Completed images are streamed into the
+sandbox under its normal OS identity. No Codex authentication mount is needed
+in the workspace sandbox.
+
 ### Authenticated HTTP
 
 `authenticated_http` provides `list` and `request` actions. The list exposes

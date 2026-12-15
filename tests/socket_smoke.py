@@ -219,7 +219,7 @@ time.sleep(30)
     def result(channel, thread, text, *, model=DEFAULT_MODEL, answer=None, resumed=False):
         reply = sent.get(timeout=8)
         assert (reply["channel"], reply["thread_ts"], reply["text"]) == (
-            channel, thread, answer if answer is not None else "echo: " + text), reply
+            channel, thread, answer if answer is not None else "echo: " + text), (reply, gateway_log.read_text().splitlines()[-20:])
         assert reply["blocks"] == [{"type": "markdown", "text": reply["text"]}], reply
         assert codex_log.exists(), "gateway did not launch the Codex fixture"
         calls = [json.loads(line) for line in codex_log.read_text().splitlines()]
@@ -551,6 +551,20 @@ time.sleep(30)
                 seen = result("D1", "50.0", "Recover the checkout path", model=NEXT_MODEL,
                               answer="/workspace/sub dir")
                 assert json.loads(codex_log.read_text().splitlines()[-1])["thread_id"] != checkout_thread
+
+                send(frame("image-wrapper", "D1", "im", "53.0", "Exercise image wrapper", user="U1"))
+                seen = result("D1", "53.0", "Exercise image wrapper", model=NEXT_MODEL,
+                              answer="Image saved in workspace")
+                workspace = gateway_cwd / "data/workspaces/bruce"
+                saved, = workspace.glob("bruce-image-*.png")
+                assert saved.read_bytes() == b"\x89PNG\r\n\x1a\nfixture image"
+                send(frame("image-reject", "D1", "im", "54.0", "Exercise image wrapper reject", user="U1"))
+                seen = result("D1", "54.0", "Exercise image wrapper reject", model=NEXT_MODEL,
+                              answer="Blocked image outside permitted directory")
+                assert list(workspace.glob("bruce-image-*.png")) == [saved]
+                rejection = next(line for line in gateway_log.read_text().splitlines()
+                                 if "stage=workspace_source outcome=path_outside_thread" in line)
+                assert "turn=-" not in rejection and "outside.png" not in rejection, rejection
 
                 send(frame("i", "C1", "channel", "7.0", TOOL_TURN, user="U2"))
                 seen = result("C1", "7.0", TOOL_TURN, model=NEXT_MODEL)
