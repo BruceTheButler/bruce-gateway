@@ -75,7 +75,7 @@ pub async fn call(
             admin(&db, sender)?;
             if input.action == "list" {
                 let mut connections = Vec::new();
-                for name in crate::mcp::managed_connections(&db, &agent) {
+                for name in connections_for_settings(&db, &agent) {
                     if input
                         .connector
                         .as_ref()
@@ -83,8 +83,7 @@ pub async fn call(
                     {
                         continue;
                     }
-                    if let Some((endpoint, _)) = crate::mcp::managed_connection(&db, &name, &agent)
-                    {
+                    if let Some((endpoint, _)) = connection(&db, &name, &agent) {
                         let accounts = crate::auth::account_access(&db, &name, &endpoint)
                             .map_err(|_| DATABASE)?;
                         connections.push(json!({"connector":name,"accounts":accounts}));
@@ -97,8 +96,8 @@ pub async fn call(
                 .account
                 .filter(|id| crate::auth::valid_account(id))
                 .ok_or(invalid)?;
-            let (endpoint, _) = crate::mcp::managed_connection(&db, &connector, &agent)
-                .ok_or(CONNECTION_UNAVAILABLE)?;
+            let (endpoint, _) =
+                connection(&db, &connector, &agent).ok_or(CONNECTION_UNAVAILABLE)?;
             let current = crate::auth::account_access(&db, &connector, &endpoint)
                 .map_err(|_| DATABASE)?
                 .into_iter()
@@ -137,7 +136,7 @@ pub async fn call(
         }
         let mut db = db.lock().expect("db lock");
         admin(&db, sender)?;
-        let target = crate::mcp::managed_connection(&db, &connector, &agent);
+        let target = connection(&db, &connector, &agent);
         if target.as_ref().map(|(url, _)| url) != Some(&endpoint)
             || !crate::auth::account_access(&db, &connector, &endpoint)
                 .map_err(|_| DATABASE)?

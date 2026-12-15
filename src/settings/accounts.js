@@ -32,14 +32,20 @@ function selectAccount() {
   const account = model.accounts.find(item => item.account === saved.value);
   node('label').value = account?.label ?? account?.account ?? '';
   node('credential-status').hidden = !account;
-  node('credential-saved').textContent = model.kind === 'password' ? 'Password saved' : 'Access token saved';
+  node('credential-saved').textContent = 'Credential saved';
+  node('http-account-id').hidden = !(account && ['header', 'cookies'].includes(model.kind));
+  node('http-account-id').textContent = account ? 'Account ID: ' + account.account : '';
   node('credential-fields').hidden = Boolean(account);
-  node('change-credential').textContent = model.kind === 'password' ? 'Change password' : 'Change access token';
+  node('change-credential').textContent = 'Change credential';
   node('delete-account').hidden = !account;
   node('all').checked = account?.all_agents ?? false;
   node('username').value = '';
   node('secret').value = '';
-  node('secret').required = !account;
+  node('secret').disabled = model.kind === 'cookies';
+  node('secret').parentElement.hidden = model.kind === 'cookies';
+  node('secret').required = !account && model.kind !== 'cookies';
+  node('cookies').value = '';
+  node('cookies').required = !account && model.kind === 'cookies';
   node('username').required = !account && model.kind === 'password';
   for (const [container, selected] of [['grants', account?.agents], ['defaults', account?.defaults]]) {
     for (const input of node(container).querySelectorAll('input')) input.checked = Boolean(selected?.includes(input.value));
@@ -70,7 +76,9 @@ async function load(selection) {
   const password = model.kind === 'password';
   node('username-label').hidden = !password;
   node('username').required = password;
-  node('secret-label').textContent = password ? 'Password' : 'Access token';
+  node('secret-label').textContent = {password: 'Password', header: 'Complete header value'}[model.kind] ?? 'Access token';
+  node('secret').maxLength = model.kind === 'header' ? 8192 : 2048;
+  node('cookie-label').hidden = model.kind !== 'cookies';
   selectAccount();
   node('accounts').hidden = false;
 }
@@ -82,14 +90,19 @@ form.addEventListener('submit', async event => {
   const button = form.querySelector('button');
   button.disabled = true;
   const account = saved.value;
-  const secret = !node('secret').value ? null : model.kind === 'password'
-    ? {kind:'password',username:node('username').value,password:node('secret').value}
-    : {kind:'bearer',token:node('secret').value.trim()};
+  const value = node(model.kind === 'cookies' ? 'cookies' : 'secret').value;
+  const secret = value ? {
+    password: {kind:'password',username:node('username').value,password:value},
+    bearer: {kind:'bearer',token:value.trim()},
+    header: {kind:'header',value:value.trim()},
+    cookies: {kind:'cookies',value},
+  }[model.kind] : null;
   try {
     const result = await request({method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({
       access:{account,label:node('label').value,all_agents:node('all').checked,agents:choices('grants'),defaults:choices('defaults')},secret
     })});
     node('secret').value = '';
+    node('cookies').value = '';
     await load(result.account);
     notice.textContent = 'Account saved.';
   } catch(error) { notice.textContent = error.message; }
@@ -101,8 +114,9 @@ node('change-credential').addEventListener('click', () => {
   if (fields.hidden) {
     node('secret').value = '';
     node('username').value = '';
+    node('cookies').value = '';
   } else {
-    node(model.kind === 'password' ? 'username' : 'secret').focus();
+    node({password:'username',cookies:'cookies'}[model.kind] ?? 'secret').focus();
   }
 });
 node('delete-account').addEventListener('click', async () => {

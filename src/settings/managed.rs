@@ -52,10 +52,8 @@ pub(super) async fn index(State(web): State<Web>, headers: HeaderMap) -> Respons
                 let mut seen = std::collections::BTreeSet::new();
                 let agents = crate::agents::configured_ids().map_err(|_| CONNECTION_UNAVAILABLE)?;
                 for agent in agents {
-                    for name in crate::mcp::managed_connections(&db, &agent) {
-                        let Some((endpoint, _)) =
-                            crate::mcp::managed_connection(&db, &name, &agent)
-                        else {
+                    for name in connections_for_settings(&db, &agent) {
+                        let Some((endpoint, _)) = connection(&db, &name, &agent) else {
                             continue;
                         };
                         if seen.insert((name.clone(), endpoint.clone())) {
@@ -90,6 +88,21 @@ pub(super) struct Context {
     agent: Option<String>,
 }
 
+pub(super) fn connections_for_settings(db: &Connection, agent: &str) -> Vec<String> {
+    let mut connections = crate::mcp::managed_connections(db, agent);
+    connections.extend(crate::authenticated_http::managed_connections(db, agent));
+    connections
+}
+
+pub(super) fn connection(
+    db: &Connection,
+    name: &str,
+    agent: &str,
+) -> Option<(String, &'static str)> {
+    crate::mcp::managed_connection(db, name, agent)
+        .or_else(|| crate::authenticated_http::managed_connection(db, name, agent))
+}
+
 fn target(db: &Connection, connector: &str, context: Context) -> ResultWeb<(String, &'static str)> {
     let agent = context.agent.unwrap_or_else(crate::agents::id);
     if !crate::agents::configured_ids()
@@ -98,7 +111,7 @@ fn target(db: &Connection, connector: &str, context: Context) -> ResultWeb<(Stri
     {
         return Err(CONNECTION_UNAVAILABLE);
     }
-    crate::mcp::managed_connection(db, connector, &agent).ok_or(CONNECTION_UNAVAILABLE)
+    connection(db, connector, &agent).ok_or(CONNECTION_UNAVAILABLE)
 }
 
 pub(super) async fn status(
@@ -203,6 +216,14 @@ pub(super) async fn save(
                         && !password.is_empty()
                         && password.len() <= 2048
                         && !password.contains(char::MIN)
+                }
+                (Some(AccountSecret::Header { value }), "header") => {
+                    !value.trim().is_empty()
+                        && value.len() <= 8192
+                        && reqwest::header::HeaderValue::from_str(value.trim()).is_ok()
+                }
+                (Some(AccountSecret::Cookies { value }), "cookies") => {
+                    crate::authenticated_http::valid_cookie_seed(value, &endpoint)
                 }
                 (None, _) => true,
                 _ => false,
