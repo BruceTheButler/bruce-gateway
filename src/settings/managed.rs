@@ -71,16 +71,16 @@ pub(super) async fn index(State(web): State<Web>, headers: HeaderMap) -> Respons
     )
 }
 
-fn authorize(config: &Config, claims: &Claims) -> ResultWeb<()> {
+pub(super) fn authorize(config: &Config, claims: &Claims) -> ResultWeb<()> {
     if !config.admins.contains(&claims.email) {
         return Err((StatusCode::FORBIDDEN, "account_admin_required"));
     }
     Ok(())
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Clone)]
 pub(super) struct Context {
-    agent: Option<String>,
+    pub(super) agent: Option<String>,
 }
 
 pub(super) fn connections_for_settings(db: &Connection, agent: &str) -> Vec<String> {
@@ -120,12 +120,13 @@ pub(super) async fn status(
             let (config, claims) = web.authenticate(&headers).await?;
             authorize(&config, &claims)?;
             let db = web.app.db.lock().expect("db lock");
+            let agent = context.agent.clone().unwrap_or_else(crate::agents::id);
             let (endpoint, kind) = target(&db, &connector, context)?;
             let accounts =
                 crate::auth::account_access(&db, &connector, &endpoint).map_err(|_| DATABASE)?;
             let agents = crate::agents::configured_ids().map_err(|_| CONNECTION_UNAVAILABLE)?;
             Ok(
-                Json(json!({"email":claims.email,"agents":agents,"accounts":accounts,"kind":kind}))
+                Json(json!({"email":claims.email,"agents":agents,"accounts":accounts,"kind":kind,"agent":agent}))
                     .into_response(),
             )
         }
@@ -140,7 +141,7 @@ pub(super) struct Input {
     secret: Option<AccountSecret>,
 }
 
-fn validate_access(access: &mut AccountAccess) -> ResultWeb<()> {
+pub(super) fn validate_access(access: &mut AccountAccess) -> ResultWeb<()> {
     let invalid = (StatusCode::BAD_REQUEST, "invalid_account");
     let agents = crate::agents::configured_ids().map_err(|_| CONNECTION_UNAVAILABLE)?;
     access.agents.sort_unstable();

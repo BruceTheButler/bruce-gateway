@@ -85,10 +85,21 @@ pub fn token_for_sender(
 #[derive(serde::Serialize, serde::Deserialize, PartialEq)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum AccountSecret {
-    Bearer { token: String },
-    Password { username: String, password: String },
-    Header { value: String },
-    Cookies { value: String },
+    Bearer {
+        token: String,
+    },
+    Password {
+        username: String,
+        password: String,
+    },
+    Header {
+        value: String,
+    },
+    Cookies {
+        value: String,
+    },
+    #[serde(rename = "oauth")]
+    OAuth(crate::oauth::Grant),
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -329,6 +340,26 @@ pub fn remove_github_token(db: &rusqlite::Connection) -> rusqlite::Result<()> {
         ],
     )?;
     Ok(())
+}
+
+pub fn oauth_client_secret(
+    db: &rusqlite::Connection,
+    connector: &str,
+    endpoint: &str,
+    account: &str,
+    profile: &crate::oauth::Profile,
+) -> rusqlite::Result<Option<String>> {
+    use rusqlite::OptionalExtension;
+    let stored: Option<String> = db.query_row(
+        "SELECT secret FROM integration_accounts WHERE provider=?1 AND endpoint=?2 AND account=?3",
+        [connector, endpoint, account], |row| row.get(0),
+    ).optional()?;
+    Ok(
+        stored.and_then(|secret| match serde_json::from_str(&secret).ok()? {
+            AccountSecret::OAuth(grant) => grant.client_secret_for(profile),
+            _ => None,
+        }),
+    )
 }
 
 #[cfg(test)]

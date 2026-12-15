@@ -28,6 +28,7 @@ pub struct Server {
     name: String,
     command: String,
     remote_url: Option<reqwest::Url>,
+    oauth: Option<crate::oauth::Profile>,
     args: Vec<String>,
     env: BTreeMap<String, String>,
     secret_files: BTreeMap<String, String>,
@@ -134,6 +135,7 @@ struct Options {
     url_env: Option<String>,
     url_arg: Option<String>,
     executable: Option<String>,
+    oauth: Option<crate::oauth::Profile>,
     args: Option<Vec<String>>,
     env: Option<BTreeMap<String, String>>,
     secret_files: Option<BTreeMap<String, String>>,
@@ -154,6 +156,7 @@ pub fn settings_schema(_: &[String]) -> Value {
         "type":"object","additionalProperties":false,
         "properties":{
             "enabled":{"type":"boolean"},"url":{"type":"string"},
+            "oauth":crate::oauth::schema(),
             "url_arg":{"type":"string","description":"Stdio command-line flag followed by the registered URL"},
             "url_env":{"type":"string","description":"Stdio environment variable that receives the registered URL (default CONNECTOR_URL for managed auth)"},
             "executable":{"type":"string","description":"Filename of a trusted stdio executable installed in /opt/bruce-mcp"},
@@ -217,12 +220,22 @@ fn configured_runtime(
             || options.stateful.is_some()
             || options.bearer.is_some()
             || options.password_auth.is_some()
+            || options.oauth.is_some()
         {
             return Err("builtin_runtime_launch_options");
         }
         return builtin_runtime(name);
     }
 
+    if options.oauth.is_some()
+        && (options.executable.is_some()
+            || options.url.is_none()
+            || options.bearer.is_some()
+            || options.linked_token.is_some()
+            || options.stateful.is_some())
+    {
+        return Err("invalid_oauth_connector_options");
+    }
     if options.executable.is_none() && options.url.is_some() {
         if options.args.is_some()
             || options.env.is_some()
@@ -237,12 +250,17 @@ fn configured_runtime(
             return Err("invalid_remote_connector_options");
         }
         let url = endpoint(options.url.as_deref().expect("remote URL"))?;
+        if let Some(profile) = &options.oauth {
+            crate::oauth::https_url(url.as_str())?;
+            profile.validate()?;
+        }
         if options.bearer.is_some() && url.scheme() != "https" {
             return Err("remote bearer authentication requires HTTPS");
         }
         return Ok(Server {
             name: name.into(),
             remote_url: Some(url),
+            oauth: options.oauth.clone(),
             bearer: options.bearer.clone(),
             stateful_connection: options
                 .stateful
@@ -494,6 +512,17 @@ pub fn encode_options(value: Value, _: &[String]) -> Result<String, &'static str
     Ok(raw)
 }
 
+pub fn oauth_connection(
+    db: &rusqlite::Connection,
+    name: &str,
+    agent: &str,
+) -> Option<(String, crate::oauth::Profile)> {
+    let server = managed_servers(db, agent)
+        .into_iter()
+        .find(|server| server.name == name)?;
+    Some((server.remote_url?.into(), server.oauth?))
+}
+
 pub fn managed_connection(
     db: &rusqlite::Connection,
     name: &str,
@@ -649,7 +678,9 @@ async fn catalog_in(db: &crate::Db, connector_dir: &str, sender: Option<&str>) -
 
 impl Server {
     fn managed_target(&self) -> Option<(String, &'static str)> {
-        let kind = if self.bearer.is_some() {
+        let kind = if self.oauth.is_some() {
+            "oauth"
+        } else if self.bearer.is_some() {
             "bearer"
         } else if self.password_auth.is_some() {
             "password"
@@ -1130,11 +1161,29 @@ struct StdioSession {
 
 impl Connection {
     async fn initialize(server: &Server, db: &crate::Db, account: Option<&str>) -> Option<Self> {
-        let secret = server.credential(db, account).ok()?;
         let transport = if let Some(url) = &server.remote_url {
-            let token = match secret {
-                Some(crate::auth::AccountSecret::Bearer { token }) => Some(token),
-                _ => None,
+            let token = if let Some(profile) = &server.oauth {
+                let client = crate::oauth::client().ok()?;
+                Some(
+                    crate::oauth::access_token(
+                        db,
+                        &client,
+                        &server.name,
+                        url.as_str(),
+                        profile,
+                        account?,
+                    )
+                    .await
+                    .inspect_err(|reason| {
+                        crate::diagnostics::event(&server.name, "oauth_access_token", reason)
+                    })
+                    .ok()?,
+                )
+            } else {
+                match server.credential(db, account).ok()? {
+                    Some(crate::auth::AccountSecret::Bearer { token }) => Some(token),
+                    _ => None,
+                }
             };
             Transport::Http(Box::new(
                 http::Session::new(url.clone(), token)
@@ -1148,7 +1197,7 @@ impl Connection {
                     .ok()?,
             ))
         } else {
-            Self::spawn(server, db, secret)
+            Self::spawn(server, db, server.credential(db, account).ok()?)
                 .inspect_err(|error| crate::diagnostics::io_error(&server.name, "mcp_spawn", error))
                 .ok()?
         };
@@ -1219,6 +1268,9 @@ impl Connection {
                 | crate::auth::AccountSecret::Cookies { .. },
             ) => {
                 return Err(std::io::Error::other("Invalid MCP credential type"));
+            }
+            Some(crate::auth::AccountSecret::OAuth(_)) => {
+                return Err(std::io::Error::other("OAuth requires HTTP transport"));
             }
             None => {}
         }
@@ -1715,6 +1767,7 @@ for line in sys.stdin:
             name: "fixture".into(),
             command: "/bin/sh".into(),
             remote_url: None,
+            oauth: None,
             args: Vec::new(),
             env: BTreeMap::new(),
             secret_files: BTreeMap::new(),
