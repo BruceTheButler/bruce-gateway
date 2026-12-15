@@ -73,5 +73,4 @@ GitHub device sign-in stores its verified bearer token in the gateway database's
 integration account store, scoped to the signing-in agent. GitHub MCP,
 authenticated HTTP and Git transport use that credential. Treat database backups
 as credential-bearing. After upgrading from file-backed GitHub sign-in, sign in
-again. Startup removes the old GitHub token files from the configured agent state
-directory without importing their contents.
+again.

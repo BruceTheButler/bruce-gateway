@@ -26,24 +26,6 @@ impl Config {
     }
 }
 
-fn remove_legacy_credentials() {
-    let Some(directory) = std::env::var_os("BRUCE_GITHUB_STATE_DIR") else {
-        return;
-    };
-    let directory = PathBuf::from(directory);
-    for filename in [
-        "github-cli-oauth.json",
-        "github-cli-oauth.pending",
-        "github-oauth.json",
-    ] {
-        if let Err(error) = fs::remove_file(directory.join(filename))
-            && error.kind() != std::io::ErrorKind::NotFound
-        {
-            crate::diagnostics::event("github", "legacy_credential_cleanup", "remove_failed");
-        }
-    }
-}
-
 pub fn command(
     conn: &rusqlite::Transaction<'_>,
     sender: &str,
@@ -486,7 +468,6 @@ impl Pending {
 }
 
 pub async fn run(db: Db) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    remove_legacy_credentials();
     let client = Client::builder()
         .user_agent("bruce-gateway")
         .timeout(Duration::from_secs(10))
