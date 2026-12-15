@@ -9,12 +9,20 @@ WORKDIR /source
 COPY Cargo.toml Cargo.lock ./
 RUN mkdir src && printf "fn main() {}\n" > src/main.rs && cargo fetch --locked
 
-FROM compile AS test
+FROM compile AS test-dependencies
+ENV CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0
+RUN rustup component add rustfmt clippy \
+    && cargo clippy --locked --offline --all-targets \
+    && cargo build --locked --offline \
+    && cargo clean -p bruce-gateway
+
+FROM test-dependencies AS test
 COPY Makefile ./
 COPY src ./src
 COPY tests ./tests
 COPY repository ./repository
-RUN rustup component add rustfmt clippy && make test
+# Keep per-commit test output out of the exported dependency cache.
+RUN --mount=type=bind,from=test-dependencies,source=/source/target,target=/source/target,rw make test
 
 FROM compile AS release-dependencies
 # Compile locked dependencies against a placeholder, then discard the package output.
