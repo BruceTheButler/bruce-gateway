@@ -94,13 +94,21 @@ fn method_valid(method: &str) -> bool {
 
 impl Route {
     fn permits(&self, method: &str, path: &str) -> bool {
-        self.method == method
+        (self.method == method || (self.method == "*" && method_valid(method)))
             && match self.path.strip_suffix("/{id}") {
                 Some(prefix) => path
                     .strip_prefix(prefix)
                     .and_then(|rest| rest.strip_prefix('/'))
                     .is_some_and(|id| !id.is_empty() && id.bytes().all(|c| c.is_ascii_digit())),
-                None => self.path == path,
+                None if self.path.ends_with("/**") => {
+                    path.starts_with(&self.path[..self.path.len() - 2])
+                }
+                None => match self.path.strip_suffix('*') {
+                    Some(prefix) => path
+                        .strip_prefix(prefix)
+                        .is_some_and(|segment| !segment.is_empty() && !segment.contains('/')),
+                    None => self.path == path,
+                },
             }
     }
 }
@@ -127,8 +135,14 @@ fn parse(value: Value) -> Result<Connections, &'static str> {
                 .iter()
                 .any(|(agent, account)| !identifier(agent) || !identifier(account))
             || connection.routes.iter().any(|r| {
-                !method_valid(&r.method)
-                    || !path_valid(r.path.strip_suffix("/{id}").unwrap_or(&r.path))
+                (r.method != "*" && !method_valid(&r.method))
+                    || !path_valid(
+                        r.path
+                            .strip_suffix("/{id}")
+                            .or_else(|| r.path.strip_suffix("/*"))
+                            .or_else(|| r.path.strip_suffix("/**"))
+                            .unwrap_or(&r.path),
+                    )
             })
         {
             return Err("invalid HTTP connection, origin, routes or account binding");
@@ -175,8 +189,8 @@ pub fn schema(_: &[String]) -> Value {
         "properties":{
             "origin":{"type":"string","description":"Canonical HTTPS origin, without a trailing slash"},
             "routes":{"type":"array","items":{"type":"object","required":["method","path"],"properties":{
-                "method":{"enum":["GET","HEAD","POST","PUT","PATCH","DELETE"]},
-                "path":{"type":"string","description":"Exact path or a path ending in /{id} for one numeric segment"}
+                "method":{"enum":["GET","HEAD","POST","PUT","PATCH","DELETE","*"]},
+                "path":{"type":"string","description":"Exact path, /* for one nonempty segment, /** for a subtree, or /{id} for one numeric segment"}
             },"additionalProperties":false}},
             "accounts":{"type":"object","description":"Runtime agent IDs mapped to credential names or the expected GitHub login (lowercase)","additionalProperties":{"type":"string"}},
             "websocket":websocket::config_schema(),
@@ -691,6 +705,38 @@ mod tests {
                 "authentication": {"kind":"header","name":"Authorization"}
             }
         })
+    }
+
+    #[test]
+    fn wildcard_route_matches_one_segment_for_the_configured_method() {
+        let mut config = fixtures();
+        config["shop"]["routes"][0]["path"] = json!("/products/*");
+        let connections = parse(config.clone()).unwrap();
+        let route = &connections["shop"].routes[0];
+        assert!(route.permits("GET", "/products/item.name"));
+        assert!(!route.permits("POST", "/products/item.name"));
+        for path in ["/products/", "/products/item/details", "/products-old/item"] {
+            assert!(!route.permits("GET", path));
+        }
+        for pattern in ["/products*", "/products/***", "/products/*/details"] {
+            config["shop"]["routes"][0]["path"] = json!(pattern);
+            assert!(parse(config.clone()).is_err(), "{pattern}");
+        }
+    }
+
+    #[test]
+    fn subtree_and_method_wildcards_remain_scoped() {
+        let mut config = fixtures();
+        config["shop"]["routes"][0] = json!({"method":"*","path":"/api/**"});
+        let connections = parse(config).unwrap();
+        let route = &connections["shop"].routes[0];
+        for method in ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"] {
+            assert!(route.permits(method, "/api/"));
+            assert!(route.permits(method, "/api/services/light/turn_on"));
+        }
+        assert!(!route.permits("CONNECT", "/api/"));
+        assert!(!route.permits("GET", "/api"));
+        assert!(!route.permits("GET", "/api-other/"));
     }
 
     #[tokio::test]
