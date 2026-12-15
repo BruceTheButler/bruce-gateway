@@ -272,33 +272,19 @@ pub fn replace_account_secret(
     Ok(true)
 }
 
-const GITHUB_CREDENTIAL_SERVICE: &str = "github";
-const GITHUB_ENDPOINT: &str = "https://github.com/";
+use crate::credential_services::{GITHUB as GITHUB_CREDENTIAL_SERVICE, GITHUB_ENDPOINT};
 
 pub fn save_github_token(
     db: &mut rusqlite::Connection,
     login: &str,
     token: String,
-) -> rusqlite::Result<bool> {
+) -> rusqlite::Result<()> {
     if !crate::model::github_username(db)
         .is_some_and(|username| username.eq_ignore_ascii_case(login))
     {
         return Err(rusqlite::Error::QueryReturnedNoRows);
     }
     let agent = crate::agents::id();
-    if !crate::credential_services::ensure(
-        db,
-        &agent,
-        GITHUB_CREDENTIAL_SERVICE,
-        &crate::credential_services::Service {
-            kind: crate::credential_services::Kind::Bearer,
-            endpoint: GITHUB_ENDPOINT.into(),
-            oauth: None,
-        },
-    )? {
-        crate::diagnostics::event("github", "credential_save", "credential_service_conflict");
-        return Ok(false);
-    }
     save_account(
         db,
         GITHUB_CREDENTIAL_SERVICE,
@@ -311,8 +297,7 @@ pub fn save_github_token(
             defaults: vec![],
         },
         Some(&AccountSecret::Bearer { token }),
-    )?;
-    Ok(true)
+    )
 }
 
 pub fn github_token(db: &crate::Db, expected_login: Option<&str>) -> Option<String> {
@@ -386,8 +371,8 @@ pub fn oauth_client_secret(
 mod tests {
     use super::*;
 
-    #[tokio::test]
-    async fn github_device_token_follows_the_verified_login_and_disconnect() {
+    #[test]
+    fn github_device_token_follows_the_verified_login_and_disconnect() {
         let mut conn = rusqlite::Connection::open_in_memory().unwrap();
         crate::init(&conn).unwrap();
         conn.execute(
@@ -396,27 +381,14 @@ mod tests {
         )
         .unwrap();
         assert!(save_github_token(&mut conn, "other", "wrong".into()).is_err());
-        let agent = crate::agents::id();
-        crate::credential_services::seed(
-            &conn,
-            &agent,
-            serde_json::json!({"github":{"kind":"bearer","endpoint":"https://other.example/"}}),
+        assert_eq!(
+            crate::credential_services::encode(
+                serde_json::json!({"github":{"kind":"bearer","endpoint":"https://other.example/"}}),
+                &[]
+            ),
+            Err("reserved_credential_service_name")
         );
-        crate::diagnostics::TURN
-            .scope(722, async {
-                assert!(
-                    !save_github_token(&mut conn, "Octocat", "fixture-conflicting-token".into())
-                        .unwrap()
-                );
-            })
-            .await;
-        assert!(
-            account_access(&conn, GITHUB_CREDENTIAL_SERVICE, GITHUB_ENDPOINT)
-                .unwrap()
-                .is_empty()
-        );
-        crate::credential_services::seed(&conn, &agent, serde_json::json!({}));
-        assert!(save_github_token(&mut conn, "Octocat", "fixture".into()).unwrap());
+        save_github_token(&mut conn, "Octocat", "fixture".into()).unwrap();
         let db = crate::Db::new(std::sync::Mutex::new(conn));
         assert_eq!(
             github_token(&db, Some("octocat")).as_deref(),

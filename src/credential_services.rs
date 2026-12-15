@@ -4,6 +4,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
+pub const GITHUB: &str = "github";
+pub const GITHUB_ENDPOINT: &str = "https://github.com/";
+
 pub const KEY: &str = "credential_services";
 type Services = BTreeMap<String, Service>;
 
@@ -62,6 +65,9 @@ pub fn encode(value: Value, _: &[String]) -> Result<String, &'static str> {
     let services: Services =
         serde_json::from_value(value.clone()).map_err(|_| "invalid_credential_services")?;
     for (name, service) in &services {
+        if name == GITHUB {
+            return Err("reserved_credential_service_name");
+        }
         if !valid_name(name) {
             return Err("invalid_credential_service_name");
         }
@@ -115,38 +121,29 @@ pub fn for_agent(db: &Connection, agent: &str) -> rusqlite::Result<Services> {
 }
 
 pub fn runtime_services(db: &Connection, agent: &str) -> rusqlite::Result<Services> {
-    for_agent(db, agent).inspect_err(|error| {
-        let reason = match error {
-            rusqlite::Error::FromSqlConversionFailure(..) => "invalid_service_settings",
-            _ => "service_settings_read_failed",
-        };
-        crate::diagnostics::event("credentials", "load_service_settings", reason);
-    })
+    for_agent(db, agent)
+        .map(|mut services| {
+            services.insert(
+                GITHUB.into(),
+                Service {
+                    kind: Kind::Bearer,
+                    endpoint: GITHUB_ENDPOINT.into(),
+                    oauth: None,
+                },
+            );
+            services
+        })
+        .inspect_err(|error| {
+            let reason = match error {
+                rusqlite::Error::FromSqlConversionFailure(..) => "invalid_service_settings",
+                _ => "service_settings_read_failed",
+            };
+            crate::diagnostics::event("credentials", "load_service_settings", reason);
+        })
 }
 
 pub fn get(db: &Connection, agent: &str, name: &str) -> Option<Service> {
     runtime_services(db, agent).ok()?.remove(name)
-}
-
-pub fn ensure(
-    db: &Connection,
-    agent: &str,
-    name: &str,
-    service: &Service,
-) -> rusqlite::Result<bool> {
-    let mut services = for_agent(db, agent)?;
-    if let Some(existing) = services.get(name) {
-        return Ok(existing == service);
-    }
-    services.insert(name.into(), service.clone());
-    let raw = serde_json::to_string(&services)
-        .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
-    db.execute(
-        "INSERT INTO agent_settings VALUES (?1,?2,?3)
-         ON CONFLICT(agent_id,key) DO UPDATE SET value=excluded.value",
-        rusqlite::params![agent, KEY, raw],
-    )?;
-    Ok(true)
 }
 
 #[cfg(test)]

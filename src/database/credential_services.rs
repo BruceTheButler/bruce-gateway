@@ -71,10 +71,13 @@ pub(super) fn migrate(db: &Connection) -> rusqlite::Result<()> {
         alternative
     };
     let mut device_accounts = db.prepare(
-        "SELECT a.account FROM integration_accounts a JOIN integration_account_grants g ON g.provider=a.provider AND g.endpoint=a.endpoint
-           AND g.account=a.account AND g.agent_id=a.account
+        "SELECT a.account FROM integration_accounts a
          WHERE a.provider='github-device' AND a.endpoint=?1 AND a.label IS NOT NULL
-           AND json_valid(a.secret) AND json_extract(a.secret,'$.kind')='bearer'",
+           AND json_valid(a.secret) AND json_extract(a.secret,'$.kind')='bearer'
+           AND (a.all_agents OR EXISTS(SELECT 1 FROM integration_account_grants g
+             WHERE g.provider=a.provider AND g.endpoint=a.endpoint AND g.account=a.account AND g.agent_id=a.account))
+           AND EXISTS(SELECT 1 FROM agent_settings s WHERE s.key='github_username'
+             AND s.agent_id=a.account)",
     )?;
     let device_accounts = device_accounts
         .query_map([github_endpoint], |row| row.get::<_, String>(0))?

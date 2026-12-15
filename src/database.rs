@@ -119,12 +119,12 @@ mod tests {
 
     #[test]
     fn v8_migrates_named_services_and_preserves_credentials() {
-        for existing_device in [false, true] {
-            check_v8_credential_migration(existing_device);
+        for (existing_device, all_agents) in [(false, false), (true, false), (true, true)] {
+            check_v8_credential_migration(existing_device, all_agents);
         }
     }
 
-    fn check_v8_credential_migration(existing_device: bool) {
+    fn check_v8_credential_migration(existing_device: bool, all_agents: bool) {
         use serde_json::{Value, json};
         let mut db = Connection::open_in_memory().unwrap();
         configure(&db, "primary").unwrap();
@@ -167,7 +167,13 @@ mod tests {
         if existing_device {
             db.execute_batch(r#"INSERT INTO integration_accounts VALUES
                 ('github-device','https://github.com/','primary','{"kind":"bearer","token":"device-token"}',0,'Device');
-                INSERT INTO integration_account_grants VALUES ('github-device','https://github.com/','primary','primary');"#).unwrap();
+                INSERT INTO integration_account_grants VALUES ('github-device','https://github.com/','primary','primary');
+                INSERT INTO agent_settings VALUES ('primary','github_username','"octocat"');"#).unwrap();
+        }
+        if all_agents {
+            db.execute_batch("UPDATE integration_accounts SET all_agents=1
+                WHERE provider='github-device' AND account='primary';
+                DELETE FROM integration_account_grants WHERE provider='github-device' AND account='primary';").unwrap();
         }
         migrate(&db).unwrap();
         migrate(&db).unwrap();
@@ -214,10 +220,8 @@ mod tests {
                 [r#""octocat""#],
             )
             .unwrap();
-            assert!(
-                crate::auth::save_github_token(&mut db, "octocat", "fixture-device-token".into())
-                    .unwrap()
-            );
+            crate::auth::save_github_token(&mut db, "octocat", "fixture-device-token".into())
+                .unwrap();
         }
         assert!(mcp["archive"].get("oauth_account").is_none());
         assert!(mcp["reports"].get("oauth").is_none());
