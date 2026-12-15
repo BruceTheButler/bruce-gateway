@@ -20,8 +20,7 @@ type Failure = (&'static str, &'static str);
 struct Connection {
     origin: String,
     routes: Vec<Route>,
-    account: Option<String>,
-    accounts: Option<BTreeMap<String, String>>,
+    account: String,
     authentication: Authentication,
     websocket: Option<websocket::Config>,
 }
@@ -36,16 +35,9 @@ struct Route {
 #[derive(Deserialize, PartialEq)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum Authentication {
-    Header {
-        name: String,
-    },
-    #[serde(rename = "github_oauth")]
-    GitHubOAuth,
-    LinkedBearer,
+    Header { name: String },
     Bearer,
-    Cookies {
-        check: Option<SessionCheck>,
-    },
+    Cookies { check: Option<SessionCheck> },
 }
 
 #[derive(Deserialize, PartialEq)]
@@ -131,13 +123,7 @@ fn parse(value: Value) -> Result<Connections, &'static str> {
         if !identifier(name)
             || origin(&connection.origin).is_none()
             || (connection.routes.is_empty() && connection.websocket.is_none())
-            || match (&connection.account, &connection.accounts) {
-                (Some(account), None) => !identifier(account) || account_kind(connection).is_none(),
-                (None, Some(accounts)) => accounts
-                    .iter()
-                    .any(|(agent, account)| !identifier(agent) || !identifier(account)),
-                _ => true,
-            }
+            || !identifier(&connection.account)
             || connection.routes.iter().any(|r| {
                 (r.method != "*" && !method_valid(&r.method))
                     || !path_valid(
@@ -153,15 +139,11 @@ fn parse(value: Value) -> Result<Connections, &'static str> {
         }
         if let Some(websocket) = &connection.websocket {
             websocket.validate()?;
-            match &connection.authentication {
-                Authentication::LinkedBearer | Authentication::Bearer => {}
-                _ => return Err("WebSocket authentication requires bearer or linked_bearer"),
+            if !matches!(connection.authentication, Authentication::Bearer) {
+                return Err("WebSocket authentication requires bearer");
             }
         }
         match &connection.authentication {
-            Authentication::GitHubOAuth if connection.origin != "https://api.github.com" => {
-                return Err("GitHub OAuth requires https://api.github.com");
-            }
             Authentication::Header { name }
                 if HeaderName::from_bytes(name.as_bytes()).is_err()
                     || !(name.eq_ignore_ascii_case("authorization")
@@ -189,8 +171,7 @@ pub fn encode(value: Value, _: &[String]) -> Result<String, &'static str> {
 
 pub fn schema(_: &[String]) -> Value {
     json!({"type":"object","additionalProperties":{"type":"object","additionalProperties":false,
-        "required":["origin","routes","authentication"],
-        "oneOf":[{"required":["account"]},{"required":["accounts"]}],
+        "required":["origin","routes","authentication","account"],
         "properties":{
             "origin":{"type":"string","description":"Canonical HTTPS origin, without a trailing slash"},
             "routes":{"type":"array","items":{"type":"object","required":["method","path"],"properties":{
@@ -198,7 +179,6 @@ pub fn schema(_: &[String]) -> Value {
                 "path":{"type":"string","description":"Exact path, /* for one nonempty segment, /** for a subtree, or /{id} for one numeric segment"}
             },"additionalProperties":false}},
             "account":{"type":"string","description":"Managed credential account ID. Credential grants control agent access."},
-            "accounts":{"type":"object","description":"Runtime agent IDs mapped to credential names or the expected GitHub login (lowercase)","additionalProperties":{"type":"string"}},
             "websocket":websocket::config_schema(),
             "authentication":{"oneOf":[
                 {"type":"object","required":["kind","name"],"properties":{"kind":{"const":"header"},"name":{"type":"string"}},"additionalProperties":false},
@@ -206,9 +186,7 @@ pub fn schema(_: &[String]) -> Value {
                     "type":"object","required":["path","pointer","equals","renew_path"],"additionalProperties":false,
                     "properties":{"path":{"type":"string"},"pointer":{"type":"string"},"equals":{},"renew_path":{"type":"string"}}
                 }},"additionalProperties":false},
-                {"type":"object","required":["kind"],"properties":{"kind":{"const":"bearer"}},"additionalProperties":false},
-                {"type":"object","required":["kind"],"properties":{"kind":{"const":"linked_bearer"}},"additionalProperties":false},
-                {"type":"object","required":["kind"],"properties":{"kind":{"const":"github_oauth"}},"additionalProperties":false}
+                {"type":"object","required":["kind"],"properties":{"kind":{"const":"bearer"}},"additionalProperties":false}
             ]}
         }
     }})
@@ -231,31 +209,24 @@ fn account_for_agent<'a>(
     name: &str,
     agent: &str,
 ) -> Result<Option<&'a str>, Failure> {
-    if let Some(account) = connection.account.as_deref() {
-        let grants =
-            crate::auth::account_access(db, &format!("{ACCOUNT_PREFIX}{name}"), &connection.origin)
-                .map_err(|_| ("credential", "credential_lookup_failed"))?;
-        return Ok(grants
-            .iter()
-            .any(|grant| {
-                grant.account == account
-                    && (grant.all_agents || grant.agents.iter().any(|id| id == agent))
-            })
-            .then_some(account));
-    }
-    Ok(connection
-        .accounts
-        .as_ref()
-        .and_then(|accounts| accounts.get(agent))
-        .map(String::as_str))
+    let account = connection.account.as_str();
+    let grants =
+        crate::auth::account_access(db, &format!("{ACCOUNT_PREFIX}{name}"), &connection.origin)
+            .map_err(|_| ("credential", "credential_lookup_failed"))?;
+    Ok(grants
+        .iter()
+        .any(|grant| {
+            grant.account == account
+                && (grant.all_agents || grant.agents.iter().any(|id| id == agent))
+        })
+        .then_some(account))
 }
 
-fn account_kind(connection: &Connection) -> Option<&'static str> {
+fn account_kind(connection: &Connection) -> &'static str {
     match connection.authentication {
-        Authentication::Header { .. } => Some("header"),
-        Authentication::Bearer => Some("bearer"),
-        Authentication::Cookies { .. } => Some("cookies"),
-        _ => None,
+        Authentication::Header { .. } => "header",
+        Authentication::Bearer => "bearer",
+        Authentication::Cookies { .. } => "cookies",
     }
 }
 
@@ -278,15 +249,14 @@ pub fn managed_connection(
 ) -> Option<(String, &'static str)> {
     let name = provider.strip_prefix(ACCOUNT_PREFIX)?;
     let connection = managed_connections_for_agent(db, agent).remove(name)?;
-    let kind = account_kind(&connection)?;
+    let kind = account_kind(&connection);
     Some((connection.origin, kind))
 }
 
 pub fn managed_connections(db: &rusqlite::Connection, agent: &str) -> Vec<String> {
     managed_connections_for_agent(db, agent)
-        .into_iter()
-        .filter(|(_, connection)| account_kind(connection).is_some())
-        .map(|(name, _)| format!("{ACCOUNT_PREFIX}{name}"))
+        .into_keys()
+        .map(|name| format!("{ACCOUNT_PREFIX}{name}"))
         .collect()
 }
 
@@ -297,32 +267,6 @@ pub fn valid_cookie_seed(value: &str, endpoint: &str) -> bool {
     value.len() <= 32 * 1024
         && serde_json::from_str::<Vec<String>>(value).is_ok_and(|cookies| !cookies.is_empty())
         && load_cookies(value, &url).is_ok()
-}
-
-pub fn bearer_connection(db: &rusqlite::Connection, name: &str) -> Option<String> {
-    let connection = configured_connections(db).ok()?.remove(name)?;
-    (matches!(connection.authentication, Authentication::LinkedBearer)
-        && connection
-            .accounts
-            .as_ref()
-            .is_some_and(|accounts| accounts.contains_key(&crate::agents::id())))
-    .then_some(connection.origin)
-}
-
-pub fn bearer_connections(db: &rusqlite::Connection) -> Vec<String> {
-    let agent = crate::agents::id();
-    configured_connections(db)
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|(_, connection)| {
-            matches!(connection.authentication, Authentication::LinkedBearer)
-                && connection
-                    .accounts
-                    .as_ref()
-                    .is_some_and(|accounts| accounts.contains_key(&agent))
-        })
-        .map(|(name, _)| format!("http:{name}"))
-        .collect()
 }
 
 pub fn tool() -> Value {
@@ -406,16 +350,6 @@ async fn execute(
         AccountSecret::Bearer { token } => Ok(token),
         _ => Err(("credential", "invalid_bearer_credential")),
     };
-    let linked_bearer = || {
-        let sender = sender.ok_or(("credential", "linked_slack_sender_required"))?;
-        let db = db.lock().expect("db lock");
-        if configured_connections(&db)?.get(&name) != Some(connection) {
-            return Err(("authorize", "connection_configuration_changed"));
-        }
-        crate::auth::token_for_sender(&db, &format!("http:{name}"), &connection.origin, sender)
-            .map_err(|_| ("credential", "credential_lookup_failed"))?
-            .ok_or(("credential", "linked_bearer_required"))
-    };
     if let Some(operation) = websocket {
         if method.is_some() || path.is_some() || query.is_some() || body.is_some() {
             return Err(("arguments", "websocket_with_http_arguments"));
@@ -428,13 +362,13 @@ async fn execute(
             endpoint: &connection.origin,
             account,
         };
-        return websocket::run(db, scope, connection.websocket.as_ref(), *operation, || {
-            match &connection.authentication {
-                Authentication::LinkedBearer => linked_bearer(),
-                Authentication::Bearer => managed_bearer(),
-                _ => Err(("credential", "invalid_websocket_credential")),
-            }
-        })
+        return websocket::run(
+            db,
+            scope,
+            connection.websocket.as_ref(),
+            *operation,
+            managed_bearer,
+        )
         .await;
     }
     let (Some(method), Some(path)) = (method, path) else {
@@ -472,33 +406,8 @@ async fn execute(
         request = request.json(&body);
     }
     match &connection.authentication {
-        Authentication::GitHubOAuth => {
-            let Some(token) = crate::auth::github_token(db, Some(account)) else {
-                crate::diagnostics::event(
-                    "authenticated_http",
-                    "credential",
-                    "github_sign_in_required_or_account_mismatch",
-                );
-                return Ok(json!({
-                    "error": "The configured GitHub account is unavailable. Use the existing GitHub sign-in for the expected account.",
-                    "stage": "credential"
-                }));
-            };
-            let mut value = HeaderValue::from_str(&format!("Bearer {token}"))
-                .map_err(|_| ("credential", "invalid_github_credential"))?;
-            value.set_sensitive(true);
-            send(
-                request.header(reqwest::header::AUTHORIZATION, value),
-                "request",
-                None,
-            )
-            .await
-        }
         Authentication::Bearer => {
             send(request.bearer_auth(managed_bearer()?), "request", None).await
-        }
-        Authentication::LinkedBearer => {
-            send(request.bearer_auth(linked_bearer()?), "request", None).await
         }
         Authentication::Header { name } => {
             let AccountSecret::Header { value: key } = credential()? else {
@@ -732,13 +641,13 @@ mod tests {
             "shop": {
                 "origin": "https://shop.example",
                 "routes": [{"method":"GET","path":"/products/{id}"}],
-                "accounts": {"adrian":"personal","family":"household"},
+                "account": "household",
                 "authentication": {"kind":"cookies"}
             },
             "catalog": {
                 "origin": "https://catalog.example",
                 "routes": [{"method":"GET","path":"/products"}],
-                "accounts": {"adrian":"reader"},
+                "account": "reader",
                 "authentication": {"kind":"header","name":"Authorization"}
             }
         })
@@ -778,11 +687,25 @@ mod tests {
 
     #[tokio::test]
     async fn discovery_and_requests_enforce_runtime_agent_bindings() {
-        let db = rusqlite::Connection::open_in_memory().unwrap();
+        let mut db = rusqlite::Connection::open_in_memory().unwrap();
         crate::init(&db).unwrap();
         db.execute(
             "INSERT INTO agent_settings VALUES (gateway_agent(),'http_connections', ?1)",
             [fixtures().to_string()],
+        )
+        .unwrap();
+        crate::auth::save_account(
+            &mut db,
+            "http-account:shop",
+            "https://shop.example",
+            &crate::auth::AccountAccess {
+                account: "household".into(),
+                label: None,
+                all_agents: false,
+                agents: vec!["family".into()],
+                defaults: vec![],
+            },
+            Some(&AccountSecret::Cookies { value: "[]".into() }),
         )
         .unwrap();
         let db = Arc::new(Mutex::new(db));
@@ -822,13 +745,14 @@ mod tests {
     }
 
     #[test]
-    fn github_oauth_is_restricted_to_the_github_api_origin() {
+    fn http_connections_require_a_managed_credential() {
         let mut config = fixtures();
-        config["catalog"]["authentication"] = json!({"kind":"github_oauth"});
-        assert!(parse(config.clone()).is_err());
-        config["catalog"]["origin"] = json!("https://api.github.com");
-        assert!(parse(config.clone()).is_ok());
-        config["catalog"]["origin"] = json!("https://api.github.com:444");
+        for kind in ["linked_bearer", "github_oauth"] {
+            config["catalog"]["authentication"] = json!({"kind":kind});
+            assert!(parse(config.clone()).is_err());
+        }
+        config = fixtures();
+        config["catalog"].as_object_mut().unwrap().remove("account");
         assert!(parse(config).is_err());
     }
 
@@ -923,7 +847,7 @@ mod tests {
         let mut db = rusqlite::Connection::open_in_memory().unwrap();
         crate::init(&db).unwrap();
         let mut config = fixtures();
-        config["catalog"]["account"] = json!("reader");
+        config["catalog"]["accounts"] = json!({"family":"reader"});
         assert!(parse(config.clone()).is_err());
         config["catalog"]
             .as_object_mut()
@@ -994,7 +918,7 @@ mod tests {
         let request = json!({"action":"request","connection":"catalog","websocket":{"action":"connect","duration_ms":0}});
         assert_eq!(
             execute(&db, "adrian", Some("U1"), ("C1", "1"), &request).await,
-            Err(("credential", "credential_unavailable"))
+            Err(("authorize", "connection_unavailable"))
         );
         db.lock().unwrap().execute(
             "INSERT INTO integration_account_grants VALUES ('http-account:catalog','https://catalog.example','reader','adrian')",

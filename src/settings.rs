@@ -600,7 +600,6 @@ pub fn connect_integration(db: &crate::Db, connector: Option<&str>) -> Value {
     let agent = crate::agents::id();
     let mut available = crate::mcp::bearer_connections(&db);
     available.extend(managed::connections_for_settings(&db, &agent));
-    available.extend(crate::authenticated_http::bearer_connections(&db));
     available.sort_unstable();
     available.dedup();
     let requested = connector.and_then(|name| {
@@ -609,8 +608,7 @@ pub fn connect_integration(db: &crate::Db, connector: Option<&str>) -> Value {
             .find(|registered| registered.eq_ignore_ascii_case(name))
             .or_else(|| {
                 available.iter().find(|key| {
-                    key.strip_prefix("http:")
-                        .or_else(|| key.strip_prefix("http-account:"))
+                    key.strip_prefix("http-account:")
                         .is_some_and(|registered| registered.eq_ignore_ascii_case(name))
                 })
             })
@@ -637,7 +635,7 @@ async fn connection_page(
     Path(connector): Path<String>,
     headers: HeaderMap,
 ) -> Response {
-    if !connector.starts_with("http:") && crate::auth::valid_account(&connector) {
+    if crate::auth::valid_account(&connector) {
         return axum::response::Redirect::to(&format!("/settings/accounts/{connector}"))
             .into_response();
     }
@@ -679,11 +677,7 @@ fn connection_account(
     let slack_id = crate::auth::linked_slack_id(db, &claims.iss, &claims.sub, workspace)
         .map_err(|_| DATABASE)?
         .ok_or(LINK_REQUIRED)?;
-    let endpoint = match connector.strip_prefix("http:") {
-        Some(name) => crate::authenticated_http::bearer_connection(db, name),
-        None => crate::mcp::bearer_connection(db, connector),
-    }
-    .ok_or(CONNECTION_UNAVAILABLE)?;
+    let endpoint = crate::mcp::bearer_connection(db, connector).ok_or(CONNECTION_UNAVAILABLE)?;
     Ok((slack_id, endpoint))
 }
 
@@ -933,23 +927,6 @@ mod tests {
             )
             .unwrap();
         }
-        let http_origin = "https://api.example.com";
-        {
-            let db = web.app.db.lock().unwrap();
-            db.execute(
-                "INSERT INTO agent_settings VALUES (gateway_agent(),'http_connections', ?1)",
-                [json!({"reports":{"origin":http_origin,
-                    "routes":[{"method":"GET","path":"/reports"}],
-                    "accounts":{(crate::agents::id()):"reports"},
-                    "authentication":{"kind":"linked_bearer"}}})
-                .to_string()],
-            )
-            .unwrap();
-        }
-        assert_eq!(
-            connect_integration(&web.app.db, Some("reports"))["url"],
-            "https://settings.example.com/settings/connections/http:reports"
-        );
         assert_eq!(
             connect_integration(&web.app.db, Some("Fixture"))["url"],
             "https://settings.example.com/settings/accounts/fixture?agent=bruce"
@@ -1101,25 +1078,8 @@ mod tests {
             .status(),
             StatusCode::OK
         );
-        assert_eq!(
-            connection_save(
-                State(web.clone()),
-                Path("http:reports".into()),
-                headers.clone(),
-                payload("http-fixture-token")
-            )
-            .await
-            .status(),
-            StatusCode::OK
-        );
         {
             let db = web.app.db.lock().unwrap();
-            assert_eq!(
-                crate::auth::linked_bearer(&db, "http:reports", http_origin, issuer, "T1", "U1")
-                    .unwrap()
-                    .as_deref(),
-                Some("http-fixture-token")
-            );
             let token = |team, sender| {
                 crate::auth::linked_bearer(&db, "fixture", endpoint, issuer, team, sender).unwrap()
             };

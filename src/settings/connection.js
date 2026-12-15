@@ -1,6 +1,6 @@
 const connector = decodeURIComponent(location.pathname.split('/').pop());
 const endpoint = '/settings/api/connections/' + encodeURIComponent(connector);
-document.getElementById('heading').textContent = 'Connect ' + connector.replace(/^http:/, '');
+document.getElementById('heading').textContent = 'Connect ' + connector;
 const notice = document.getElementById('notice');
 const token = document.getElementById('token');
 const form = document.getElementById('token-form');

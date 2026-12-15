@@ -335,8 +335,7 @@ approval. The setting is stored in the current gateway worker's SQLite DB.
 Apply the same definition in another worker DB when that agent needs access.
 For a managed credential shared by the agents it grants access to, set
 `account` to its saved account ID. The credential's grants determine which
-agents can discover and use the connection. Use `accounts` for existing
-per-agent mappings or when different agents need different credentials.
+agents can discover and use the connection.
 
 For example, this setting grants one agent access to a status endpoint.
 
@@ -345,15 +344,15 @@ For example, this setting grants one agent access to a status endpoint.
   "status-api": {
     "origin": "https://api.example.com",
     "routes": [{"method": "GET", "path": "/v1/status"}],
-    "accounts": {"example-agent": "saved-account-id"},
+    "account": "saved-account-id",
     "authentication": {"kind": "header", "name": "Authorization"}
   }
 }
 ```
 
 In Bruce Settings, open the HTTP connection's accounts page, save the
-credential and grant the appropriate agents access. Then map each agent
-to the account ID shown in Settings. The gateway looks up the account by
+credential and grant the appropriate agents access. Set the connection’s
+`account` to the ID shown in Settings. The gateway looks up the account by
 connection name, origin and account ID, and checks the agent grant.
 
 Header authentication takes the complete value for `Authorization` or the
@@ -369,7 +368,6 @@ An authenticated HTTP connection can opt in to a WebSocket on the same
 HTTPS origin. Set `authentication.kind` to `bearer` and save the raw token
 in the connection's managed account. The gateway adds the HTTP Bearer
 prefix for REST and supplies the raw token in the WebSocket handshake.
-`linked_bearer` also works for sessions tied to the requesting Slack user.
 
 Set `websocket.path` to the exact socket path and `websocket.auth` to
 `challenge`, `message`, `token_field`, and `accept`. The challenge and
@@ -399,29 +397,6 @@ Prometheus exposes `bruce_gateway_websocket_active_sessions`,
 `bruce_gateway_websocket_operations_total`,
 `bruce_gateway_websocket_operation_duration_seconds` and
 `bruce_gateway_websocket_sessions_closed_total` across agent workers.
-
-### Use the gateway's GitHub sign-in for HTTP
-
-GitHub HTTP connections can use the same gateway-managed sign-in as a GitHub
-MCP server configured with `github_oauth`. Configure an HTTP connection such as:
-
-```json
-{
-  "github-profile": {
-    "origin": "https://api.github.com",
-    "routes": [{"method": "GET", "path": "/user"}],
-    "accounts": {"example-agent": "example-user"},
-    "authentication": {"kind": "github_oauth"}
-  }
-}
-```
-
-Map each permitted agent to the expected GitHub login in lowercase. Approve
-the settings change in Slack. If the account is already connected, the HTTP
-route works with that sign-in. Otherwise, ask to sign in to GitHub using the
-existing chat flow. Re-linking and disconnecting through that flow apply to
-both interfaces. Configure the HTTP routes and MCP tool permissions
-independently.
 
 ## Slack Web API
 
@@ -481,8 +456,3 @@ Configure a stdio connector with a `url` and a `bearer` object containing
 `token_env` in the approved `mcp_servers` setting. The subprocess receives its
 base URL in `CONNECTOR_URL`. Set `linked_token: true` for a stateless connector
 to pass the requesting Slack user's token in the declared environment variable.
-
-For a registered HTTP connection, set `authentication` to
-`{"kind":"linked_bearer"}` in the approved `http_connections` setting. The
-requesting Slack user's token is sent as an Authorization bearer header
-on requests allowed by the existing origin, route, and agent settings.
