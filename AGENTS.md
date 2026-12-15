@@ -2,10 +2,12 @@
 
 ## Required review before landing on main
 
-Run the [`guidelines-reviewer`](.codex/agents/guidelines-reviewer.toml) Codex
-agent on every proposed change before merging a pull request or pushing directly
-to `main`. Explicitly delegate the review to that agent and give it the full
-diff against `main` and the available verification evidence.
+Run the [`guidelines-reviewer`](.codex/agents/guidelines-reviewer.toml) Codex agent
+on every proposed change before merging a pull request or pushing directly to
+`main`. Use a standalone Codex session with this repository as its working
+directory so Codex can load the project agent. The gateway disables native
+Codex subagent calls. Give the reviewer the full diff against `main` and
+available verification evidence.
 
 Resolve blocking findings and obtain a PASS for the final diff before landing
 it. Rerun the reviewer if the diff changes after review. Record the verdict
