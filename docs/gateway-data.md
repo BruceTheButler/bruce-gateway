@@ -107,3 +107,10 @@ A grant belongs to its connector, endpoint and OAuth profile. The account
 store holds its client secret and tokens with the existing agent grants.
 The gateway refreshes an expiring token before use when a refresh token is
 available. Use **Reconnect** on the same account to replace the grant.
+
+If several HTTPS MCP endpoints accept the same OAuth grant, register the OAuth
+profile on one enabled connection. Set `oauth_account` to that registration
+name on each additional connection and specify its own `url`. Each connection
+has its own tool policies. Settings manages consent and agent access on the
+registration that owns the grant. Use only endpoints intended to receive the
+same token.

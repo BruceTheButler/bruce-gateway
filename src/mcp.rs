@@ -23,12 +23,19 @@ const CREDENTIAL_LABEL: &str = "_bruce_credential_label";
 const ACCOUNT_ARGUMENT: &str = "_bruce_account";
 
 const CONNECTOR_DIR: &str = "/opt/bruce-mcp";
+#[derive(Clone)]
+struct OAuthSource {
+    owner: String,
+    endpoint: String,
+    profile: crate::oauth::Profile,
+}
+
 #[derive(Default)]
 pub struct Server {
     name: String,
     command: String,
     remote_url: Option<reqwest::Url>,
-    oauth: Option<crate::oauth::Profile>,
+    oauth: Option<OAuthSource>,
     args: Vec<String>,
     env: BTreeMap<String, String>,
     secret_files: BTreeMap<String, String>,
@@ -136,6 +143,7 @@ struct Options {
     url_arg: Option<String>,
     executable: Option<String>,
     oauth: Option<crate::oauth::Profile>,
+    oauth_account: Option<String>,
     args: Option<Vec<String>>,
     env: Option<BTreeMap<String, String>>,
     secret_files: Option<BTreeMap<String, String>>,
@@ -157,6 +165,7 @@ pub fn settings_schema(_: &[String]) -> Value {
         "properties":{
             "enabled":{"type":"boolean"},"url":{"type":"string"},
             "oauth":crate::oauth::schema(),
+            "oauth_account":{"type":"string","description":"Name of an enabled remote MCP registration that owns the OAuth account"},
             "url_arg":{"type":"string","description":"Stdio command-line flag followed by the registered URL"},
             "url_env":{"type":"string","description":"Stdio environment variable that receives the registered URL (default CONNECTOR_URL for managed auth)"},
             "executable":{"type":"string","description":"Filename of a trusted stdio executable installed in /opt/bruce-mcp"},
@@ -221,18 +230,20 @@ fn configured_runtime(
             || options.bearer.is_some()
             || options.password_auth.is_some()
             || options.oauth.is_some()
+            || options.oauth_account.is_some()
         {
             return Err("builtin_runtime_launch_options");
         }
         return builtin_runtime(name);
     }
 
-    if options.oauth.is_some()
+    if (options.oauth.is_some() || options.oauth_account.is_some())
         && (options.executable.is_some()
             || options.url.is_none()
             || options.bearer.is_some()
             || options.linked_token.is_some()
-            || options.stateful.is_some())
+            || options.stateful.is_some()
+            || (options.oauth.is_some() && options.oauth_account.is_some()))
     {
         return Err("invalid_oauth_connector_options");
     }
@@ -250,8 +261,10 @@ fn configured_runtime(
             return Err("invalid_remote_connector_options");
         }
         let url = endpoint(options.url.as_deref().expect("remote URL"))?;
-        if let Some(profile) = &options.oauth {
+        if options.oauth.is_some() || options.oauth_account.is_some() {
             crate::oauth::https_url(url.as_str())?;
+        }
+        if let Some(profile) = &options.oauth {
             profile.validate()?;
         }
         if options.bearer.is_some() && url.scheme() != "https" {
@@ -259,8 +272,12 @@ fn configured_runtime(
         }
         return Ok(Server {
             name: name.into(),
+            oauth: options.oauth.clone().map(|profile| OAuthSource {
+                owner: name.into(),
+                endpoint: url.to_string(),
+                profile,
+            }),
             remote_url: Some(url),
-            oauth: options.oauth.clone(),
             bearer: options.bearer.clone(),
             stateful_connection: options
                 .stateful
@@ -426,7 +443,7 @@ fn configured_servers(value: Value, connector_dir: &str) -> Result<Vec<Server>, 
     let registrations: BTreeMap<String, Options> = serde_json::from_value(value.clone())
         .map_err(|_| "use an object keyed by MCP runtime name with connector settings")?;
     let mut enabled = Vec::new();
-    for (name, options) in registrations {
+    for (name, options) in &registrations {
         if name.len() > 32
             || name.is_empty()
             || name.contains("__")
@@ -436,7 +453,7 @@ fn configured_servers(value: Value, connector_dir: &str) -> Result<Vec<Server>, 
         {
             return Err("invalid_mcp_runtime_name");
         }
-        let mut server = configured_runtime(&name, &options, connector_dir)?;
+        let mut server = configured_runtime(name, options, connector_dir)?;
         if options.timeout_seconds == Some(0) {
             return Err("invalid_connector_timeout");
         }
@@ -477,19 +494,19 @@ fn configured_servers(value: Value, connector_dir: &str) -> Result<Vec<Server>, 
                 .remove(&format!("{}_FILE", setup.token_env));
         }
         scope_credentials(&mut server)?;
-        server.registration = Some(value[&name].clone());
-        if let Some(tools) = options.allow_tools {
+        server.registration = Some(value[name].clone());
+        if let Some(tools) = &options.allow_tools {
             if options.default_tool_policy.is_some() || options.tool_policies.is_some() {
                 return Err("allow_tools cannot be combined with explicit MCP tool policies");
             }
             server.default_tool_policy = ToolPolicy::Reject;
             server.tool_policies = tools
-                .into_iter()
-                .map(|name| (name, ToolPolicy::Allow))
+                .iter()
+                .map(|name| (name.clone(), ToolPolicy::Allow))
                 .collect();
         } else if options.default_tool_policy.is_some() || options.tool_policies.is_some() {
             server.default_tool_policy = options.default_tool_policy.unwrap_or_default();
-            server.tool_policies = options.tool_policies.unwrap_or_default();
+            server.tool_policies = options.tool_policies.clone().unwrap_or_default();
         }
         if options.enabled.unwrap_or(true) {
             if server.bearer.is_some() && server.remote_url.is_none() && server.stdio_url.is_none()
@@ -499,13 +516,26 @@ fn configured_servers(value: Value, connector_dir: &str) -> Result<Vec<Server>, 
             enabled.push(server);
         }
     }
+    for server in &mut enabled {
+        if let Some(owner) = &registrations[&server.name].oauth_account {
+            let primary = registrations
+                .get(owner)
+                .filter(|primary| primary.enabled.unwrap_or(true))
+                .ok_or("oauth_account_owner_unavailable")?;
+            server.oauth = Some(
+                configured_runtime(owner, primary, connector_dir)?
+                    .oauth
+                    .ok_or("oauth_account_owner_requires_profile")?,
+            );
+        }
+    }
     Ok(enabled)
 }
 
 pub fn encode_options(value: Value, _: &[String]) -> Result<String, &'static str> {
     let raw = value.to_string();
-    // Keep each registration list readable in the Slack approval message.
-    if raw.len() > 2800 {
+    // The approval displays both configurations in bounded Slack sections.
+    if raw.len() > 4000 {
         return Err("MCP settings exceed the size supported by the Slack approval card");
     }
     configured_servers(value, CONNECTOR_DIR)?;
@@ -520,7 +550,8 @@ pub fn oauth_connection(
     let server = managed_servers(db, agent)
         .into_iter()
         .find(|server| server.name == name)?;
-    Some((server.remote_url?.into(), server.oauth?))
+    let source = server.oauth?;
+    (source.owner == name).then_some((source.endpoint, source.profile))
 }
 
 pub fn managed_connection(
@@ -530,7 +561,7 @@ pub fn managed_connection(
 ) -> Option<(String, &'static str)> {
     managed_servers(db, agent)
         .into_iter()
-        .find(|server| server.name == name)?
+        .find(|server| server.name == name && server.owns_account())?
         .managed_target()
 }
 
@@ -544,7 +575,7 @@ fn managed_servers(db: &rusqlite::Connection, agent: &str) -> Vec<Server> {
 pub fn managed_connections(db: &rusqlite::Connection, agent: &str) -> Vec<String> {
     managed_servers(db, agent)
         .into_iter()
-        .filter(|server| server.managed_target().is_some())
+        .filter(|server| server.owns_account() && server.managed_target().is_some())
         .map(|server| server.name)
         .collect()
 }
@@ -588,7 +619,7 @@ async fn catalog_in(db: &crate::Db, connector_dir: &str, sender: Option<&str>) -
         if let Some((endpoint, _)) = server.managed_target() {
             let accounts = crate::auth::eligible_accounts(
                 &db.lock().expect("db lock"),
-                &server.name,
+                server.account_owner(),
                 &endpoint,
                 &crate::agents::id(),
             );
@@ -677,10 +708,21 @@ async fn catalog_in(db: &crate::Db, connector_dir: &str, sender: Option<&str>) -
 }
 
 impl Server {
+    fn account_owner(&self) -> &str {
+        self.oauth
+            .as_ref()
+            .map_or(&self.name, |source| &source.owner)
+    }
+
+    fn owns_account(&self) -> bool {
+        self.account_owner() == self.name
+    }
+
     fn managed_target(&self) -> Option<(String, &'static str)> {
-        let kind = if self.oauth.is_some() {
-            "oauth"
-        } else if self.bearer.is_some() {
+        if let Some(source) = &self.oauth {
+            return Some((source.endpoint.clone(), "oauth"));
+        }
+        let kind = if self.bearer.is_some() {
             "bearer"
         } else if self.password_auth.is_some() {
             "password"
@@ -786,10 +828,30 @@ impl Server {
     }
 
     fn registration_is_current(&self, db: &crate::Db) -> bool {
-        crate::model::mcp_options(&db.lock().expect("db lock"))
-            .ok()
-            .and_then(|settings| settings.get(&self.name).cloned())
-            .is_some_and(|registration| Some(&registration) == self.registration.as_ref())
+        let Ok(settings) = crate::model::mcp_options(&db.lock().expect("db lock")) else {
+            return false;
+        };
+        if settings.get(&self.name) != self.registration.as_ref() {
+            return false;
+        }
+        self.oauth
+            .as_ref()
+            .filter(|source| source.owner != self.name)
+            .is_none_or(|source| {
+                settings
+                    .get(&source.owner)
+                    .cloned()
+                    .and_then(|value| {
+                        let options = serde_json::from_value::<Options>(value).ok()?;
+                        options.enabled.unwrap_or(true).then_some(())?;
+                        configured_runtime(&source.owner, &options, CONNECTOR_DIR)
+                            .ok()?
+                            .oauth
+                    })
+                    .is_some_and(|current| {
+                        current.endpoint == source.endpoint && current.profile == source.profile
+                    })
+            })
     }
 
     async fn discover(&self, db: &crate::Db) -> Option<BTreeMap<String, Tool>> {
@@ -963,7 +1025,7 @@ impl Server {
         if let Some((endpoint, _)) = self.managed_target() {
             let current = crate::auth::eligible_accounts(
                 &db.lock().expect("db lock"),
-                &self.name,
+                self.account_owner(),
                 &endpoint,
                 &crate::agents::id(),
             );
@@ -1162,15 +1224,15 @@ struct StdioSession {
 impl Connection {
     async fn initialize(server: &Server, db: &crate::Db, account: Option<&str>) -> Option<Self> {
         let transport = if let Some(url) = &server.remote_url {
-            let token = if let Some(profile) = &server.oauth {
+            let token = if let Some(source) = &server.oauth {
                 let client = crate::oauth::client().ok()?;
                 Some(
                     crate::oauth::access_token(
                         db,
                         &client,
-                        &server.name,
-                        url.as_str(),
-                        profile,
+                        &source.owner,
+                        &source.endpoint,
+                        &source.profile,
                         account?,
                     )
                     .await
@@ -1466,6 +1528,50 @@ mod tests {
             .scope(42, monitor_connector_stderr("fixture", stderr))
             .await;
         assert_eq!(child.wait().await.unwrap().code(), Some(1));
+    }
+
+    #[test]
+    fn remote_oauth_account_references_resolve_to_one_owner() {
+        let mut config = json!({
+            "reports": {
+                "url": "https://reports.example/mcp",
+                "oauth": {
+                    "authorization_url": "https://login.example/authorize",
+                    "token_url": "https://login.example/token",
+                    "client_id": "fixture",
+                    "scopes": ["reports"]
+                }
+            },
+            "archive": {
+                "url": "https://archive.example/mcp",
+                "oauth_account": "reports"
+            }
+        });
+        let servers = configured(config.clone()).unwrap();
+        let archive = servers
+            .iter()
+            .find(|server| server.name == "archive")
+            .unwrap();
+        let reports = servers
+            .iter()
+            .find(|server| server.name == "reports")
+            .unwrap();
+        assert_eq!(
+            archive.remote_url.as_ref().unwrap().as_str(),
+            "https://archive.example/mcp"
+        );
+        assert_eq!(archive.managed_target(), reports.managed_target());
+        assert_eq!(archive.account_owner(), "reports");
+        assert!(!archive.owns_account());
+        assert!(reports.owns_account());
+        config["archive"]["url"] = json!("http://archive.example/mcp");
+        assert!(configured(config.clone()).is_err());
+        config["archive"]["url"] = json!("https://archive.example/mcp");
+        config["reports"]["enabled"] = json!(false);
+        assert!(configured(config.clone()).is_err());
+        config["reports"]["enabled"] = json!(true);
+        config["other"] = json!({"url":"https://other.example/mcp","oauth_account":"archive"});
+        assert!(configured(config).is_err());
     }
 
     #[test]
