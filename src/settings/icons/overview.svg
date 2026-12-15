@@ -1,9 +1,0 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 52 52">
-  <rect width="52" height="52" rx="12" fill="#e6eee6"/>
-  <path fill="#bdd3bf" d="m4 22 18-10 26 10v12L30 45 4 33Z"/>
-  <path fill="#315d4b" d="m4 22 26 11 18-11-26-10Z"/>
-  <path fill="#244437" d="m30 33 18-11v12L30 45Z"/>
-  <path fill="#e6d1a6" d="m11 22 10-5 11 5-10 5Z"/>
-  <path fill="#f9e9c5" d="m25 15 4-2 5 2-4 2Zm7 4 4-2 5 2-4 2Zm-4 10 5-3 4 2-5 3Z"/>
-  <path fill="#6d957d" d="m8 28 16 7v3L8 31Z"/>
-</svg>

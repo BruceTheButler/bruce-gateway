@@ -435,11 +435,16 @@ fn record_login(db: &mut Connection, claims: &Claims) -> rusqlite::Result<()> {
     tx.commit()
 }
 
-async fn asset(web: Web, headers: HeaderMap, kind: &'static str, body: &'static str) -> Response {
+async fn asset(
+    web: Web,
+    headers: HeaderMap,
+    kind: &'static str,
+    body: impl Into<axum::body::Body>,
+) -> Response {
     reply(
         async {
             web.authenticate(&headers).await?;
-            Ok(([(header::CONTENT_TYPE, kind)], body).into_response())
+            Ok(([(header::CONTENT_TYPE, kind)], body.into()).into_response())
         }
         .await,
     )
@@ -485,12 +490,12 @@ async fn style(State(web): State<Web>, headers: HeaderMap) -> Response {
 
 async fn icon(State(web): State<Web>, headers: HeaderMap, Path(name): Path<String>) -> Response {
     let body = match name.as_str() {
-        "overview.svg" => include_str!("settings/icons/overview.svg"),
-        "credentials.svg" => include_str!("settings/icons/credentials.svg"),
-        "identities.svg" => include_str!("settings/icons/identities.svg"),
+        "overview.webp" => include_bytes!("settings/icons/overview.webp").as_slice(),
+        "credentials.webp" => include_bytes!("settings/icons/credentials.webp").as_slice(),
+        "identities.webp" => include_bytes!("settings/icons/identities.webp").as_slice(),
         _ => return StatusCode::NOT_FOUND.into_response(),
     };
-    asset(web, headers, "image/svg+xml", body).await
+    asset(web, headers, "image/webp", body).await
 }
 
 async fn list(State(web): State<Web>, headers: HeaderMap) -> Response {
@@ -907,14 +912,15 @@ mod tests {
                 assert!(html.contains(text), "Missing {text}");
             }
         }
-        for name in ["overview.svg", "credentials.svg", "identities.svg"] {
+        for name in ["overview.webp", "credentials.webp", "identities.webp"] {
             let response = icon(State(web.clone()), headers.clone(), Path(name.into())).await;
             assert_eq!(response.status(), StatusCode::OK);
-            assert_eq!(response.headers()[header::CONTENT_TYPE], "image/svg+xml");
-            let body = axum::body::to_bytes(response.into_body(), 4096)
+            assert_eq!(response.headers()[header::CONTENT_TYPE], "image/webp");
+            let body = axum::body::to_bytes(response.into_body(), 16384)
                 .await
                 .unwrap();
-            assert!(body.starts_with(b"<svg "));
+            assert_eq!(&body[..4], b"RIFF");
+            assert_eq!(&body[8..12], b"WEBP");
         }
         let endpoint = "http://127.0.0.1:1/fixture";
         {
