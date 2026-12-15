@@ -607,33 +607,23 @@ pub fn configured_issuer(db: &Connection) -> Option<String> {
 pub fn connect_integration(db: &crate::Db, connector: Option<&str>) -> Value {
     let db = db.lock().expect("db lock");
     let agent = crate::agents::id();
-    let mut available = crate::mcp::bearer_connections(&db);
-    available.extend(managed::connections_for_settings(&db, &agent));
-    available.sort_unstable();
-    available.dedup();
+    let available = managed::connections_for_settings(&db, &agent);
     let requested = connector.and_then(|name| {
         available
             .iter()
-            .find(|registered| registered.eq_ignore_ascii_case(name))
-            .or_else(|| {
-                available.iter().find(|key| {
-                    key.strip_prefix("http-account:")
-                        .is_some_and(|registered| registered.eq_ignore_ascii_case(name))
-                })
-            })
+            .find(|service| service.eq_ignore_ascii_case(name))
+            .cloned()
+            .or_else(|| crate::mcp::credential_service_for_connector(&db, name))
+            .or_else(|| crate::authenticated_http::credential_service_for_connector(&db, name))
     });
-    if let (Some(config), Some(name)) = (stored_config(&db), requested) {
-        if managed::connection(&db, name, &agent).is_some() {
-            let url = format!(
-                "{}/settings/accounts/{}?agent={}",
-                config.origin, name, agent
-            );
-            return json!({ "url": url, "accounts_url": url });
-        }
-        return json!({
-            "url": format!("{}/settings/connections/{}", config.origin, name),
-            "message": "Open Settings to manage your connection."
-        });
+    if let (Some(config), Some(name)) = (stored_config(&db), requested)
+        && available.contains(&name)
+    {
+        let url = format!(
+            "{}/settings/accounts/{}?agent={}",
+            config.origin, name, agent
+        );
+        return json!({ "url": url, "accounts_url": url });
     }
     crate::diagnostics::event("settings", "connect_integration", "setup_unavailable");
     json!({"error":"Connection setup is unavailable for the requested integration.","available": available})
@@ -686,7 +676,12 @@ fn connection_account(
     let slack_id = crate::auth::linked_slack_id(db, &claims.iss, &claims.sub, workspace)
         .map_err(|_| DATABASE)?
         .ok_or(LINK_REQUIRED)?;
-    let endpoint = crate::mcp::bearer_connection(db, connector).ok_or(CONNECTION_UNAVAILABLE)?;
+    let endpoint = crate::credential_services::get(db, &crate::agents::id(), connector)
+        .filter(|service| {
+            service.kind == crate::credential_services::Kind::Bearer && !service.endpoint.is_empty()
+        })
+        .ok_or(CONNECTION_UNAVAILABLE)?
+        .endpoint;
     Ok((slack_id, endpoint))
 }
 
@@ -778,7 +773,7 @@ async fn connection_delete(
             let (slack_id, endpoint) =
                 connection_account(&mut db, &web.app.workspace, &claims, &connector)?;
             db.execute(
-                "DELETE FROM integration_accounts WHERE provider=?1 AND endpoint=?2
+                "DELETE FROM integration_accounts WHERE service=?1 AND endpoint=?2
              AND account=json_array(?3,?4,?5,?6)",
                 [
                     &connector,
@@ -930,9 +925,14 @@ mod tests {
         let endpoint = "http://127.0.0.1:1/fixture";
         {
             let db = web.app.db.lock().unwrap();
+            crate::credential_services::seed(
+                &db,
+                &crate::agents::id(),
+                json!({"fixture":{"kind":"bearer","endpoint":endpoint}}),
+            );
             db.execute(
                 "INSERT INTO agent_settings VALUES (gateway_agent(),'mcp_servers', ?1)",
-                [json!({"fixture":{"url":endpoint,"linked_token":true,"executable":"fixture","bearer":{"token_env":"FIXTURE_TOKEN"}}}).to_string()],
+                [json!({"fixture":{"url":endpoint,"linked_token":true,"credential_service":"fixture","executable":"fixture","bearer":{"token_env":"FIXTURE_TOKEN"}}}).to_string()],
             )
             .unwrap();
         }
@@ -1023,8 +1023,7 @@ mod tests {
         );
         {
             let db = web.app.db.lock().unwrap();
-            let (endpoint, _) =
-                crate::mcp::managed_connection(&db, "fixture", &crate::agents::id()).unwrap();
+            let (endpoint, _) = managed::connection(&db, "fixture", &crate::agents::id()).unwrap();
             let secret = crate::auth::account_secret(
                 &db,
                 "fixture",
