@@ -58,6 +58,16 @@ const MCP_SERVERS: Setting = Setting {
     encode: crate::mcp::encode_options,
 };
 
+const CREDENTIAL_SERVICES: Setting = Setting {
+    key: crate::credential_services::KEY,
+    label: "credential services",
+    description: "Name credential services independently from their connections. Define the credential kind, destination binding where applicable, and OAuth profile for browser consent. Enter secrets through Settings.",
+    value_schema: crate::credential_services::schema,
+    default_raw: "{}",
+    decode: |raw| serde_json::from_str(&raw),
+    encode: crate::credential_services::encode,
+};
+
 const GITHUB_USERNAME: Setting = Setting {
     key: "github_username",
     label: "GitHub username",
@@ -234,6 +244,7 @@ const SETTINGS: &[Setting] = &[
     MODEL,
     ADDITIONAL_INSTRUCTIONS,
     MCP_SERVERS,
+    CREDENTIAL_SERVICES,
     HTTP_CONNECTIONS,
     GIT_REPOSITORIES,
     GITHUB_USERNAME,

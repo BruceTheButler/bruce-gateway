@@ -75,42 +75,63 @@ authenticated HTTP and Git transport use that credential. Treat database backups
 as credential-bearing. After upgrading from file-backed GitHub sign-in, sign in
 again.
 
-### Remote MCP sign-in
+### Named credential services
 
-Register an HTTPS Streamable HTTP endpoint with an OAuth profile in the
-approved `mcp_servers` setting. The profile contains public configuration
-only. Register the Settings origin plus `/settings/oauth/callback` with the
-authorization server. For example:
+The counter `bruce_gateway_credential_service_read_failures_total` records
+failed live reads of credential service settings. Its `reason` label distinguishes
+invalid settings from database read failures. Metrics scrapes read the counter.
+
+Define named services with the approved `credential_services` setting and
+manage the account secrets on their Settings pages. Set `credential_service`
+on an MCP or authenticated HTTP connection to select the service. Each
+connection retains its own destination and tool or route policy.
+
+For a bearer, password, header or cookie service, the service endpoint
+binds the credential to the intended destination. A fixed stdio password
+connector can omit the endpoint. For an OAuth service, configure a profile
+and leave the endpoint empty for a new service. Register the Settings origin
+plus `/settings/oauth/callback` with the authorization server. For example,
+in `credential_services`:
 
 ```json
 {
-  "reports": {
-    "url": "https://reports.example/mcp",
+  "reporting": {
+    "kind": "oauth",
     "oauth": {
       "authorization_url": "https://login.example/authorize",
       "token_url": "https://login.example/token",
       "client_id": "reports-client",
       "scopes": ["reports.read"]
-    },
-    "allow_tools": ["search_reports"]
+    }
   }
 }
 ```
 
-The profile supports client-secret POST authentication, authorization code
-with S256 PKCE, and optional `authorization_params` for issuer-specific
-consent parameters. Supply the client secret on the account page in Settings.
-Choose the agent access and select **Authorise account**. Settings reports
-when the grant is saved. Verify access with a real read-only MCP call.
+In `mcp_servers`, register each HTTPS destination that accepts the grant:
 
-A grant belongs to its connector, endpoint and OAuth profile. The account
-store holds its client secret and tokens with the existing agent grants.
-The gateway refreshes an expiring token before use when a refresh token is
-available. Use **Reconnect** on the same account to replace the grant.
+```json
+{
+  "reports": {
+    "url": "https://reports.example/mcp",
+    "credential_service": "reporting",
+    "allow_tools": ["search_reports"]
+  },
+  "archive": {
+    "url": "https://archive.example/mcp",
+    "credential_service": "reporting",
+    "allow_tools": ["search_archive"]
+  }
+}
+```
 
-If several HTTPS MCP endpoints accept the same OAuth grant, register the OAuth
-profile on one enabled connection. Set `oauth_account` to that registration
-name on each additional connection and specify its own `url`. Each connection
-has its own tool policies. Settings manages consent and agent access on the
-registration that owns the grant. Use only endpoints intended to receive the
-same token.
+Open the `reporting` account page in Settings to supply the client secret,
+choose agent access and authorise the account. The gateway refreshes the
+shared grant before use when a refresh token is available. Verify consent
+with a real read-only MCP call.
+
+Database migration 008 creates services for existing managed connections
+and binds those connections to their services. It preserves account IDs,
+credentials, labels, destination scope, grants and defaults. It retires
+inline OAuth profiles and connector-to-connector OAuth aliases. If old
+protocol-specific credential names collide, the HTTP name receives a
+distinct suffix or prefix so the migration keeps the credentials separate.

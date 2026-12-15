@@ -9,6 +9,7 @@ pub(super) const ALL: &[super::Migration] = &[
     version_005,
     version_006,
     version_007,
+    super::credential_services::migrate,
 ];
 
 fn version_001(db: &Connection) -> rusqlite::Result<()> {

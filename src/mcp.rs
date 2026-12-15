@@ -23,19 +23,13 @@ const CREDENTIAL_LABEL: &str = "_bruce_credential_label";
 const ACCOUNT_ARGUMENT: &str = "_bruce_account";
 
 const CONNECTOR_DIR: &str = "/opt/bruce-mcp";
-#[derive(Clone)]
-struct OAuthSource {
-    owner: String,
-    endpoint: String,
-    profile: crate::oauth::Profile,
-}
-
 #[derive(Default)]
 pub struct Server {
     name: String,
     command: String,
     remote_url: Option<reqwest::Url>,
-    oauth: Option<OAuthSource>,
+    credential_service: Option<String>,
+    service: Option<crate::credential_services::Service>,
     args: Vec<String>,
     env: BTreeMap<String, String>,
     secret_files: BTreeMap<String, String>,
@@ -142,8 +136,7 @@ struct Options {
     url_env: Option<String>,
     url_arg: Option<String>,
     executable: Option<String>,
-    oauth: Option<crate::oauth::Profile>,
-    oauth_account: Option<String>,
+    credential_service: Option<String>,
     args: Option<Vec<String>>,
     env: Option<BTreeMap<String, String>>,
     secret_files: Option<BTreeMap<String, String>>,
@@ -164,8 +157,7 @@ pub fn settings_schema(_: &[String]) -> Value {
         "type":"object","additionalProperties":false,
         "properties":{
             "enabled":{"type":"boolean"},"url":{"type":"string"},
-            "oauth":crate::oauth::schema(),
-            "oauth_account":{"type":"string","description":"Name of an enabled remote MCP registration that owns the OAuth account"},
+            "credential_service":{"type":"string","description":"Named credential service for this connection"},
             "url_arg":{"type":"string","description":"Stdio command-line flag followed by the registered URL"},
             "url_env":{"type":"string","description":"Stdio environment variable that receives the registered URL (default CONNECTOR_URL for managed auth)"},
             "executable":{"type":"string","description":"Filename of a trusted stdio executable installed in /opt/bruce-mcp"},
@@ -229,23 +221,19 @@ fn configured_runtime(
             || options.stateful.is_some()
             || options.bearer.is_some()
             || options.password_auth.is_some()
-            || options.oauth.is_some()
-            || options.oauth_account.is_some()
+            || options.credential_service.is_some()
         {
             return Err("builtin_runtime_launch_options");
         }
         return builtin_runtime(name);
     }
 
-    if (options.oauth.is_some() || options.oauth_account.is_some())
-        && (options.executable.is_some()
-            || options.url.is_none()
-            || options.bearer.is_some()
-            || options.linked_token.is_some()
-            || options.stateful.is_some()
-            || (options.oauth.is_some() && options.oauth_account.is_some()))
+    if options
+        .credential_service
+        .as_deref()
+        .is_some_and(|name| !crate::credential_services::valid_name(name))
     {
-        return Err("invalid_oauth_connector_options");
+        return Err("invalid_credential_service_name");
     }
     if options.executable.is_none() && options.url.is_some() {
         if options.args.is_some()
@@ -261,22 +249,11 @@ fn configured_runtime(
             return Err("invalid_remote_connector_options");
         }
         let url = endpoint(options.url.as_deref().expect("remote URL"))?;
-        if options.oauth.is_some() || options.oauth_account.is_some() {
-            crate::oauth::https_url(url.as_str())?;
-        }
-        if let Some(profile) = &options.oauth {
-            profile.validate()?;
-        }
         if options.bearer.is_some() && url.scheme() != "https" {
             return Err("remote bearer authentication requires HTTPS");
         }
         return Ok(Server {
             name: name.into(),
-            oauth: options.oauth.clone().map(|profile| OAuthSource {
-                owner: name.into(),
-                endpoint: url.to_string(),
-                profile,
-            }),
             remote_url: Some(url),
             bearer: options.bearer.clone(),
             stateful_connection: options
@@ -458,6 +435,12 @@ fn configured_servers(value: Value, connector_dir: &str) -> Result<Vec<Server>, 
             return Err("invalid_connector_timeout");
         }
         server.timeout_seconds = options.timeout_seconds;
+        server.credential_service = options.credential_service.clone();
+        if server.credential_service.is_none()
+            && (server.bearer.is_some() || server.password_auth.is_some())
+        {
+            return Err("managed_auth_requires_credential_service");
+        }
         if server.remote_url.is_none() && server.bearer.as_ref().is_some_and(|setup| !setup.valid())
         {
             return Err("invalid_bearer_setup");
@@ -472,6 +455,7 @@ fn configured_servers(value: Value, connector_dir: &str) -> Result<Vec<Server>, 
         }
         if options.credential_output.as_ref().is_some_and(|output| {
             server.bearer.is_none()
+                || server.credential_service.is_none()
                 || server.stateful_connection.is_some()
                 || output.tool.is_empty()
                 || output.tool.len() > 128
@@ -481,6 +465,9 @@ fn configured_servers(value: Value, connector_dir: &str) -> Result<Vec<Server>, 
             return Err("invalid_credential_output");
         }
         if options.linked_token.unwrap_or_default() {
+            if server.credential_service.is_none() {
+                return Err("linked_token_requires_credential_service");
+            }
             let setup = server
                 .bearer
                 .as_ref()
@@ -516,19 +503,6 @@ fn configured_servers(value: Value, connector_dir: &str) -> Result<Vec<Server>, 
             enabled.push(server);
         }
     }
-    for server in &mut enabled {
-        if let Some(owner) = &registrations[&server.name].oauth_account {
-            let primary = registrations
-                .get(owner)
-                .filter(|primary| primary.enabled.unwrap_or(true))
-                .ok_or("oauth_account_owner_unavailable")?;
-            server.oauth = Some(
-                configured_runtime(owner, primary, connector_dir)?
-                    .oauth
-                    .ok_or("oauth_account_owner_requires_profile")?,
-            );
-        }
-    }
     Ok(enabled)
 }
 
@@ -542,63 +516,15 @@ pub fn encode_options(value: Value, _: &[String]) -> Result<String, &'static str
     Ok(raw)
 }
 
-pub fn oauth_connection(
+pub fn credential_service_for_connector(
     db: &rusqlite::Connection,
-    name: &str,
-    agent: &str,
-) -> Option<(String, crate::oauth::Profile)> {
-    let server = managed_servers(db, agent)
-        .into_iter()
-        .find(|server| server.name == name)?;
-    let source = server.oauth?;
-    (source.owner == name).then_some((source.endpoint, source.profile))
-}
-
-pub fn managed_connection(
-    db: &rusqlite::Connection,
-    name: &str,
-    agent: &str,
-) -> Option<(String, &'static str)> {
-    managed_servers(db, agent)
-        .into_iter()
-        .find(|server| server.name == name && server.owns_account())?
-        .managed_target()
-}
-
-fn managed_servers(db: &rusqlite::Connection, agent: &str) -> Vec<Server> {
-    crate::model::mcp_options_for_agent(db, agent)
-        .ok()
-        .and_then(|value| configured_servers(value, CONNECTOR_DIR).ok())
-        .unwrap_or_default()
-}
-
-pub fn managed_connections(db: &rusqlite::Connection, agent: &str) -> Vec<String> {
-    managed_servers(db, agent)
-        .into_iter()
-        .filter(|server| server.owns_account() && server.managed_target().is_some())
-        .map(|server| server.name)
-        .collect()
-}
-
-pub fn bearer_connection(db: &rusqlite::Connection, name: &str) -> Option<String> {
-    let server = configured_servers(crate::model::mcp_options(db).ok()?, CONNECTOR_DIR)
+    connector: &str,
+) -> Option<String> {
+    configured_servers(crate::model::mcp_options(db).ok()?, CONNECTOR_DIR)
         .ok()?
         .into_iter()
-        .find(|server| server.name == name)?;
-    server
-        .managed_target()
-        .and_then(|(url, kind)| (kind == "bearer").then_some(url))
-}
-
-pub fn bearer_connections(db: &rusqlite::Connection) -> Vec<String> {
-    crate::model::mcp_options(db)
-        .ok()
-        .and_then(|options| configured_servers(options, CONNECTOR_DIR).ok())
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|server| server.bearer.is_some())
-        .map(|server| server.name)
-        .collect()
+        .find(|server| server.name.eq_ignore_ascii_case(connector))?
+        .credential_service
 }
 
 pub async fn catalog(db: &crate::Db, sender: Option<&str>) -> Vec<Server> {
@@ -614,8 +540,30 @@ async fn catalog_in(db: &crate::Db, connector_dir: &str, sender: Option<&str>) -
             return Vec::new();
         }
     };
+    let services = crate::credential_services::runtime_services(
+        &db.lock().expect("db lock"),
+        &crate::agents::id(),
+    );
     let mut available = Vec::new();
     for mut server in servers {
+        if let Some(name) = &server.credential_service {
+            let Ok(services) = &services else {
+                continue;
+            };
+            let Some(service) = services.get(name) else {
+                crate::diagnostics::event(
+                    &server.name,
+                    "mcp_credential",
+                    "credential_service_missing",
+                );
+                continue;
+            };
+            if let Err(reason) = server.validate_service(service) {
+                crate::diagnostics::event(&server.name, "mcp_credential", reason);
+                continue;
+            }
+            server.service = Some(service.clone());
+        }
         if let Some((endpoint, _)) = server.managed_target() {
             let accounts = crate::auth::eligible_accounts(
                 &db.lock().expect("db lock"),
@@ -709,36 +657,53 @@ async fn catalog_in(db: &crate::Db, connector_dir: &str, sender: Option<&str>) -
 
 impl Server {
     fn account_owner(&self) -> &str {
-        self.oauth
-            .as_ref()
-            .map_or(&self.name, |source| &source.owner)
+        self.credential_service
+            .as_deref()
+            .expect("bound credential service")
     }
 
-    fn owns_account(&self) -> bool {
-        self.account_owner() == self.name
+    fn validate_service(
+        &self,
+        service: &crate::credential_services::Service,
+    ) -> Result<(), &'static str> {
+        use crate::credential_services::Kind;
+        let kind_matches = match service.kind {
+            Kind::OAuth => {
+                self.bearer.is_none() && self.password_auth.is_none() && !self.linked_token
+            }
+            Kind::Bearer => self.bearer.is_some(),
+            Kind::Password => self.password_auth.is_some(),
+            _ => false,
+        };
+        if !kind_matches {
+            return Err("credential_service_kind_mismatch");
+        }
+        let endpoint_matches = if service.kind == Kind::OAuth {
+            self.remote_url
+                .as_ref()
+                .is_some_and(|url| url.scheme() == "https")
+        } else {
+            let endpoint = self
+                .remote_url
+                .as_ref()
+                .map(reqwest::Url::as_str)
+                .or(self.stdio_url.as_deref())
+                .unwrap_or_default();
+            service.endpoint == endpoint
+                || reqwest::Url::parse(&service.endpoint)
+                    .ok()
+                    .is_some_and(|url| url.as_str() == endpoint)
+        };
+        if !endpoint_matches {
+            return Err("credential_service_endpoint_mismatch");
+        }
+        Ok(())
     }
 
     fn managed_target(&self) -> Option<(String, &'static str)> {
-        if let Some(source) = &self.oauth {
-            return Some((source.endpoint.clone(), "oauth"));
-        }
-        let kind = if self.bearer.is_some() {
-            "bearer"
-        } else if self.password_auth.is_some() {
-            "password"
-        } else {
-            return None;
-        };
-        if let Some(url) = &self.remote_url {
-            return Some((url.to_string(), kind));
-        }
-        let endpoint = self.stdio_url.as_ref();
-        // A password connector with a fixed upstream has one scope per registration.
-        match endpoint {
-            Some(endpoint) => Some((endpoint.clone(), kind)),
-            None if self.password_auth.is_some() => Some((String::new(), kind)),
-            None => None,
-        }
+        self.service
+            .as_ref()
+            .map(|service| (service.endpoint.clone(), service.kind.name()))
     }
 
     fn credential_output(&self, tool: &Tool) -> Option<&CredentialOutput> {
@@ -790,7 +755,7 @@ impl Server {
                 .ok_or_else(|| std::io::Error::other("Account configuration missing"))?;
             crate::auth::account_secret(
                 &db.lock().expect("db lock"),
-                &self.name,
+                self.account_owner(),
                 &endpoint,
                 &crate::agents::id(),
                 account,
@@ -819,8 +784,9 @@ impl Server {
 
     fn personal_token(&self, db: &crate::Db) -> Option<String> {
         let sender = self.slack_sender.as_deref()?;
+        let (endpoint, _) = self.managed_target()?;
         let db = db.lock().expect("db lock");
-        crate::auth::token_for_sender(&db, &self.name, self.stdio_url.as_deref()?, sender)
+        crate::auth::token_for_sender(&db, self.credential_service.as_deref()?, &endpoint, sender)
             .inspect_err(|_| {
                 crate::diagnostics::event(&self.name, "mcp_credential", "credential_lookup_failed")
             })
@@ -828,29 +794,12 @@ impl Server {
     }
 
     fn registration_is_current(&self, db: &crate::Db) -> bool {
-        let Ok(settings) = crate::model::mcp_options(&db.lock().expect("db lock")) else {
-            return false;
-        };
-        if settings.get(&self.name) != self.registration.as_ref() {
-            return false;
-        }
-        self.oauth
-            .as_ref()
-            .filter(|source| source.owner != self.name)
-            .is_none_or(|source| {
-                settings
-                    .get(&source.owner)
-                    .cloned()
-                    .and_then(|value| {
-                        let options = serde_json::from_value::<Options>(value).ok()?;
-                        options.enabled.unwrap_or(true).then_some(())?;
-                        configured_runtime(&source.owner, &options, CONNECTOR_DIR)
-                            .ok()?
-                            .oauth
-                    })
-                    .is_some_and(|current| {
-                        current.endpoint == source.endpoint && current.profile == source.profile
-                    })
+        let db = db.lock().expect("db lock");
+        crate::model::mcp_options(&db)
+            .ok()
+            .is_some_and(|settings| settings.get(&self.name) == self.registration.as_ref())
+            && self.credential_service.as_ref().is_none_or(|name| {
+                crate::credential_services::get(&db, &crate::agents::id(), name) == self.service
             })
     }
 
@@ -1176,6 +1125,8 @@ impl Server {
                 .as_ref()
                 .and_then(|options| options.get(&self.name))
                 != self.registration.as_ref()
+                || crate::credential_services::get(&db, &agent, self.account_owner())
+                    != self.service
             {
                 return Err("registration_changed_after_issuance");
             }
@@ -1193,8 +1144,14 @@ impl Server {
             let secret = crate::auth::AccountSecret::Bearer {
                 token: token.into(),
             };
-            crate::auth::save_account(&mut db, &self.name, &endpoint, &access, Some(&secret))
-                .map_err(|_| "database_error")?;
+            crate::auth::save_account(
+                &mut db,
+                self.account_owner(),
+                &endpoint,
+                &access,
+                Some(&secret),
+            )
+            .map_err(|_| "database_error")?;
             Ok(json!({"saved":true,"account":id,"label":label}))
         };
         save().unwrap_or_else(|reason| {
@@ -1224,15 +1181,17 @@ struct StdioSession {
 impl Connection {
     async fn initialize(server: &Server, db: &crate::Db, account: Option<&str>) -> Option<Self> {
         let transport = if let Some(url) = &server.remote_url {
-            let token = if let Some(source) = &server.oauth {
+            let token = if let Some(service) = &server.service
+                && let Some(profile) = &service.oauth
+            {
                 let client = crate::oauth::client().ok()?;
                 Some(
                     crate::oauth::access_token(
                         db,
                         &client,
-                        &source.owner,
-                        &source.endpoint,
-                        &source.profile,
+                        server.account_owner(),
+                        &service.endpoint,
+                        profile,
                         account?,
                     )
                     .await
@@ -1531,47 +1490,80 @@ mod tests {
     }
 
     #[test]
-    fn remote_oauth_account_references_resolve_to_one_owner() {
-        let mut config = json!({
-            "reports": {
-                "url": "https://reports.example/mcp",
-                "oauth": {
-                    "authorization_url": "https://login.example/authorize",
-                    "token_url": "https://login.example/token",
-                    "client_id": "fixture",
-                    "scopes": ["reports"]
-                }
-            },
-            "archive": {
-                "url": "https://archive.example/mcp",
-                "oauth_account": "reports"
+    fn two_remote_urls_can_use_one_standalone_oauth_service() {
+        let servers = configured(json!({
+            "archive":{"url":"https://archive.example/mcp","credential_service":"reporting"},
+            "reports":{"url":"https://reports.example/mcp","credential_service":"reporting"}
+        }))
+        .unwrap();
+        let service: crate::credential_services::Service = serde_json::from_value(json!({
+            "kind":"oauth", "oauth":{
+                "authorization_url":"https://login.example/authorize",
+                "token_url":"https://login.example/token",
+                "client_id":"fixture","scopes":["reports"]
             }
-        });
-        let servers = configured(config.clone()).unwrap();
-        let archive = servers
-            .iter()
-            .find(|server| server.name == "archive")
-            .unwrap();
-        let reports = servers
-            .iter()
-            .find(|server| server.name == "reports")
-            .unwrap();
-        assert_eq!(
-            archive.remote_url.as_ref().unwrap().as_str(),
-            "https://archive.example/mcp"
+        }))
+        .unwrap();
+        for mut server in servers {
+            assert!(server.validate_service(&service).is_ok());
+            server.service = Some(service.clone());
+            assert_eq!(server.account_owner(), "reporting");
+            assert_eq!(server.managed_target(), Some(("".into(), "oauth")));
+        }
+        let server = configured(json!({"reports":{"url":"https://api.example","bearer":{},"credential_service":"reports"}})).unwrap().remove(0);
+        let service =
+            serde_json::from_value(json!({"kind":"bearer","endpoint":"https://api.example"}))
+                .unwrap();
+        assert!(server.validate_service(&service).is_ok());
+        let mut server = server;
+        server.service = Some(service);
+        let (endpoint, _) = server.managed_target().unwrap();
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        crate::init(&db).unwrap();
+        db.execute_batch(
+            "INSERT INTO settings_people
+            (issuer,google_email,google_subject,slack_team,slack_username,slack_id)
+            VALUES ('https://login.example','reader@example.com','subject','T1','reader','U1')",
+        )
+        .unwrap();
+        assert!(
+            crate::auth::save_linked_bearer(
+                &db,
+                "reports",
+                "https://api.example",
+                crate::auth::LinkedIdentity {
+                    issuer: "https://login.example",
+                    subject: "subject",
+                    team: "T1",
+                    slack_id: "U1",
+                },
+                "fixture",
+            )
+            .unwrap()
         );
-        assert_eq!(archive.managed_target(), reports.managed_target());
-        assert_eq!(archive.account_owner(), "reports");
-        assert!(!archive.owns_account());
-        assert!(reports.owns_account());
-        config["archive"]["url"] = json!("http://archive.example/mcp");
-        assert!(configured(config.clone()).is_err());
-        config["archive"]["url"] = json!("https://archive.example/mcp");
-        config["reports"]["enabled"] = json!(false);
-        assert!(configured(config.clone()).is_err());
-        config["reports"]["enabled"] = json!(true);
-        config["other"] = json!({"url":"https://other.example/mcp","oauth_account":"archive"});
-        assert!(configured(config).is_err());
+        assert_eq!(
+            crate::auth::linked_bearer(
+                &db,
+                server.account_owner(),
+                &endpoint,
+                "https://login.example",
+                "T1",
+                "U1",
+            )
+            .unwrap()
+            .as_deref(),
+            Some("fixture")
+        );
+        let legacy =
+            configured(json!({"reports":{"url":"https://reports.example/mcp","oauth":{}}}));
+        assert!(legacy.is_err());
+        assert_eq!(
+            encode_options(
+                json!({"reports":{"url":"https://reports.example/mcp","bearer":{}}}),
+                &[]
+            ),
+            Err("managed_auth_requires_credential_service")
+        );
     }
 
     #[test]
@@ -1581,6 +1573,7 @@ mod tests {
         let servers = configured(json!({
             "fixture": {
                 "executable": "fixture",
+                "credential_service": "fixture",
                 "password_auth": {"username_env": "FIXTURE_EMAIL", "password_env": "FIXTURE_PASSWORD"},
                 "timeout_seconds": 86_400
             },
@@ -1589,10 +1582,7 @@ mod tests {
         .unwrap();
         assert_eq!(servers.len(), 2);
         assert_eq!(servers[0].name, "fixture");
-        assert_eq!(
-            servers[0].managed_target(),
-            Some((String::new(), "password"))
-        );
+        assert!(servers[0].password_auth.is_some());
         assert_eq!(servers[0].timeout_seconds, Some(86_400));
         assert_eq!(servers[1].name, "github");
         assert_eq!(servers[1].tool_policy("get_me"), ToolPolicy::Allow);
@@ -1608,16 +1598,14 @@ mod tests {
                 "executable": "fixture",
                 "url": "https://example.com",
                 "url_env": "FIXTURE_URL",
+                "credential_service": "fixture",
                 "bearer": {"token_env": "FIXTURE_TOKEN"}
             }
         });
         let servers = configured(registration.clone()).unwrap();
         let server = &servers[0];
         assert_eq!(server.env["FIXTURE_URL"], "https://example.com/");
-        assert_eq!(
-            server.managed_target(),
-            Some(("https://example.com/".into(), "bearer"))
-        );
+        assert_eq!(server.stdio_url.as_deref(), Some("https://example.com/"));
         assert!(!server.env.contains_key("CONNECTOR_URL"));
 
         registration["fixture"]["url_env"] = json!("FIXTURE_TOKEN");
@@ -1633,8 +1621,8 @@ mod tests {
         let servers = configured(registration.clone()).unwrap();
         assert_eq!(servers[0].args, ["--endpoint", "https://example.com/"]);
         assert_eq!(
-            servers[0].managed_target(),
-            Some(("https://example.com/".into(), "bearer"))
+            servers[0].stdio_url.as_deref(),
+            Some("https://example.com/")
         );
         registration["fixture"]["args"] = json!(["--endpoint=https://other.example"]);
         assert_eq!(
@@ -1785,9 +1773,28 @@ for line in sys.stdin:
             }
         });
         let endpoint = "https://metrics.example/";
+        crate::credential_services::seed(
+            &db.lock().unwrap(),
+            &crate::agents::id(),
+            json!({"fixture":{"kind":"bearer","endpoint":endpoint}}),
+        );
         let settings = json!({"fixture":{"executable":"fixture","args":[tools_file],
-            "url":endpoint,"linked_token":true,"bearer":{"token_env":"FIXTURE_TOKEN"}}});
+            "url":endpoint,"credential_service":"fixture","linked_token":true,"bearer":{"token_env":"FIXTURE_TOKEN"}}});
         approve(settings, "7.0");
+        crate::credential_services::seed(
+            &db.lock().unwrap(),
+            &crate::agents::id(),
+            json!({"fixture":{"kind":"bearer","endpoint":"https://fixture-private-mcp.example/"}}),
+        );
+        let unavailable = rt.block_on(
+            crate::diagnostics::TURN.scope(724, catalog_in(&db, directory.to_str().unwrap(), None)),
+        );
+        assert!(unavailable.is_empty());
+        crate::credential_services::seed(
+            &db.lock().unwrap(),
+            &crate::agents::id(),
+            json!({"fixture":{"kind":"bearer","endpoint":endpoint}}),
+        );
         for name in ["home", "work"] {
             crate::auth::save_account(
                 &mut db.lock().unwrap(),
@@ -1823,7 +1830,7 @@ for line in sys.stdin:
             json!({"untrusted_mcp_text":["work"]})
         );
         let registration = json!({"fixture":{"executable":"fixture","args":[tools_file],
-            "url":endpoint,"bearer":{"token_env":"FIXTURE_TOKEN"},
+            "url":endpoint,"credential_service":"fixture","bearer":{"token_env":"FIXTURE_TOKEN"},
             "credential_output":{"tool":"issue","token_pointer":"/token"}}});
         approve(registration, "8.0");
         std::fs::write(&tools_file, "issue").unwrap();
@@ -1873,7 +1880,8 @@ for line in sys.stdin:
             name: "fixture".into(),
             command: "/bin/sh".into(),
             remote_url: None,
-            oauth: None,
+            credential_service: None,
+            service: None,
             args: Vec::new(),
             env: BTreeMap::new(),
             secret_files: BTreeMap::new(),

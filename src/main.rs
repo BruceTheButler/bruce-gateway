@@ -22,6 +22,7 @@ mod auth;
 mod authenticated_http;
 mod behavior;
 mod codex;
+mod credential_services;
 mod database;
 mod diagnostics;
 mod executor;

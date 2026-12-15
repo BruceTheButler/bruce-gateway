@@ -191,6 +191,42 @@ fn subagent_metrics(db: &Connection, registry: &Registry) -> rusqlite::Result<()
     Ok(())
 }
 
+pub(crate) fn credential_service_read_failed(db: &Connection, reason: &str) {
+    if let Err(error) = db.execute(
+        "INSERT INTO credential_service_read_metrics VALUES (?1,1)
+         ON CONFLICT(reason) DO UPDATE SET count=count+1",
+        [reason],
+    ) {
+        diagnostics::detail(
+            "metrics",
+            "record_credential_service_read_failure",
+            "sqlite_error",
+            format_args!("sqlite_code={:?}", error.sqlite_error_code()),
+        );
+    }
+}
+
+fn credential_service_read_metrics(db: &Connection, registry: &Registry) -> rusqlite::Result<()> {
+    let counter = prometheus::IntCounterVec::new(
+        Opts::new(
+            "bruce_gateway_credential_service_read_failures_total",
+            "Failed live reads of credential service settings.",
+        ),
+        &["reason"],
+    )
+    .unwrap();
+    for reason in ["invalid_service_settings", "service_settings_read_failed"] {
+        let count = db.query_row(
+            "SELECT COALESCE((SELECT count FROM credential_service_read_metrics WHERE reason=?1), 0)",
+            [reason],
+            |row| row.get::<_, i64>(0),
+        )?;
+        counter.with_label_values(&[reason]).inc_by(count as u64);
+    }
+    registry.register(Box::new(counter)).unwrap();
+    Ok(())
+}
+
 pub(crate) async fn scrape(State(db): State<Db>) -> Response {
     LazyLock::force(&BUILD);
     LazyLock::force(&HTTP_ACTIVE);
@@ -202,6 +238,14 @@ pub(crate) async fn scrape(State(db): State<Db>) -> Response {
         let db = db.lock().expect("db lock");
         let registry = queue_metrics(&db)?;
         subagent_metrics(&db, &registry)?;
+        if let Err(error) = credential_service_read_metrics(&db, &registry) {
+            diagnostics::detail(
+                "metrics",
+                "read_credential_service_failures",
+                "sqlite_error",
+                format_args!("sqlite_code={:?}", error.sqlite_error_code()),
+            );
+        }
         Ok::<_, rusqlite::Error>((registry, websocket::gather(&db)?))
     })
     .await
@@ -239,5 +283,18 @@ pub(crate) async fn scrape(State(db): State<Db>) -> Response {
             diagnostics::event("metrics", "encode", "text_encoding_failed");
             StatusCode::INTERNAL_SERVER_ERROR.into_response()
         }
+    }
+}
+
+#[cfg(test)]
+mod credential_metric_tests {
+    #[tokio::test]
+    async fn reports_failed_worker_metric_write() {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        crate::diagnostics::TURN
+            .scope(725, async {
+                assert!(crate::credential_services::runtime_services(&db, "primary").is_err());
+            })
+            .await;
     }
 }

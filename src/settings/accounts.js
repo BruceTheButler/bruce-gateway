@@ -35,7 +35,7 @@ function selectAccount() {
   node('label').value = account?.label ?? account?.account ?? '';
   node('credential-status').hidden = !account;
   node('credential-saved').textContent = 'Credential saved';
-  node('http-account-id').hidden = !(account && connector.startsWith('http-account:'));
+  node('http-account-id').hidden = !account;
   node('http-account-id').textContent = account ? 'Account ID: ' + account.account : '';
   node('credential-fields').hidden = Boolean(account);
   node('change-credential').textContent = 'Change credential';

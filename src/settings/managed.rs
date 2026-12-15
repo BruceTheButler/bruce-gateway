@@ -52,10 +52,10 @@ pub(super) async fn index(State(web): State<Web>, headers: HeaderMap) -> Respons
                 let mut seen = std::collections::BTreeSet::new();
                 let agents = crate::agents::configured_ids().map_err(|_| CONNECTION_UNAVAILABLE)?;
                 for agent in agents {
-                    for name in connections_for_settings(&db, &agent) {
-                        let Some((endpoint, _)) = connection(&db, &name, &agent) else {
-                            continue;
-                        };
+                    for (name, service) in crate::credential_services::runtime_services(&db, &agent)
+                        .map_err(|_| DATABASE)?
+                    {
+                        let endpoint = service.endpoint;
                         if seen.insert((name.clone(), endpoint.clone())) {
                             let accounts = crate::auth::account_access(&db, &name, &endpoint)
                                 .map_err(|_| DATABASE)?;
@@ -83,19 +83,22 @@ pub(super) struct Context {
     pub(super) agent: Option<String>,
 }
 
-pub(super) fn connections_for_settings(db: &Connection, agent: &str) -> Vec<String> {
-    let mut connections = crate::mcp::managed_connections(db, agent);
-    connections.extend(crate::authenticated_http::managed_connections(db, agent));
-    connections
+pub(super) fn connections_for_settings(db: &Connection, agent: &str) -> ResultWeb<Vec<String>> {
+    Ok(crate::credential_services::runtime_services(db, agent)
+        .map_err(|_| DATABASE)?
+        .into_keys()
+        .collect())
 }
 
 pub(super) fn connection(
     db: &Connection,
     name: &str,
     agent: &str,
-) -> Option<(String, &'static str)> {
-    crate::mcp::managed_connection(db, name, agent)
-        .or_else(|| crate::authenticated_http::managed_connection(db, name, agent))
+) -> ResultWeb<(String, &'static str)> {
+    let service = crate::credential_services::lookup(db, agent, name)
+        .map_err(|_| DATABASE)?
+        .ok_or(CONNECTION_UNAVAILABLE)?;
+    Ok((service.endpoint, service.kind.name()))
 }
 
 fn target(db: &Connection, connector: &str, context: Context) -> ResultWeb<(String, &'static str)> {
@@ -106,7 +109,7 @@ fn target(db: &Connection, connector: &str, context: Context) -> ResultWeb<(Stri
     {
         return Err(CONNECTION_UNAVAILABLE);
     }
-    connection(db, connector, &agent).ok_or(CONNECTION_UNAVAILABLE)
+    connection(db, connector, &agent)
 }
 
 pub(super) async fn status(
@@ -291,7 +294,7 @@ fn delete_account(
     account: &str,
 ) -> rusqlite::Result<usize> {
     db.execute(
-        "DELETE FROM integration_accounts WHERE provider=?1 AND endpoint=?2 AND account=?3",
+        "DELETE FROM integration_accounts WHERE service=?1 AND endpoint=?2 AND account=?3",
         [connector, endpoint, account],
     )
 }
@@ -300,3 +303,20 @@ mod credential_tool;
 pub use credential_tool::{
     authorized as credential_admin, call as credential_call, spec as credential_spec,
 };
+
+#[cfg(test)]
+mod lookup_tests {
+    #[test]
+    fn distinguishes_database_failure_from_missing_service() {
+        let db = super::Connection::open_in_memory().unwrap();
+        assert_eq!(
+            super::connection(&db, "missing", "primary"),
+            Err(super::DATABASE)
+        );
+        crate::init(&db).unwrap();
+        assert_eq!(
+            super::connection(&db, "missing", "primary"),
+            Err(super::CONNECTION_UNAVAILABLE)
+        );
+    }
+}
