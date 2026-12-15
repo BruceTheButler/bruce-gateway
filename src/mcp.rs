@@ -784,17 +784,13 @@ impl Server {
 
     fn personal_token(&self, db: &crate::Db) -> Option<String> {
         let sender = self.slack_sender.as_deref()?;
+        let (endpoint, _) = self.managed_target()?;
         let db = db.lock().expect("db lock");
-        crate::auth::token_for_sender(
-            &db,
-            self.credential_service.as_deref()?,
-            self.stdio_url.as_deref()?,
-            sender,
-        )
-        .inspect_err(|_| {
-            crate::diagnostics::event(&self.name, "mcp_credential", "credential_lookup_failed")
-        })
-        .ok()?
+        crate::auth::token_for_sender(&db, self.credential_service.as_deref()?, &endpoint, sender)
+            .inspect_err(|_| {
+                crate::diagnostics::event(&self.name, "mcp_credential", "credential_lookup_failed")
+            })
+            .ok()?
     }
 
     fn registration_is_current(&self, db: &crate::Db) -> bool {
@@ -1519,6 +1515,45 @@ mod tests {
             serde_json::from_value(json!({"kind":"bearer","endpoint":"https://api.example"}))
                 .unwrap();
         assert!(server.validate_service(&service).is_ok());
+        let mut server = server;
+        server.service = Some(service);
+        let (endpoint, _) = server.managed_target().unwrap();
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        crate::init(&db).unwrap();
+        db.execute_batch(
+            "INSERT INTO settings_people
+            (issuer,google_email,google_subject,slack_team,slack_username,slack_id)
+            VALUES ('https://login.example','reader@example.com','subject','T1','reader','U1')",
+        )
+        .unwrap();
+        assert!(
+            crate::auth::save_linked_bearer(
+                &db,
+                "reports",
+                "https://api.example",
+                crate::auth::LinkedIdentity {
+                    issuer: "https://login.example",
+                    subject: "subject",
+                    team: "T1",
+                    slack_id: "U1",
+                },
+                "fixture",
+            )
+            .unwrap()
+        );
+        assert_eq!(
+            crate::auth::linked_bearer(
+                &db,
+                server.account_owner(),
+                &endpoint,
+                "https://login.example",
+                "T1",
+                "U1",
+            )
+            .unwrap()
+            .as_deref(),
+            Some("fixture")
+        );
         let legacy =
             configured(json!({"reports":{"url":"https://reports.example/mcp","oauth":{}}}));
         assert!(legacy.is_err());
