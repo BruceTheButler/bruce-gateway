@@ -131,6 +131,7 @@ enum ToolPolicy {
 struct Options {
     enabled: Option<bool>,
     url: Option<String>,
+    url_env: Option<String>,
     executable: Option<String>,
     args: Option<Vec<String>>,
     env: Option<BTreeMap<String, String>>,
@@ -152,6 +153,7 @@ pub fn settings_schema(_: &[String]) -> Value {
         "type":"object","additionalProperties":false,
         "properties":{
             "enabled":{"type":"boolean"},"url":{"type":"string"},
+            "url_env":{"type":"string","description":"Stdio environment variable that receives the registered URL (default CONNECTOR_URL for managed auth)"},
             "executable":{"type":"string","description":"Filename of a trusted stdio executable installed in /opt/bruce-mcp"},
             "args":{"type":"array","items":{"type":"string"}},
             "env":{"type":"object","description":"Non-secret environment variables for a stdio connector","additionalProperties":{"type":"string"}},
@@ -197,6 +199,11 @@ fn configured_runtime(
     options: &Options,
     connector_dir: &str,
 ) -> Result<Server, &'static str> {
+    if options.url_env.is_some()
+        && (RUNTIMES.contains(&name) || options.executable.is_none() || options.url.is_none())
+    {
+        return Err("url_env_requires_stdio_url");
+    }
     if RUNTIMES.contains(&name) {
         if options.executable.is_some()
             || options.args.is_some()
@@ -270,6 +277,29 @@ fn configured_runtime(
             return Err("invalid_connector_environment");
         }
     }
+    if let Some(key) = &options.url_env {
+        if key.is_empty()
+            || !key
+                .bytes()
+                .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit() || byte == b'_')
+            || key.as_bytes()[0].is_ascii_digit()
+            || env.contains_key(key)
+            || options
+                .secret_files
+                .as_ref()
+                .is_some_and(|files| files.contains_key(key))
+            || options
+                .bearer
+                .as_ref()
+                .is_some_and(|auth| &auth.token_env == key)
+            || options
+                .password_auth
+                .as_ref()
+                .is_some_and(|auth| &auth.username_env == key || &auth.password_env == key)
+        {
+            return Err("invalid_connector_url_env");
+        }
+    }
     let mut secret_files = BTreeMap::new();
     for (key, basename) in options.secret_files.iter().flatten() {
         if !options
@@ -291,8 +321,10 @@ fn configured_runtime(
         args,
         env,
         secret_files,
-        editable_url: (options.bearer.is_some() || options.password_auth.is_some())
-            .then(|| "CONNECTOR_URL".into()),
+        editable_url: options.url_env.clone().or_else(|| {
+            (options.bearer.is_some() || options.password_auth.is_some())
+                .then(|| "CONNECTOR_URL".into())
+        }),
         password_auth: options.password_auth.clone(),
         bearer: options.bearer.clone(),
         credential_output: options.credential_output.clone(),
@@ -1378,6 +1410,32 @@ mod tests {
         assert_eq!(servers[1].tool_policy("get_me"), ToolPolicy::Allow);
         assert!(
             configured(json!({"fixture":{"executable":"fixture","timeout_seconds":0}})).is_err()
+        );
+    }
+
+    #[test]
+    fn stdio_url_env_uses_the_managed_credential_endpoint() {
+        let mut registration = json!({
+            "fixture": {
+                "executable": "fixture",
+                "url": "https://example.com",
+                "url_env": "FIXTURE_URL",
+                "bearer": {"token_env": "FIXTURE_TOKEN"}
+            }
+        });
+        let servers = configured(registration.clone()).unwrap();
+        let server = &servers[0];
+        assert_eq!(server.env["FIXTURE_URL"], "https://example.com/");
+        assert_eq!(
+            server.managed_target(),
+            Some(("https://example.com/".into(), "bearer"))
+        );
+        assert!(!server.env.contains_key("CONNECTOR_URL"));
+
+        registration["fixture"]["url_env"] = json!("FIXTURE_TOKEN");
+        assert_eq!(
+            configured(registration).err(),
+            Some("invalid_connector_url_env")
         );
     }
 
