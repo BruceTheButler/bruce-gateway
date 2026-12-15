@@ -66,3 +66,12 @@ With several eligible accounts, use an account named by the user or the
 agent's configured default. A sole eligible account is used automatically.
 If there is no default and no selection, the gateway requests a choice.
 The connector's tool and Slack approval policies still apply.
+
+### GitHub device sign-in
+
+GitHub device sign-in stores its verified bearer token in the gateway database's
+integration account store, scoped to the signing-in agent. GitHub MCP,
+authenticated HTTP and Git transport use that credential. Treat database backups
+as credential-bearing. After upgrading from file-backed GitHub sign-in, sign in
+again. Startup removes the old GitHub token files from the configured agent state
+directory without importing their contents.

@@ -356,7 +356,7 @@ async fn remote(
         base,
     ]);
     if github_https(&repo.registration.remote) {
-        if let Some(token) = crate::github::access_token(db, None) {
+        if let Some(token) = crate::auth::github_token(db, None) {
             let credentials = STANDARD.encode(format!("x-access-token:{token}"));
             cmd.env("GIT_CONFIG_COUNT", "3")
                 .env("GIT_CONFIG_KEY_0", "http.https://github.com/.extraHeader")

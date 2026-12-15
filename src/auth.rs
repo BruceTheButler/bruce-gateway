@@ -236,9 +236,127 @@ pub fn account_secret(
     ).optional()
 }
 
+const GITHUB_DEVICE_PROVIDER: &str = "github-device";
+const GITHUB_ENDPOINT: &str = "https://github.com/";
+
+pub fn save_github_token(
+    db: &mut rusqlite::Connection,
+    login: &str,
+    token: String,
+) -> rusqlite::Result<()> {
+    if !crate::model::github_username(db)
+        .is_some_and(|username| username.eq_ignore_ascii_case(login))
+    {
+        return Err(rusqlite::Error::QueryReturnedNoRows);
+    }
+    let agent = crate::agents::id();
+    save_account(
+        db,
+        GITHUB_DEVICE_PROVIDER,
+        GITHUB_ENDPOINT,
+        &AccountAccess {
+            account: agent.clone(),
+            label: Some(login.to_owned()),
+            all_agents: false,
+            agents: vec![agent],
+            defaults: vec![],
+        },
+        Some(&AccountSecret::Bearer { token }),
+    )
+}
+
+pub fn github_token(db: &crate::Db, expected_login: Option<&str>) -> Option<String> {
+    use rusqlite::OptionalExtension;
+    let db = db.lock().expect("db lock");
+    let username = crate::model::github_username(&db)?;
+    if expected_login.is_some_and(|login| !username.eq_ignore_ascii_case(login)) {
+        return None;
+    }
+    let agent = crate::agents::id();
+    let result = (|| {
+        let login: Option<String> = db.query_row(
+            "SELECT label FROM integration_accounts WHERE provider=?1 AND endpoint=?2 AND account=?3",
+            [GITHUB_DEVICE_PROVIDER, GITHUB_ENDPOINT, &agent],
+            |row| row.get(0),
+        ).optional()?.flatten();
+        if !login.is_some_and(|login| username.eq_ignore_ascii_case(&login)) {
+            return Ok(None);
+        }
+        account_secret(&db, GITHUB_DEVICE_PROVIDER, GITHUB_ENDPOINT, &agent, &agent)
+    })();
+    match result {
+        Ok(Some(AccountSecret::Bearer { token })) => Some(token),
+        Ok(_) => None,
+        Err(_) => {
+            crate::diagnostics::event("github", "credential_lookup", "account_store_read_failed");
+            None
+        }
+    }
+}
+
+pub fn remove_github_token(db: &rusqlite::Connection) -> rusqlite::Result<()> {
+    db.execute(
+        "DELETE FROM integration_accounts WHERE provider=?1 AND endpoint=?2 AND account=?3",
+        [
+            GITHUB_DEVICE_PROVIDER,
+            GITHUB_ENDPOINT,
+            &crate::agents::id(),
+        ],
+    )?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn github_device_token_follows_the_verified_login_and_disconnect() {
+        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+        crate::init(&conn).unwrap();
+        conn.execute(
+            "INSERT INTO agent_settings VALUES (gateway_agent(), 'github_username', ?1)",
+            [r#""octocat""#],
+        )
+        .unwrap();
+        assert!(save_github_token(&mut conn, "other", "wrong".into()).is_err());
+        save_github_token(&mut conn, "Octocat", "fixture".into()).unwrap();
+        let db = crate::Db::new(std::sync::Mutex::new(conn));
+        assert_eq!(
+            github_token(&db, Some("octocat")).as_deref(),
+            Some("fixture")
+        );
+        assert!(github_token(&db, Some("other")).is_none());
+        {
+            let conn = db.lock().unwrap();
+            assert!(
+                account_secret(
+                    &conn,
+                    GITHUB_DEVICE_PROVIDER,
+                    GITHUB_ENDPOINT,
+                    "different-agent",
+                    &crate::agents::id()
+                )
+                .unwrap()
+                .is_none()
+            );
+            conn.execute(
+                "UPDATE agent_settings SET value=?1 WHERE key='github_username'",
+                [r#""other""#],
+            )
+            .unwrap();
+        }
+        assert!(github_token(&db, None).is_none());
+        {
+            let conn = db.lock().unwrap();
+            remove_github_token(&conn).unwrap();
+            assert!(
+                account_access(&conn, GITHUB_DEVICE_PROVIDER, GITHUB_ENDPOINT)
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+    }
 
     #[test]
     fn grants_and_defaults_follow_the_agent_and_endpoint() {

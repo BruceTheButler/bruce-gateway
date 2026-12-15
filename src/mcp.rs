@@ -1161,7 +1161,7 @@ impl Connection {
             None => {}
         }
         if server.github_oauth {
-            let token = crate::github::access_token(db, None)
+            let token = crate::auth::github_token(db, None)
                 .ok_or_else(|| std::io::Error::other("GitHub sign-in required"))?;
             command.env("GITHUB_PERSONAL_ACCESS_TOKEN", token);
         }

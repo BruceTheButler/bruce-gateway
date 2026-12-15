@@ -2,9 +2,8 @@
 use crate::Db;
 use reqwest::Client;
 use rusqlite::{Connection, OptionalExtension, params};
-use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{fs, io::Write, os::unix::fs::OpenOptionsExt, path::PathBuf, time::Duration};
+use std::{fs, path::PathBuf, time::Duration};
 use std::{
     os::unix::ffi::{OsStrExt, OsStringExt},
     process::Stdio,
@@ -15,68 +14,34 @@ use tokio::{
     time::{Instant, timeout},
 };
 
-#[derive(Deserialize, Serialize)]
-struct Credential {
-    access: String,
-    login: String,
-}
-
 #[derive(PartialEq, Eq)]
 struct Config {
     username: String,
-    path: PathBuf,
 }
 
 impl Config {
     fn load(db: &Db) -> Option<Self> {
         let username = crate::model::github_username(&db.lock().expect("db lock"))?;
-        let path = PathBuf::from(std::env::var_os("BRUCE_GITHUB_STATE_DIR")?)
-            .join("github-cli-oauth.json");
-        Some(Self { username, path })
-    }
-
-    fn credential(&self) -> Option<Credential> {
-        let token: Credential = serde_json::from_slice(&fs::read(&self.path).ok()?).ok()?;
-        token
-            .login
-            .eq_ignore_ascii_case(&self.username)
-            .then_some(token)
-    }
-
-    fn save(&self, token: Credential) -> std::io::Result<()> {
-        let temp = self.path.with_extension("pending");
-        remove(&temp)?;
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&temp)?;
-        file.write_all(&serde_json::to_vec(&token)?)?;
-        file.sync_all()?;
-        fs::rename(temp, &self.path)?;
-        fs::File::open(
-            self.path
-                .parent()
-                .filter(|p| !p.as_os_str().is_empty())
-                .unwrap_or(std::path::Path::new(".")),
-        )?
-        .sync_all()
+        Some(Self { username })
     }
 }
 
-fn remove(path: &std::path::Path) -> std::io::Result<()> {
-    match fs::remove_file(path) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        result => result,
+fn remove_legacy_credentials() {
+    let Some(directory) = std::env::var_os("BRUCE_GITHUB_STATE_DIR") else {
+        return;
+    };
+    let directory = PathBuf::from(directory);
+    for filename in [
+        "github-cli-oauth.json",
+        "github-cli-oauth.pending",
+        "github-oauth.json",
+    ] {
+        if let Err(error) = fs::remove_file(directory.join(filename))
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            crate::diagnostics::event("github", "legacy_credential_cleanup", "remove_failed");
+        }
     }
-}
-
-pub fn access_token(db: &Db, expected_login: Option<&str>) -> Option<String> {
-    let config = Config::load(db)?;
-    if expected_login.is_some_and(|login| !config.username.eq_ignore_ascii_case(login)) {
-        return None;
-    }
-    Some(config.credential()?.access)
 }
 
 pub fn command(
@@ -477,7 +442,7 @@ impl Pending {
         }
 
         let message = if matches!(self.child.try_wait(), Ok(Some(status)) if status.success()) {
-            self.finish(client, config).await
+            self.finish(client, config, db).await
         } else {
             "GitHub sign-in did not complete. Ask me to sign in again for a fresh code.".into()
         };
@@ -485,7 +450,7 @@ impl Pending {
         Ok(None)
     }
 
-    async fn finish(&self, client: &Client, config: &Config) -> String {
+    async fn finish(&self, client: &Client, config: &Config, db: &Db) -> String {
         let result = timeout(
             Duration::from_secs(10),
             self.cli
@@ -511,7 +476,9 @@ impl Pending {
             );
         }
         let message = format!("GitHub connected as {login}.");
-        if config.save(Credential { access, login }).is_err() {
+        if crate::auth::save_github_token(&mut db.lock().expect("db lock"), &login, access).is_err()
+        {
+            crate::diagnostics::event("github", "credential_save", "account_store_write_failed");
             return "Bruce could not save the GitHub connection.".into();
         }
         message
@@ -519,6 +486,7 @@ impl Pending {
 }
 
 pub async fn run(db: Db) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    remove_legacy_credentials();
     let client = Client::builder()
         .user_agent("bruce-gateway")
         .timeout(Duration::from_secs(10))
@@ -551,9 +519,14 @@ pub async fn run(db: Db) -> Result<(), Box<dyn std::error::Error + Send + Sync>>
                     }
                     "disconnect" => {
                         pending = None;
-                        let result = remove(&config.path.with_extension("pending"))
-                            .and_then(|_| remove(&config.path))
-                            .and_then(|_| remove(&config.path.with_file_name("github-oauth.json")));
+                        let result = crate::auth::remove_github_token(&db.lock().expect("db lock"));
+                        if result.is_err() {
+                            crate::diagnostics::event(
+                                "github",
+                                "credential_remove",
+                                "account_store_delete_failed",
+                            );
+                        }
                         reply.send(
                             &db,
                             if result.is_ok() {
@@ -564,8 +537,8 @@ pub async fn run(db: Db) -> Result<(), Box<dyn std::error::Error + Send + Sync>>
                         )?;
                     }
                     _ => {
-                        let status = match config.credential() {
-                            Some(token) => format!("GitHub is connected as {}.", token.login),
+                        let status = match crate::auth::github_token(&db, None) {
+                            Some(_) => format!("GitHub is connected as {}.", config.username),
                             _ if pending.is_some() => {
                                 "GitHub sign-in is waiting for browser approval.".into()
                             }
@@ -575,13 +548,10 @@ pub async fn run(db: Db) -> Result<(), Box<dyn std::error::Error + Send + Sync>>
                     }
                 }
             } else {
-                let username = crate::model::github_username(&db.lock().expect("db lock"));
-                let message = if username.is_some() {
-                    "Bruce could not locate its GitHub sign-in storage."
-                } else {
-                    "GitHub sign-in is unavailable. Say “Login to GitHub” to choose a GitHub username."
-                };
-                reply.send(&db, message)?;
+                reply.send(
+                    &db,
+                    "GitHub sign-in is unavailable. Say “Login to GitHub” to choose a GitHub username.",
+                )?;
             }
         }
         if let Some(config) = &config

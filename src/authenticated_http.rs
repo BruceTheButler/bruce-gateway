@@ -311,7 +311,7 @@ async fn execute(
     }
     match &connection.authentication {
         Authentication::GitHubOAuth => {
-            let Some(token) = crate::github::access_token(db, Some(account)) else {
+            let Some(token) = crate::auth::github_token(db, Some(account)) else {
                 crate::diagnostics::event(
                     "authenticated_http",
                     "credential",
