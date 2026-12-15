@@ -327,7 +327,8 @@ through the existing global workspace skill catalogue.
 A route ending in `/*` matches one nonempty path segment, such as
 `/products/widget-blue` for `/products/*`. Each rule applies to its configured
 HTTP method. Use `/{id}` for a numeric segment or an exact path for a single
-endpoint.
+endpoint. Use `/**` to allow a subtree, including its base path with the
+trailing slash. A method of `*` allows GET, HEAD, POST, PUT, PATCH, and DELETE.
 
 Configure connections with the existing `configuration` tool and Slack
 approval. The setting is stored in the current gateway worker's SQLite DB.
