@@ -1,20 +1,26 @@
 :root {
   color-scheme: light;
   font: 16px/1.55 system-ui, sans-serif;
-  color: #18322c;
-  background: #f5f6f0;
-  --muted: #50635b;
-  --border: #d6dfd5;
-  --green: #245847;
+  color: #172d38;
+  background: #f6f4ed;
+  --muted: #4a5e67;
+  --border: #d7dfe0;
+  --accent: #14546b;
 }
 * { box-sizing: border-box; }
 [hidden] { display: none !important; }
 body { margin: 0; }
-header { background: #173a30; color: #e9f2eb; }
+header {
+  background: linear-gradient(115deg, #0a2434, #14394b);
+  color: #fff8e9;
+  box-shadow: 0 1px 0 #0a2434;
+}
 .shell { width: min(56rem, calc(100% - 2.5rem)); margin-inline: auto; }
 .masthead { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: .5rem 1rem; padding-block: 1rem; }
 .masthead a { color: inherit; text-decoration: none; font-weight: 750; }
-.masthead a span { font-weight: 450; margin-left: .35rem; }
+.brand { display: inline-flex; align-items: center; gap: .4rem; }
+.brand img { border-radius: .65rem; margin-right: .3rem; }
+.brand span { font-weight: 450; color: #ead4ac; }
 #account { min-width: 0; max-width: 100%; font-size: .875rem; overflow-wrap: anywhere; }
 main { padding-block: clamp(2.5rem, 7vw, 5rem); }
 h1 { font: 500 clamp(2.5rem, 7vw, 4.25rem)/1.04 Georgia, serif; margin: 0 0 .8rem; letter-spacing: -.04em; }
@@ -23,12 +29,15 @@ h2 { font-size: 1.2rem; margin: 0 0 .35rem; }
 .intro { margin: 0 0 1.6rem; }
 .hint { margin: 0 0 1.1rem; }
 .card, li { background: #fff; border: 1px solid var(--border); border-radius: .9rem; }
-.card { padding: clamp(1.1rem, 4vw, 2rem); }
+.card {
+  padding: clamp(1.1rem, 4vw, 2rem);
+  box-shadow: 0 5px 16px #172d3809;
+}
 .fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1rem; margin-bottom: 1.25rem; }
 label { display: grid; gap: .35rem; font-weight: 650; }
 input, button { font: inherit; border-radius: .5rem; }
 input { width: 100%; min-width: 0; border: 1px solid #a6b7aa; padding: .65rem .75rem; color: inherit; }
-button { border: 0; padding: .65rem 1rem; background: var(--green); color: #fff; font-weight: 650; cursor: pointer; }
+button { border: 0; padding: .65rem 1rem; background: var(--accent); color: #fff; font-weight: 650; cursor: pointer; }
 button:disabled { opacity: .6; cursor: default; }
 :focus-visible { outline: 3px solid #b77931; outline-offset: 3px; }
 #notice { background: #e6ede3; padding: .65rem 1rem; border-radius: .5rem; }
@@ -55,17 +64,17 @@ li div span { color: var(--muted); }
 .managed-accounts #saved { margin-top: 0; }
 .managed-accounts fieldset { min-width: 0; border: 1px solid var(--border); border-radius: .5rem; }
 .managed-accounts .account-choice { display: flex; align-items: center; gap: .5rem; padding-block: .2rem; font-weight: 450; }
-.managed-accounts input[type=checkbox] { width: auto; margin: 0; accent-color: var(--green); }
+.managed-accounts input[type=checkbox] { width: auto; margin: 0; accent-color: var(--accent); }
 
 .settings-nav { display: flex; flex-wrap: wrap; gap: .25rem clamp(.75rem, 3vw, 1.25rem); }
 .settings-nav a { color: inherit; padding: .55rem 0; text-decoration: none; border-bottom: 3px solid transparent; }
-.settings-nav a[aria-current] { border-color: #bfddc9; font-weight: 700; }
+.settings-nav a[aria-current] { border-color: #e2b86c; font-weight: 700; }
 .settings-nav a:hover { text-decoration: underline; }
 .connection-list, .credential-fields { display: grid; gap: 1rem; }
-.connection-list a { color: var(--green); }
+.connection-list a { color: var(--accent); }
 .connection-list .hint { margin-bottom: 0; }
 .account-actions, #credential-status { display: flex; flex-wrap: wrap; align-items: center; gap: .75rem; }
-button.secondary, button.danger { background: #fff; border: 1px solid currentColor; color: var(--green); }
+button.secondary, button.danger { background: #fff; border: 1px solid currentColor; color: var(--accent); }
 button.danger { color: #8a352c; }
 
 .settings-icon { display: block; margin-bottom: .85rem; }
@@ -76,6 +85,7 @@ button.danger { color: #8a352c; }
   margin-top: 1.75rem;
 }
 .settings-tile { color: inherit; text-decoration: none; }
-.settings-tile:hover { border-color: var(--green); }
+.settings-tile .settings-icon { border-radius: 1rem; }
+.settings-tile:hover { border-color: var(--accent); }
 .settings-tile:hover h2 { text-decoration: underline; text-underline-offset: .17em; }
 .settings-tile p { color: var(--muted); margin: 0; }

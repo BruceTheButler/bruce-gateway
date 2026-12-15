@@ -499,6 +499,9 @@ async fn style(State(web): State<Web>, headers: HeaderMap) -> Response {
 }
 
 async fn icon(State(web): State<Web>, headers: HeaderMap, Path(name): Path<String>) -> Response {
+    if name == "akubra.svg" {
+        return asset(web, headers, "image/svg+xml", include_str!("settings/icons/akubra.svg")).await;
+    }
     let body = match name.as_str() {
         "overview.webp" => include_bytes!("settings/icons/overview.webp").as_slice(),
         "credentials.webp" => include_bytes!("settings/icons/credentials.webp").as_slice(),
@@ -911,6 +914,8 @@ mod tests {
                 .unwrap();
             let html = std::str::from_utf8(&body).unwrap();
             assert!(html.contains("<img class=\"settings-icon\" src=\"/settings/icons/"));
+            assert!(html.contains("rel=\"icon\" type=\"image/svg+xml\""));
+            assert!(html.contains("class=\"brand\" href=\"/settings\"><img"));
             for text in expected {
                 assert!(html.contains(text), "Missing {text}");
             }
