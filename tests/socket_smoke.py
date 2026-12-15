@@ -569,16 +569,16 @@ time.sleep(30)
 
                 send(frame("subagent", "C1", "channel", "6.9", "Exercise project subagent", user="U2"))
                 seen = result("C1", "6.9", "Exercise project subagent", model=NEXT_MODEL,
-                       answer="Project reviewer completed and child tool was blocked.")
+                       answer="Project reviewer and inherited tools worked.")
                 with sqlite3.connect(db) as conn:
                     assert dict(conn.execute("SELECT outcome, count FROM codex_subagent_metrics")) == {
-                        "success": 1, "failure": 1,
+                        "success": 3, "failure": 2,
                     }
-                assert "component=codex_subagent stage=turn outcome=unexpected_server_request turn=" in gateway_log.read_text()
+                assert "component=codex_subagent stage=turn outcome=tool_not_granted_or_repeated turn=" in gateway_log.read_text()
                 with http.open(f"http://127.0.0.1:{port}/metrics", timeout=2) as response:
                     metrics = response.read().decode()
-                for outcome in ("success", "failure"):
-                    assert f'bruce_gateway_codex_subagent_runs_total{{outcome="{outcome}"}} 1' in metrics
+                for outcome, total in (("success", 3), ("failure", 2)):
+                    assert f'bruce_gateway_codex_subagent_runs_total{{outcome="{outcome}"}} {total}' in metrics
                 send(frame("i", "C1", "channel", "7.0", TOOL_TURN, user="U2"))
                 seen = result("C1", "7.0", TOOL_TURN, model=NEXT_MODEL)
                 logs = gateway_log.read_text()

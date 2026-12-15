@@ -80,11 +80,6 @@ def serve():
             assert initialized
             guidance = params["developerInstructions"]
             delegated = not worker and params["ephemeral"]
-            if delegated:
-                for expected in ("Fixture repository instructions", "Fixture scoped instructions",
-                                 "Fixture reviewer instructions"):
-                    assert expected in guidance, guidance
-                assert params["dynamicTools"] == [], params
             if worker:
                 assert params["ephemeral"] is True and params["dynamicTools"] == [], params
             else:
@@ -251,13 +246,39 @@ def serve():
                 args = {"task": "Review fixture diff", "workdir": "/workspace/fixture-review",
                         "agent": "guidelines-reviewer", "scopes": ["src"]}
                 result = call("run_subagent", args)
-                assert result == {"ok": True, "answer": "echo: Review fixture diff"}, result
-                result = call("run_subagent", dict(args, task="Attempt child tool"))
-                assert result == {"ok": False, "stage": "turn", "error": "unexpected_server_request"}, result
-                answer = "Project reviewer completed and child tool was blocked."
-            elif prompt == "Attempt child tool":
+                assert result == {"ok": True, "answer": "Reviewed fixture."}, result
+                result = call("run_subagent", {"task": "Exercise inherited tools"})
+                assert result == {"ok": True, "answer": "Inherited tools worked."}, result
+                result = call("run_subagent", {"task": "Exercise narrowed delegation", "tools": ["run_subagent"]})
+                assert result == {"ok": True, "answer": "Nested access stayed narrow."}, result
+                result = call("run_subagent", dict(args, task="Attempt forbidden child tool"))
+                assert result == {"ok": False, "stage": "turn", "error": "tool_not_granted_or_repeated"}, result
+                answer = "Project reviewer and inherited tools worked."
+            elif prompt == "Review fixture diff":
+                for expected in ("Fixture repository instructions", "Fixture scoped instructions",
+                                 "Fixture reviewer instructions"):
+                    assert expected in thread["developerInstructions"], thread
+                assert set(tools) == {"read_workspace_file"}, tools
+                result = call("read_workspace_file", {"path": "AGENTS.md"})
+                assert result["ok"] and "Fixture repository instructions" in result["stdout"], result
+                answer = "Reviewed fixture."
+            elif prompt == "Exercise inherited tools":
+                assert {"sandbox_exec", "configuration", "run_subagent", "slack_api"} <= set(tools), tools
+                result = call("sandbox_exec", {"command": "fixture-child-sandbox"})
+                assert result["ok"] and result["stdout"] == "child ran in sandbox\n", result
+                result = call("configuration", {"action": "get", "key": "model"})
+                assert result["value"] == NEXT_MODEL, result
+                answer = "Inherited tools worked."
+            elif prompt == "Exercise narrowed delegation":
+                assert set(tools) == {"run_subagent"}, tools
+                result = call("run_subagent", {"task": "Do not start", "tools": ["sandbox_exec"]})
+                assert result == {"ok": False, "stage": "request", "error": "tool_not_granted"}, result
+                answer = "Nested access stayed narrow."
+            elif prompt == "Attempt forbidden child tool":
+                assert set(tools) == {"read_workspace_file"}, tools
                 message(id=987, method="item/tool/call",
-                        params={"threadId": thread_id, "turnId": turn_id, "tool": "sandbox_exec",
+                        params={"threadId": thread_id, "turnId": turn_id, "callId": "forbidden",
+                                "tool": "sandbox_exec",
                                 "arguments": {"command": "fixture-child-must-not-execute"}})
                 assert json.loads(next(requests)).get("error"), "child tool request was not rejected"
                 continue

@@ -1,9 +1,12 @@
 //! Official, pinned Codex App Server subprocess over stdio.
 //! Model shell calls go through the gateway to the agent sandbox.
+#[path = "codex_tools.rs"]
+mod gateway_tools;
 #[path = "imagegen/mod.rs"]
 mod imagegen;
 #[path = "codex_subagent.rs"]
 mod subagent;
+use gateway_tools::ToolDispatcher;
 
 use rusqlite::{OptionalExtension, params};
 use serde::Deserialize;
@@ -278,6 +281,7 @@ fn dynamic_tools() -> Value {
         }},
         imagegen::tool(),
         subagent::tool(),
+        subagent::read_tool(),
         {"type":"function","name":"configuration","description":"Use list to discover Bruce settings and their value schemas, get with key to read a setting, or propose with key and a typed value. Changes take effect only after Slack approval.","inputSchema":crate::model::config_schema()}
     ])
 }
@@ -516,7 +520,7 @@ async fn run(
             config_map.remove("excludeTurns");
             config["environments"] = json!([]);
             config["ephemeral"] = json!(false);
-            config["dynamicTools"] = tools;
+            config["dynamicTools"] = tools.clone();
             server.rpc("thread/start", config).await?
         }
     };
@@ -577,7 +581,17 @@ async fn run(
     let mut progress_post = None;
     let mut last_progress = String::new();
     let mut progress_history = String::new();
-    let mut sandbox_available = true;
+    let mut dispatcher = ToolDispatcher {
+        db: &db,
+        origin,
+        sender,
+        slack: &slack,
+        connectors: &connectors,
+        models: &models,
+        model: name,
+        gateway_turn,
+        sandbox_available: true,
+    };
     let mut evidence = Vec::new();
     let mut steering = Steering::default();
     let mut steer_poll = tokio::time::interval(std::time::Duration::from_millis(100));
@@ -636,88 +650,13 @@ async fn run(
                 .as_str()
                 .filter(|id| !id.is_empty() && id.len() <= 256)
                 .ok_or("invalid Codex tool call ID")?;
-            let tool = p["tool"].as_str();
-            let connector = tool.and_then(|alias| {
-                connectors
-                    .iter()
-                    .find_map(|server| server.find(alias).map(|entry| (server, entry)))
-            });
-            if !seen.insert(call_id.to_owned())
-                || (connector.is_none()
-                    && !(tool == Some("slack_api") && slack.api.is_some())
-                    && !matches!(
-                        tool,
-                        Some("github_sign_in" | "connect_integration" | "integration_credentials")
-                    )
-                    && !matches!(
-                        tool,
-                        Some(
-                            "sandbox_exec"
-                                | "configuration"
-                                | "authenticated_http"
-                                | "git_repository"
-                                | "image_gen"
-                                | "run_subagent"
-                        )
-                    ))
-            {
+            let tool = p["tool"].as_str().unwrap_or_default();
+            if !seen.insert(call_id.to_owned()) || !gateway_tools::advertises(&tools, tool) {
                 server.reject(&frame).await?;
                 eprintln!("codex_turn outcome=rejected_tool calls={}", seen.len());
                 return Err("blocked unexpected or repeated Codex tool call".into());
             }
-            let args = &p["arguments"];
-            let private_requester = slack
-                .requester
-                .filter(|_| slack.tagged.is_none() && origin.0.starts_with('D'));
-            let execute_tool = async {
-                if let Some((server, entry)) = connector {
-                    server
-                        .call(&db, origin, private_requester, entry, args)
-                        .await
-                } else if tool == Some("github_sign_in") {
-                    crate::github::sign_in_tool(&db, sender, origin, args)
-                } else if tool == Some("integration_credentials") {
-                    crate::settings::credential_call(&db, private_requester, origin, args).await
-                } else if tool == Some("connect_integration") {
-                    crate::settings::connect_integration(&db, args["connector"].as_str())
-                } else if let Some(api) = slack.api.filter(|_| tool == Some("slack_api")) {
-                    api.call(&db, origin, args).await
-                } else if tool == Some("authenticated_http") {
-                    crate::authenticated_http::call(&db, slack.requester, origin, args).await
-                } else if tool == Some("configuration") {
-                    crate::model::config_call(&db, args, &models, origin)
-                } else if tool == Some("run_subagent") {
-                    subagent::call(name, args, &db, &instructions).await
-                } else if tool == Some("image_gen") {
-                    imagegen::call(name, args, gateway_turn).await
-                } else if tool == Some("git_repository") {
-                    crate::approvals::repo_tool(&db, origin, args).await
-                } else if sandbox_available {
-                    match serde_json::from_value::<SandboxArgs>(args.clone()) {
-                        Ok(args) if args.valid() => {
-                            match crate::executor::execute(
-                                &args.command,
-                                args.workdir.as_deref(),
-                                args.timeout_seconds,
-                            )
-                            .await
-                            {
-                                Ok(result) => result,
-                                Err(_) => {
-                                    sandbox_available = false;
-                                    json!({"ok":false,"error":"sandbox unavailable or timed out; command outcome unknown"})
-                                }
-                            }
-                        }
-                        _ => {
-                            eprintln!("sandbox_exec outcome=invalid_arguments");
-                            json!({"ok":false,"error":"invalid sandbox arguments"})
-                        }
-                    }
-                } else {
-                    json!({"ok":false,"error":"sandbox disabled for this turn; earlier command outcome unknown"})
-                }
-            };
+            let execute_tool = dispatcher.call(tool, &p["arguments"], &tools, &instructions, 0);
             tokio::pin!(execute_tool);
             let result = loop {
                 tokio::select! {
@@ -729,7 +668,7 @@ async fn run(
                 }
             };
             let success = result.get("error").is_none() && result["ok"] != false;
-            if tool == Some("sandbox_exec") {
+            if tool == "sandbox_exec" {
                 eprintln!("sandbox_exec outcome=returned success={success}");
             }
             // Keep recent evidence independently of the Codex rollout. Bound it

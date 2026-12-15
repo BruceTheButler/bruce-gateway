@@ -78,11 +78,16 @@ The gateway loads each agent's instructions from `AGENTS.md` at the root of
 its own sandbox workspace. Remove any legacy `instructions_file` entry from
 additional agent configuration before upgrading.
 
-For delegated reviews, the gateway loads the project and scoped `AGENTS.md`
-files and the selected `.codex/agents/<name>.toml` through the parent’s sandbox.
-The child receives the task and evidence in an ephemeral Codex thread without
-tools. It returns its findings to the parent, which can gather further evidence
-through its existing sandbox and integrations.
+Use `run_subagent` to delegate work to a separate Codex thread. The child
+inherits the parent's gateway tool catalogue, requester, and approval rules.
+Pass a `tools` list to narrow access, or an empty list for a tool-free task.
+Nested delegation stays within the caller's permissions and supports up to
+four levels. Shell commands run through the gateway's existing sandbox tool.
+
+Project and scoped `AGENTS.md` files and the selected
+`.codex/agents/<name>.toml` are loaded through the sandbox. A project agent with
+`sandbox_mode = "read-only"` gets only `read_workspace_file` if its parent has
+granted it. Results return to the calling agent.
 
 Slack members authorised to use an agent share access to its workspace,
 registered tools, and settings. Any authorised member can propose and approve

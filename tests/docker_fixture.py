@@ -126,15 +126,19 @@ if args[-1] == "if [ -f AGENTS.md ]; then cat -- AGENTS.md; fi":
     if instructions.is_file():
         print(instructions.read_text(), end="")
     sys.exit(0)
+if args[-1] == "fixture-child-sandbox":
+    print("child ran in sandbox")
+    sys.exit(0)
 if args[args.index("--workdir") + 1] == "/workspace/fixture-review":
     files = {
         "AGENTS.md": "Fixture repository instructions",
         "src/AGENTS.md": "Fixture scoped instructions",
         ".codex/agents/guidelines-reviewer.toml":
-            'name = "guidelines-reviewer"\\ndeveloper_instructions = "Fixture reviewer instructions"',
+            'name = "guidelines-reviewer"\\ndeveloper_instructions = "Fixture reviewer instructions"\\nsandbox_mode = "read-only"',
     }
     for filename, content in files.items():
-        if args[-1] == f"if [ -f '{filename}' ]; then cat -- '{filename}'; fi":
+        if args[-1] in (f"if [ -f '{filename}' ]; then cat -- '{filename}'; fi",
+                        f"test -f '{filename}' && cat -- '{filename}'"):
             print(content)
             sys.exit(0)
 if args[-1].startswith("/usr/bin/python3 -I - <<'BRUCE_SKILL_CATALOG'"):
