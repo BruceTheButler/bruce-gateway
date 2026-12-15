@@ -67,6 +67,21 @@ pub fn queue_config(
     )
 }
 
+fn text_sections(text: &str) -> Vec<Value> {
+    let mut blocks = Vec::new();
+    let mut remaining = text;
+    while !remaining.is_empty() {
+        let split = remaining
+            .char_indices()
+            .nth(1400)
+            .map_or(remaining.len(), |(index, _)| index);
+        let (section, rest) = remaining.split_at(split);
+        blocks.push(json!({"type":"section","text":{"type":"plain_text","text":section}}));
+        remaining = rest;
+    }
+    blocks
+}
+
 pub fn blocks(db: &Connection, outbox: i64, text: &str) -> rusqlite::Result<Option<Value>> {
     let id: Option<i64> = db
         .query_row(
@@ -76,15 +91,7 @@ pub fn blocks(db: &Connection, outbox: i64, text: &str) -> rusqlite::Result<Opti
         )
         .optional()?;
     Ok(id.map(|id| {
-        let mut blocks = Vec::new();
-        let mut remaining = text;
-        while !remaining.is_empty() {
-            let split = remaining.char_indices().nth(1400)
-                .map_or(remaining.len(), |(index, _)| index);
-            let (section, rest) = remaining.split_at(split);
-            blocks.push(json!({"type":"section","text":{"type":"plain_text","text":section}}));
-            remaining = rest;
-        }
+        let mut blocks = text_sections(text);
         blocks.push(json!({"type":"actions","elements":[
             {"type":"button","action_id":"bruce_approve","value":id.to_string(),"style":"primary","text":{"type":"plain_text","text":"Approve"}},
             {"type":"button","action_id":"bruce_deny","value":id.to_string(),"style":"danger","text":{"type":"plain_text","text":"Deny"}}
@@ -198,13 +205,35 @@ pub fn resolve(
         "UPDATE config_approvals SET status=?1 WHERE id=?2",
         params![status, id],
     )?;
+    let (channel, thread, original, outbox_id): (String, String, String, i64) = tx.query_row(
+        "SELECT a.channel,a.thread,o.text,a.outbox_id
+         FROM config_approvals a JOIN outbox o ON o.id=a.outbox_id WHERE a.id=?1",
+        [id],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+    )?;
+    let proposal = original
+        .strip_prefix("Approval requested: ")
+        .unwrap_or(&original);
+    let resolved = format!("{text}\n\n{proposal}");
+    let blocks = text_sections(&resolved);
+    // Keep the notification fallback short while retaining the full card in blocks.
+    let fallback = if resolved.encode_utf16().count() > 4000 {
+        blocks[0]["text"]["text"]
+            .as_str()
+            .expect("plain text section")
+    } else {
+        &resolved
+    };
     tx.execute(
-        "INSERT INTO outbox(agent_id,channel,thread,text,progress_post)
-         SELECT gateway_agent(),a.channel,a.thread,?1 || char(10) || char(10) ||
-             CASE WHEN o.text LIKE 'Approval requested: %' THEN substr(o.text,21) ELSE o.text END,
-             a.outbox_id
-         FROM config_approvals a JOIN outbox o ON o.id=a.outbox_id WHERE a.id=?2",
-        params![text, id],
+        "INSERT INTO outbox(agent_id,channel,thread,text,progress_post,blocks)
+         VALUES (gateway_agent(),?1,?2,?3,?4,?5)",
+        params![
+            channel,
+            thread,
+            fallback,
+            outbox_id,
+            json!(blocks).to_string()
+        ],
     )?;
     Ok(())
 }
@@ -456,6 +485,65 @@ async fn call_repo(
 mod tests {
     use super::*;
     use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn long_resolution_keeps_the_proposal_and_drops_actions() {
+        let mut db = Connection::open_in_memory().unwrap();
+        crate::init(&db).unwrap();
+        let previous = "a".repeat(1400);
+        let proposed = "🛠".repeat(1400);
+        let approval = propose_config(
+            &mut db,
+            ("D1", "1.0"),
+            "example",
+            "Example",
+            &previous,
+            &proposed,
+        )
+        .unwrap();
+        let id = approval["approval_id"].as_i64().unwrap();
+        let (original_id, original): (i64, String) = db
+            .query_row("SELECT id,text FROM outbox", [], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
+            .unwrap();
+        let pending = blocks(&db, original_id, &original).unwrap().unwrap();
+        assert_eq!(
+            pending.as_array().unwrap().last().unwrap()["type"],
+            "actions"
+        );
+
+        let result = format!("Approved. The Example is now {proposed}.");
+        let tx = db.transaction().unwrap();
+        resolve(&tx, id, "approved", &result).unwrap();
+        tx.commit().unwrap();
+        let (fallback, blocks): (String, String) = db
+            .query_row(
+                "SELECT text,blocks FROM outbox WHERE progress_post=?1",
+                [original_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert!(fallback.starts_with("Approved."));
+        assert!(fallback.encode_utf16().count() <= 4000);
+        let blocks: Vec<Value> = serde_json::from_str(&blocks).unwrap();
+        let rendered: String = blocks
+            .iter()
+            .map(|block| {
+                assert_eq!(block["type"], "section");
+                let section = block["text"]["text"].as_str().unwrap();
+                assert!(section.encode_utf16().count() <= 3000);
+                section
+            })
+            .collect();
+        assert_eq!(
+            rendered,
+            format!(
+                "{result}\n\n{}",
+                original.strip_prefix("Approval requested: ").unwrap()
+            )
+        );
+    }
 
     #[test]
     fn exact_commit_stays_pending_until_allowed_member_click_and_cannot_replay() {

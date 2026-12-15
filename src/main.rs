@@ -381,19 +381,20 @@ async fn worker(
         .await??;
         if let Some((id, channel, thread, text, update_ts, blocks, text_format)) = next {
             let mut body = json!({"channel":channel,"thread_ts":thread,"text":text,"mrkdwn":false,"unfurl_links":false,"unfurl_media":false});
+            let is_update = update_ts.is_some();
             let method = if let Some(ts) = update_ts {
                 body = json!({"channel":channel,"ts":ts,"text":text,"blocks":[],"mrkdwn":false});
                 "chat.update"
             } else {
-                if let Some(blocks) = blocks {
-                    body["blocks"] = serde_json::from_str(&blocks)?;
-                } else if let Some(blocks) =
-                    approvals::blocks(&db.lock().expect("db lock"), id, &text)?
-                {
-                    body["blocks"] = blocks;
-                }
                 "chat.postMessage"
             };
+            if let Some(blocks) = blocks {
+                body["blocks"] = serde_json::from_str(&blocks)?;
+            } else if !is_update
+                && let Some(blocks) = approvals::blocks(&db.lock().expect("db lock"), id, &text)?
+            {
+                body["blocks"] = blocks;
+            }
             slack_format::apply(&mut body, &text, text_format.as_deref());
             let result = client
                 .post(format!("{endpoint}/{method}"))
@@ -428,7 +429,7 @@ async fn worker(
             };
             if state != "sent" {
                 eprintln!(
-                    "component=outbox id={id} outcome={state} reason={reason} http_status={status:?}"
+                    "component=outbox operation={method} id={id} outcome={state} reason={reason} http_status={status:?}"
                 );
             }
             let d = db.clone();

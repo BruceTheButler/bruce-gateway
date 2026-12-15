@@ -439,9 +439,11 @@ time.sleep(30)
 
                 def check_update(result_text):
                     update = sent.get(timeout=8)
-                    assert update == {"channel": "D1", "ts": "10.1", "blocks": [],
-                                      "mrkdwn": False, "text": result_text + "\n\n" +
-                                      card["text"].removeprefix("Approval requested: ")}, update
+                    text = result_text + "\n\n" + card["text"].removeprefix("Approval requested: ")
+                    assert update == {"channel": "D1", "ts": "10.1", "mrkdwn": False,
+                                      "text": text, "blocks": [
+                                          {"type": "section", "text": {"type": "plain_text", "text": text}}
+                                      ]}, update
 
                 click("U1", "owner-deny", "bruce_deny")
                 check_update(f"Denied approval {approval_id}. No change was applied.")

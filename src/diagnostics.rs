@@ -52,6 +52,8 @@ pub fn slack_code(value: &serde_json::Value) -> &'static str {
         Some("missing_scope") => "missing_scope",
         Some("channel_not_found") => "channel_not_found",
         Some("not_in_channel") => "not_in_channel",
+        Some("msg_too_long") => "msg_too_long",
+        Some("cant_update_message") => "cant_update_message",
         Some("invalid_blocks") => "invalid_blocks",
         Some("thread_not_found") => "thread_not_found",
         Some("ratelimited") => "ratelimited",
