@@ -255,8 +255,8 @@ pub fn managed_connection(
 
 pub fn managed_connections(db: &rusqlite::Connection, agent: &str) -> Vec<String> {
     managed_connections_for_agent(db, agent)
-        .into_iter()
-        .map(|(name, _)| format!("{ACCOUNT_PREFIX}{name}"))
+        .into_keys()
+        .map(|name| format!("{ACCOUNT_PREFIX}{name}"))
         .collect()
 }
 
