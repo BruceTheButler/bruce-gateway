@@ -545,17 +545,18 @@ async fn catalog_in(db: &crate::Db, connector_dir: &str, sender: Option<&str>) -
             let Ok(services) = &services else {
                 continue;
             };
-            let Some(service) = services
-                .get(name)
-                .filter(|service| server.accepts_service(service))
-            else {
+            let Some(service) = services.get(name) else {
                 crate::diagnostics::event(
                     &server.name,
                     "mcp_credential",
-                    "credential_service_unavailable",
+                    "credential_service_missing",
                 );
                 continue;
             };
+            if let Err(reason) = server.validate_service(service) {
+                crate::diagnostics::event(&server.name, "mcp_credential", reason);
+                continue;
+            }
             server.service = Some(service.clone());
         }
         if let Some((endpoint, _)) = server.managed_target() {
@@ -656,29 +657,39 @@ impl Server {
             .expect("bound credential service")
     }
 
-    fn accepts_service(&self, service: &crate::credential_services::Service) -> bool {
+    fn validate_service(
+        &self,
+        service: &crate::credential_services::Service,
+    ) -> Result<(), &'static str> {
         use crate::credential_services::Kind;
-        if service.kind == Kind::OAuth {
-            return self
-                .remote_url
+        let kind_matches = match service.kind {
+            Kind::OAuth => {
+                self.bearer.is_none() && self.password_auth.is_none() && !self.linked_token
+            }
+            Kind::Bearer => self.bearer.is_some(),
+            Kind::Password => self.password_auth.is_some(),
+            _ => false,
+        };
+        if !kind_matches {
+            return Err("credential_service_kind_mismatch");
+        }
+        let endpoint_matches = if service.kind == Kind::OAuth {
+            self.remote_url
                 .as_ref()
                 .is_some_and(|url| url.scheme() == "https")
-                && self.bearer.is_none()
-                && self.password_auth.is_none()
-                && !self.linked_token;
+        } else {
+            let endpoint = self
+                .remote_url
+                .as_ref()
+                .map(reqwest::Url::as_str)
+                .or(self.stdio_url.as_deref())
+                .unwrap_or_default();
+            service.endpoint == endpoint
+        };
+        if !endpoint_matches {
+            return Err("credential_service_endpoint_mismatch");
         }
-        let endpoint = self
-            .remote_url
-            .as_ref()
-            .map(reqwest::Url::as_str)
-            .or(self.stdio_url.as_deref())
-            .unwrap_or_default();
-        service.endpoint == endpoint
-            && match service.kind {
-                Kind::Bearer => self.bearer.is_some(),
-                Kind::Password => self.password_auth.is_some(),
-                _ => false,
-            }
+        Ok(())
     }
 
     fn managed_target(&self) -> Option<(String, &'static str)> {
@@ -1490,7 +1501,7 @@ mod tests {
         }))
         .unwrap();
         for mut server in servers {
-            assert!(server.accepts_service(&service));
+            assert!(server.validate_service(&service).is_ok());
             server.service = Some(service.clone());
             assert_eq!(server.account_owner(), "reporting");
             assert_eq!(server.managed_target(), Some(("".into(), "oauth")));
@@ -1713,6 +1724,20 @@ for line in sys.stdin:
         let settings = json!({"fixture":{"executable":"fixture","args":[tools_file],
             "url":endpoint,"credential_service":"fixture","linked_token":true,"bearer":{"token_env":"FIXTURE_TOKEN"}}});
         approve(settings, "7.0");
+        crate::credential_services::seed(
+            &db.lock().unwrap(),
+            &crate::agents::id(),
+            json!({"fixture":{"kind":"bearer","endpoint":"https://fixture-private-mcp.example/"}}),
+        );
+        let unavailable = rt.block_on(
+            crate::diagnostics::TURN.scope(724, catalog_in(&db, directory.to_str().unwrap(), None)),
+        );
+        assert!(unavailable.is_empty());
+        crate::credential_services::seed(
+            &db.lock().unwrap(),
+            &crate::agents::id(),
+            json!({"fixture":{"kind":"bearer","endpoint":endpoint}}),
+        );
         for name in ["home", "work"] {
             crate::auth::save_account(
                 &mut db.lock().unwrap(),
