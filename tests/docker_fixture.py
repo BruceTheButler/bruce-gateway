@@ -22,6 +22,7 @@ def install_fake_docker(gateway_cwd, db):
 import json
 import os
 import sqlite3
+import subprocess
 from pathlib import Path
 import sys
 
@@ -130,6 +131,11 @@ if args[-1].startswith("/usr/bin/python3 -I - <<'BRUCE_SKILL_CATALOG'"):
     assert args[-1].splitlines()[1:-1] == script.splitlines(), args
     exec(compile(script, "skill_catalog.py", "exec"))
     sys.exit(0)
+if "--interactive" in args:
+    assert args[-5:-3] == ["/bin/sh", "-c"], args
+    assert args[-2] == "save-generated-image"
+    sys.exit(subprocess.run(args[-5:], cwd=Path.cwd() / "data/workspaces" / agent,
+                            env=dict(os.environ, PATH=os.defpath)).returncode)
 with Path(os.environ["FIXTURE_DOCKER_LOG"]).open("a") as log:
     log.write(json.dumps({"argv": args, "cwd": os.getcwd(),
                           "context": os.environ.get("DOCKER_CONTEXT")}) + "\\n")
