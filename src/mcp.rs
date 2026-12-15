@@ -690,6 +690,9 @@ impl Server {
                 .or(self.stdio_url.as_deref())
                 .unwrap_or_default();
             service.endpoint == endpoint
+                || reqwest::Url::parse(&service.endpoint)
+                    .ok()
+                    .is_some_and(|url| url.as_str() == endpoint)
         };
         if !endpoint_matches {
             return Err("credential_service_endpoint_mismatch");
@@ -1511,6 +1514,11 @@ mod tests {
             assert_eq!(server.account_owner(), "reporting");
             assert_eq!(server.managed_target(), Some(("".into(), "oauth")));
         }
+        let server = configured(json!({"reports":{"url":"https://api.example","bearer":{},"credential_service":"reports"}})).unwrap().remove(0);
+        let service =
+            serde_json::from_value(json!({"kind":"bearer","endpoint":"https://api.example"}))
+                .unwrap();
+        assert!(server.validate_service(&service).is_ok());
         let legacy =
             configured(json!({"reports":{"url":"https://reports.example/mcp","oauth":{}}}));
         assert!(legacy.is_err());
