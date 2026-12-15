@@ -265,6 +265,10 @@ time.sleep(30)
             else:
                 raise AssertionError("gateway not healthy")
             assert connections.get(timeout=8)
+            if sys.argv[2:] == ["--startup-only"]:
+                frames.put({"type": "hello", "envelope_id": "release-smoke"})
+                assert acks.get(timeout=8) == "release-smoke"
+                sys.exit(0)
             if launch == "initial":
                 with sqlite3.connect(db) as conn:
                     conn.execute("INSERT INTO agent_settings(agent_id,key,value) VALUES ('bruce','slack_allowed_users', ?)",
