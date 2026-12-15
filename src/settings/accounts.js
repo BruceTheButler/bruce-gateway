@@ -172,7 +172,7 @@ node('delete-account').addEventListener('click', async () => {
 });
 load(context.get('account') ?? undefined).then(() => {
   notice.textContent = ({
-    authorized:'Account authorised. Try a read-only tool to verify the connection.',
+    authorized:'Account authorised.',
     denied:'Sign-in was cancelled or refused.',
     failed:'Could not complete sign-in. Check the client registration and try again.'
   })[context.get('oauth')] ?? '';
