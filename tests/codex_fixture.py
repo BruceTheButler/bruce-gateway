@@ -37,6 +37,8 @@ def serve():
     assert not any(os.environ.get(key) for key in ("OPENAI_API_KEY", "CODEX_API_KEY")), (
         "fixture must not receive API credentials"
     )
+    assert any(sys.argv[i:i + 2] == ["--disable", "multi_agent"]
+               for i in range(len(sys.argv) - 1)), sys.argv
     worker = "features.image_generation=true" in sys.argv
     assert "skills.bundled.enabled=false" in sys.argv
     assert worker or "features.image_generation=false" in sys.argv
@@ -240,6 +242,13 @@ def serve():
                     assert result["ok"] and result["path"].startswith("/workspace/bruce-image-"), result
                     answer = "Image saved in workspace"
             elif TOOL_TURN in prompt:
+                for event, kind in (("item/started", "collabAgentToolCall"),
+                                    ("item/completed", "collabAgentToolCall"),
+                                    ("item/completed", "subAgentActivity"),
+                                    ("item/completed", "fixture-private-future-type")):
+                    message(method=event, params={"threadId": thread_id, "turnId": turn_id,
+                            "item": {"id": "fixture-notification", "type": kind,
+                                     "status": "failed", "detail": "fixture-private-item-detail"}})
                 schema = tools["sandbox_exec"]["inputSchema"]
                 assert set(schema["properties"]) == {"command", "workdir", "timeout_seconds"}, schema
                 assert schema["properties"]["command"]["type"] == "string", schema

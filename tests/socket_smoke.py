@@ -3,6 +3,7 @@ import base64
 import hashlib
 import http.server
 import json
+import re
 import os
 from pathlib import Path
 import queue
@@ -568,6 +569,13 @@ time.sleep(30)
 
                 send(frame("i", "C1", "channel", "7.0", TOOL_TURN, user="U2"))
                 seen = result("C1", "7.0", TOOL_TURN, model=NEXT_MODEL)
+                logs = gateway_log.read_text()
+                for stage in ("subagent", "unknown_item"):
+                    event = next(line for line in logs.splitlines()
+                                 if f"stage={stage} outcome=ignored_notification" in line)
+                    assert re.search(r"turn=[0-9]+ ", event), event
+                assert "fixture-private-future-type" not in logs
+                assert "fixture-private-item-detail" not in logs
                 invocations = [json.loads(line) for line in docker_log.read_text().splitlines()]
                 assert invocations == [
                     {"argv": [
