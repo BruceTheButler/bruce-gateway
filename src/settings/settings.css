@@ -56,3 +56,14 @@ li div span { color: var(--muted); }
 .managed-accounts fieldset { min-width: 0; border: 1px solid var(--border); border-radius: .5rem; }
 .managed-accounts .account-choice { display: flex; align-items: center; gap: .5rem; padding-block: .2rem; font-weight: 450; }
 .managed-accounts input[type=checkbox] { width: auto; margin: 0; accent-color: var(--green); }
+
+.settings-nav { display: flex; flex-wrap: wrap; gap: 1.25rem; }
+.settings-nav a { color: inherit; padding: .55rem 0; text-decoration: none; border-bottom: 3px solid transparent; }
+.settings-nav a[aria-current] { border-color: #bfddc9; font-weight: 700; }
+.settings-nav a:hover { text-decoration: underline; }
+.connection-list, .credential-fields { display: grid; gap: 1rem; }
+.connection-list a { color: var(--green); }
+.connection-list .hint { margin-bottom: 0; }
+.account-actions, #credential-status { display: flex; flex-wrap: wrap; align-items: center; gap: .75rem; }
+button.secondary, button.danger { background: #fff; border: 1px solid currentColor; color: var(--green); }
+button.danger { color: #8a352c; }

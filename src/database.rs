@@ -131,7 +131,7 @@ mod tests {
         assert_eq!(
             db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
                 .unwrap(),
-            3
+            migrations::ALL.len() as i64
         );
         assert_eq!(
             db.query_row("SELECT request FROM updates", [], |row| row

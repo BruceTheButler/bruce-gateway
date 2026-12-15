@@ -426,6 +426,10 @@ async fn run(
     tools
         .as_array_mut()
         .expect("tool array")
+        .push(crate::settings::credential_spec());
+    tools
+        .as_array_mut()
+        .expect("tool array")
         .extend(connectors.iter().flat_map(crate::mcp::Server::specs));
     let mut instructions = INSTRUCTIONS.to_owned();
     if let Some(path) = std::env::var_os("BRUCE_CODEX_INSTRUCTIONS_FILE") {
@@ -615,7 +619,10 @@ async fn run(
             if !seen.insert(call_id.to_owned())
                 || (connector.is_none()
                     && !(tool == Some("slack_api") && slack.api.is_some())
-                    && !matches!(tool, Some("github_sign_in" | "connect_integration"))
+                    && !matches!(
+                        tool,
+                        Some("github_sign_in" | "connect_integration" | "integration_credentials")
+                    )
                     && !matches!(
                         tool,
                         Some(
@@ -636,6 +643,16 @@ async fn run(
                     server.call(&db, origin, entry, args).await
                 } else if tool == Some("github_sign_in") {
                     crate::github::sign_in_tool(&db, sender, origin, args)
+                } else if tool == Some("integration_credentials") {
+                    crate::settings::credential_call(
+                        &db,
+                        slack
+                            .requester
+                            .filter(|_| slack.tagged.is_none() && origin.0.starts_with('D')),
+                        origin,
+                        args,
+                    )
+                    .await
                 } else if tool == Some("connect_integration") {
                     crate::settings::connect_integration(&db, args["connector"].as_str())
                 } else if let Some(api) = slack.api.filter(|_| tool == Some("slack_api")) {

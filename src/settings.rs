@@ -8,6 +8,7 @@ use axum::{
     routing::get,
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+pub use managed::{credential_call, credential_spec};
 use ring::signature::{RSA_PKCS1_2048_8192_SHA256, RsaPublicKeyComponents};
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
@@ -156,8 +157,11 @@ impl Web {
 
     pub async fn serve(self, listener: tokio::net::TcpListener) -> std::io::Result<()> {
         let router = Router::new()
-            .route("/", get(page))
-            .route("/settings", get(page))
+            .route("/", get(managed::index_page))
+            .route("/settings", get(managed::index_page))
+            .route("/settings/connections", get(managed::index_page))
+            .route("/settings/connections.js", get(managed::index_script))
+            .route("/settings/api/connections", get(managed::index))
             .route("/settings/identities", get(page))
             .route("/settings/settings.js", get(script))
             .route("/settings/settings.css", get(style))
@@ -166,7 +170,9 @@ impl Web {
             .route("/settings/accounts.js", get(managed::script))
             .route(
                 "/settings/api/accounts/{connector}",
-                get(managed::status).post(managed::save),
+                get(managed::status)
+                    .post(managed::save)
+                    .delete(managed::delete),
             )
             .route("/settings/connection.js", get(connection_script))
             .route(
@@ -887,13 +893,12 @@ mod tests {
             .status(),
             StatusCode::FORBIDDEN
         );
-        let shared_payload =
-            || {
-                Ok(Json(serde_json::from_value(json!({
-                "access":{"account":"household","all_agents":true,"agents":[],"defaults":[]},
+        let shared_payload = || {
+            Ok(Json(serde_json::from_value(json!({
+                "access":{"account":"","label":"Household","all_agents":true,"agents":[],"defaults":[]},
                 "secret":{"kind":"bearer","token":"fixture-shared-token"}
             })).unwrap()))
-            };
+        };
         assert_eq!(
             managed::save(
                 State(web.clone()),
@@ -918,7 +923,58 @@ mod tests {
             .await
             .unwrap();
         let json: Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(json["accounts"][0]["account"], "household");
+        assert_eq!(json["accounts"][0]["label"], "Household");
+        let account = json["accounts"][0]["account"].as_str().unwrap();
+        let context = || axum::extract::Query(serde_json::from_value(json!({})).unwrap());
+        let response = managed::index(State(web.clone()), headers.clone()).await;
+        let index = axum::body::to_bytes(response.into_body(), 16384)
+            .await
+            .unwrap();
+        assert!(String::from_utf8_lossy(&index).contains("Household"));
+        assert!(!String::from_utf8_lossy(&index).contains("fixture-shared-token"));
+        assert_eq!(
+            managed::save(State(web.clone()), Path("fixture".into()), context(), headers.clone(),
+                Ok(Json(serde_json::from_value(json!({
+                    "access":{"account":account,"label":"Home metrics","all_agents":true,"agents":[],"defaults":[]}
+                })).unwrap()))).await.status(), StatusCode::OK
+        );
+        {
+            let db = web.app.db.lock().unwrap();
+            let (endpoint, _) =
+                crate::mcp::managed_connection(&db, "fixture", &crate::agents::id()).unwrap();
+            let secret = crate::auth::account_secret(
+                &db,
+                "fixture",
+                &endpoint,
+                &crate::agents::id(),
+                account,
+            )
+            .unwrap()
+            .unwrap();
+            assert!(
+                matches!(secret, crate::auth::AccountSecret::Bearer{token} if token == "fixture-shared-token")
+            );
+            assert_eq!(
+                crate::auth::account_access(&db, "fixture", &endpoint).unwrap()[0]
+                    .label
+                    .as_deref(),
+                Some("Home metrics")
+            );
+        }
+        assert_eq!(
+            managed::delete(
+                State(web.clone()),
+                Path("fixture".into()),
+                context(),
+                headers.clone(),
+                Ok(Json(
+                    serde_json::from_value(json!({"account":account})).unwrap()
+                ))
+            )
+            .await
+            .status(),
+            StatusCode::OK
+        );
         assert!(!String::from_utf8_lossy(&body).contains("fixture-shared-token"));
         let issuer = "https://example.cloudflareaccess.com";
         {

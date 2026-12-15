@@ -8,22 +8,31 @@
 <script src="/settings/accounts.js" defer></script>
 </head>
 <body>
-<header><div class="shell masthead"><a href="/settings">Bruce <span>Settings</span></a><span id="operator"></span></div></header>
+<header><div class="shell masthead"><a href="/settings">Bruce <span>Settings</span></a><span id="operator"></span></div><nav class="shell settings-nav" aria-label="Settings"><a href="/settings/connections" aria-current="location">Connections</a><a href="/settings/identities">Identity links</a></nav></header>
 <main class="shell connection managed-accounts">
 <h1 id="heading">Integration accounts</h1>
 <p id="notice" role="status" aria-live="polite">Checking access…</p>
 <section class="card" id="accounts" hidden>
 <form id="account-form" autocomplete="off">
 <label>Saved account <select id="saved"></select></label>
-<label>Account label <input id="label" required maxlength="32" pattern="[a-z0-9-]+" placeholder="household"></label>
+<label>Account label <input id="label" required maxlength="80" placeholder="Household"></label>
+<div id="credential-status" hidden>
+  <span id="credential-saved"></span>
+  <button type="button" id="change-credential" class="secondary">Change credential</button>
+</div>
+<div id="credential-fields" class="credential-fields">
 <label id="username-label" hidden>Username <input id="username" type="text" maxlength="254" autocomplete="off"></label>
 <label><span id="secret-label">Access token</span> <input id="secret" type="password" required maxlength="2048" autocomplete="off"></label>
+</div>
 <fieldset><legend>Agent access</legend>
 <label class="account-choice"><input id="all" type="checkbox"> All agents with this connection enabled</label>
 <div id="grants"></div>
 </fieldset>
 <fieldset><legend>Use this account by default</legend><div id="defaults"></div></fieldset>
+<div class="account-actions">
 <button type="submit">Save account</button>
+<button type="button" id="delete-account" class="danger" hidden>Delete credential</button>
+</div>
 </form>
 </section>
 </main>

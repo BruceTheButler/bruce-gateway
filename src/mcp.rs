@@ -1197,6 +1197,7 @@ for line in sys.stdin:
                 endpoint,
                 &crate::auth::AccountAccess {
                     account: name.into(),
+                    label: None,
                     all_agents: true,
                     agents: vec![],
                     defaults: vec![],

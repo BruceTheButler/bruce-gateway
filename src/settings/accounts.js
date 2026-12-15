@@ -30,8 +30,12 @@ function refreshScope() {
 }
 function selectAccount() {
   const account = model.accounts.find(item => item.account === saved.value);
-  node('label').value = account?.account ?? '';
-  node('label').readOnly = Boolean(account);
+  node('label').value = account?.label ?? account?.account ?? '';
+  node('credential-status').hidden = !account;
+  node('credential-saved').textContent = model.kind === 'password' ? 'Password saved' : 'Access token saved';
+  node('credential-fields').hidden = Boolean(account);
+  node('change-credential').textContent = model.kind === 'password' ? 'Change password' : 'Change access token';
+  node('delete-account').hidden = !account;
   node('all').checked = account?.all_agents ?? false;
   node('username').value = '';
   node('secret').value = '';
@@ -48,6 +52,7 @@ async function request(options) {
   if (!response.ok) {
     const message = {
       account_admin_required:'A Settings administrator must manage shared credentials.',
+      account_missing: 'This credential was removed. Reload the page to see the current list.',
       invalid_account:'Check the account label, credential, and selected agents.',
       connection_setup_unavailable:'This connection is unavailable in Settings.',
     };
@@ -55,11 +60,11 @@ async function request(options) {
   }
   return result;
 }
-async function load(selection = '') {
+async function load(selection) {
   model = await request();
   node('operator').textContent = model.email;
-  saved.replaceChildren(new Option('New account',''), ...model.accounts.map(item => new Option(item.account,item.account)));
-  saved.value = selection;
+  saved.replaceChildren(new Option('New account',''), ...model.accounts.map(item => new Option(item.label ?? item.account,item.account)));
+  saved.value = selection ?? model.accounts[0]?.account ?? '';
   list('grants',model.agents);
   list('defaults',model.agents);
   const password = model.kind === 'password';
@@ -76,18 +81,43 @@ form.addEventListener('submit', async event => {
   event.preventDefault();
   const button = form.querySelector('button');
   button.disabled = true;
-  const account = node('label').value;
+  const account = saved.value;
   const secret = !node('secret').value ? null : model.kind === 'password'
     ? {kind:'password',username:node('username').value,password:node('secret').value}
     : {kind:'bearer',token:node('secret').value.trim()};
   try {
-    await request({method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({
-      access:{account,all_agents:node('all').checked,agents:choices('grants'),defaults:choices('defaults')},secret
+    const result = await request({method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({
+      access:{account,label:node('label').value,all_agents:node('all').checked,agents:choices('grants'),defaults:choices('defaults')},secret
     })});
     node('secret').value = '';
-    await load(account);
+    await load(result.account);
     notice.textContent = 'Account saved.';
   } catch(error) { notice.textContent = error.message; }
   finally { button.disabled = false; }
 });
-load().then(() => { notice.textContent = ''; }).catch(error => { notice.textContent = error.message; });
+node('change-credential').addEventListener('click', () => {
+  const fields = node('credential-fields');
+  fields.hidden = !fields.hidden;
+  if (fields.hidden) {
+    node('secret').value = '';
+    node('username').value = '';
+  } else {
+    node(model.kind === 'password' ? 'username' : 'secret').focus();
+  }
+});
+node('delete-account').addEventListener('click', async () => {
+  const account = model.accounts.find(item => item.account === saved.value);
+  if (!account || !confirm('Delete the credential for ' + (account.label ?? account.account) + '?')) return;
+  const button = node('delete-account');
+  button.disabled = true;
+  try {
+    await request({method:'DELETE',headers:{'Content-Type':'application/json'},body:JSON.stringify({account:account.account})});
+    await load();
+    notice.textContent = 'Credential deleted.';
+  } catch (error) {
+    notice.textContent = error.message;
+  } finally {
+    button.disabled = false;
+  }
+});
+load(new URLSearchParams(location.search).get('account') ?? undefined).then(() => { notice.textContent = ''; }).catch(error => { notice.textContent = error.message; });

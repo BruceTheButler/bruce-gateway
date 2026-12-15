@@ -93,6 +93,8 @@ pub enum AccountSecret {
 #[serde(deny_unknown_fields)]
 pub struct AccountAccess {
     pub account: String,
+    #[serde(default)]
+    pub label: Option<String>,
     pub all_agents: bool,
     pub agents: Vec<String>,
     pub defaults: Vec<String>,
@@ -120,13 +122,13 @@ pub fn save_account(
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     if let Some(secret) = secret {
         tx.execute(
-            "INSERT INTO integration_accounts VALUES (?1,?2,?3,?4,?5)
-             ON CONFLICT(provider,endpoint,account) DO UPDATE SET secret=excluded.secret,all_agents=excluded.all_agents",
-            params![provider,endpoint,access.account,secret,access.all_agents],
+            "INSERT INTO integration_accounts (provider,endpoint,account,secret,all_agents,label) VALUES (?1,?2,?3,?4,?5,?6)
+             ON CONFLICT(provider,endpoint,account) DO UPDATE SET secret=excluded.secret,all_agents=excluded.all_agents,label=COALESCE(excluded.label,integration_accounts.label)",
+            params![provider,endpoint,access.account,secret,access.all_agents,access.label],
         )?;
     } else if tx.execute(
-        "UPDATE integration_accounts SET all_agents=?4 WHERE provider=?1 AND endpoint=?2 AND account=?3",
-        params![provider,endpoint,access.account,access.all_agents],
+        "UPDATE integration_accounts SET all_agents=?4,label=COALESCE(?5,label) WHERE provider=?1 AND endpoint=?2 AND account=?3",
+        params![provider,endpoint,access.account,access.all_agents,access.label],
     )? == 0 {
         return Err(rusqlite::Error::QueryReturnedNoRows);
     }
@@ -158,7 +160,7 @@ pub fn account_access(
     endpoint: &str,
 ) -> rusqlite::Result<Vec<AccountAccess>> {
     let mut statement = db.prepare(
-        "SELECT account,all_agents FROM integration_accounts
+        "SELECT account,all_agents,label FROM integration_accounts
          WHERE provider=?1 AND endpoint=?2 ORDER BY account",
     )?;
     let mut grants = db.prepare(
@@ -179,6 +181,7 @@ pub fn account_access(
             Ok(AccountAccess {
                 account,
                 all_agents: row.get(1)?,
+                label: row.get(2)?,
                 agents,
                 defaults,
             })
@@ -243,12 +246,14 @@ mod tests {
         };
         let global = AccountAccess {
             account: "household".into(),
+            label: None,
             all_agents: true,
             agents: vec![],
             defaults: vec![],
         };
         let mut private = AccountAccess {
             account: "work".into(),
+            label: None,
             all_agents: false,
             agents: vec!["primary".into()],
             defaults: vec!["primary".into()],

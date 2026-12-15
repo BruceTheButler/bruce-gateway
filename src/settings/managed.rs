@@ -22,6 +22,62 @@ pub(super) async fn script(State(web): State<Web>, headers: HeaderMap) -> Respon
     .await
 }
 
+pub(super) async fn index_page(State(web): State<Web>, headers: HeaderMap) -> Response {
+    asset(
+        web,
+        headers,
+        "text/html; charset=utf-8",
+        include_str!("connections.html"),
+    )
+    .await
+}
+
+pub(super) async fn index_script(State(web): State<Web>, headers: HeaderMap) -> Response {
+    asset(
+        web,
+        headers,
+        "text/javascript; charset=utf-8",
+        include_str!("connections.js"),
+    )
+    .await
+}
+
+pub(super) async fn index(State(web): State<Web>, headers: HeaderMap) -> Response {
+    reply(
+        async {
+            let (config, claims) = web.authenticate(&headers).await?;
+            let db = web.app.db.lock().expect("db lock");
+            let mut connections = Vec::new();
+            if config.admins.contains(&claims.email) {
+                let mut seen = std::collections::BTreeSet::new();
+                let agents = crate::agents::configured_ids().map_err(|_| CONNECTION_UNAVAILABLE)?;
+                for agent in agents {
+                    for name in crate::mcp::managed_connections(&db, &agent) {
+                        let Some((endpoint, _)) =
+                            crate::mcp::managed_connection(&db, &name, &agent)
+                        else {
+                            continue;
+                        };
+                        if seen.insert((name.clone(), endpoint.clone())) {
+                            let accounts = crate::auth::account_access(&db, &name, &endpoint)
+                                .map_err(|_| DATABASE)?;
+                            connections
+                                .push(json!({"name":name,"agent":agent,"accounts":accounts}));
+                        }
+                    }
+                }
+            }
+            for connector in crate::authenticated_http::bearer_connections(&db) {
+                connections.push(
+                    json!({"name":connector.trim_start_matches("http:"),"personal":connector}),
+                );
+            }
+            Ok(Json(json!({"email":claims.email,"connections":connections})).into_response())
+        }
+        .await,
+    )
+}
+
 fn authorize(config: &Config, claims: &Claims) -> ResultWeb<()> {
     if !config.admins.contains(&claims.email) {
         return Err((StatusCode::FORBIDDEN, "account_admin_required"));
@@ -76,6 +132,31 @@ pub(super) struct Input {
     secret: Option<AccountSecret>,
 }
 
+fn validate_access(access: &mut AccountAccess) -> ResultWeb<()> {
+    let invalid = (StatusCode::BAD_REQUEST, "invalid_account");
+    let agents = crate::agents::configured_ids().map_err(|_| CONNECTION_UNAVAILABLE)?;
+    access.agents.sort_unstable();
+    access.agents.dedup();
+    access.defaults.sort_unstable();
+    access.defaults.dedup();
+    if (!access.account.is_empty() && !crate::auth::valid_account(&access.account))
+        || access.label.as_mut().is_some_and(|label| {
+            *label = label.trim().to_owned();
+            label.is_empty() || label.chars().count() > 80 || label.chars().any(char::is_control)
+        })
+        || access.agents.iter().any(|agent| !agents.contains(agent))
+        || access.defaults.iter().any(|agent| {
+            !agents.contains(agent) || (!access.all_agents && !access.agents.contains(agent))
+        })
+    {
+        return Err(invalid);
+    }
+    if access.all_agents {
+        access.agents.clear();
+    }
+    Ok(())
+}
+
 pub(super) async fn save(
     State(web): State<Web>,
     Path(connector): Path<String>,
@@ -92,26 +173,25 @@ pub(super) async fn save(
             }
             let invalid = (StatusCode::BAD_REQUEST, "invalid_account");
             let Json(mut input) = payload.map_err(|_| invalid)?;
-            let agents = crate::agents::configured_ids().map_err(|_| CONNECTION_UNAVAILABLE)?;
             let access = &mut input.access;
-            access.agents.sort_unstable();
-            access.agents.dedup();
-            access.defaults.sort_unstable();
-            access.defaults.dedup();
-            if !crate::auth::valid_account(&access.account)
-                || access.agents.iter().any(|agent| !agents.contains(agent))
-                || access.defaults.iter().any(|agent| {
-                    !agents.contains(agent)
-                        || (!access.all_agents && !access.agents.contains(agent))
-                })
-            {
-                return Err(invalid);
-            }
-            if access.all_agents {
-                access.agents.clear();
-            }
+            validate_access(access)?;
             let mut db = web.app.db.lock().expect("db lock");
             let (endpoint, kind) = target(&db, &connector, context)?;
+            let creating = access.account.is_empty();
+            if creating {
+                if access.label.is_none() || input.secret.is_none() {
+                    return Err(invalid);
+                }
+                access.account = db
+                    .query_row("SELECT lower(hex(randomblob(16)))", [], |row| row.get(0))
+                    .map_err(|_| DATABASE)?;
+            } else if !crate::auth::account_access(&db, &connector, &endpoint)
+                .map_err(|_| DATABASE)?
+                .iter()
+                .any(|account| account.account == access.account)
+            {
+                return Err((StatusCode::NOT_FOUND, "account_missing"));
+            }
             let valid = match (input.secret.as_ref(), kind) {
                 (Some(AccountSecret::Bearer { token }), "bearer") => {
                     !token.is_empty()
@@ -143,8 +223,63 @@ pub(super) async fn save(
                 crate::diagnostics::event("settings", "save_integration_account", "database_error");
                 DATABASE
             })?;
-            Ok(Json(json!({"connected":true})).into_response())
+            Ok(Json(json!({"connected":true,"account":access.account})).into_response())
         }
         .await,
     )
 }
+
+#[derive(Deserialize)]
+pub(super) struct DeleteInput {
+    account: String,
+}
+
+pub(super) async fn delete(
+    State(web): State<Web>,
+    Path(connector): Path<String>,
+    Query(context): Query<Context>,
+    headers: HeaderMap,
+    payload: Result<Json<DeleteInput>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    reply(
+        async {
+            let (config, claims) = web.authenticate(&headers).await?;
+            authorize(&config, &claims)?;
+            if headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) != Some(&config.origin) {
+                return Err((StatusCode::FORBIDDEN, "invalid_origin"));
+            }
+            let invalid = (StatusCode::BAD_REQUEST, "invalid_account");
+            let Json(input) = payload.map_err(|_| invalid)?;
+            if !crate::auth::valid_account(&input.account) {
+                return Err(invalid);
+            }
+            let db = web.app.db.lock().expect("db lock");
+            let (endpoint, _) = target(&db, &connector, context)?;
+            delete_account(&db, &connector, &endpoint, &input.account).map_err(|_| {
+                crate::diagnostics::event(
+                    "settings",
+                    "delete_integration_account",
+                    "database_error",
+                );
+                DATABASE
+            })?;
+            Ok(Json(json!({"deleted":true})).into_response())
+        }
+        .await,
+    )
+}
+
+fn delete_account(
+    db: &Connection,
+    connector: &str,
+    endpoint: &str,
+    account: &str,
+) -> rusqlite::Result<usize> {
+    db.execute(
+        "DELETE FROM integration_accounts WHERE provider=?1 AND endpoint=?2 AND account=?3",
+        [connector, endpoint, account],
+    )
+}
+
+mod credential_tool;
+pub use credential_tool::{call as credential_call, spec as credential_spec};
