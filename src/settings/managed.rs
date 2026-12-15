@@ -84,9 +84,10 @@ pub(super) struct Context {
 }
 
 pub(super) fn connections_for_settings(db: &Connection, agent: &str) -> Vec<String> {
-    let mut connections = crate::mcp::managed_connections(db, agent);
-    connections.extend(crate::authenticated_http::managed_connections(db, agent));
-    connections
+    crate::credential_services::for_agent(db, agent)
+        .unwrap_or_default()
+        .into_keys()
+        .collect()
 }
 
 pub(super) fn connection(
@@ -94,8 +95,8 @@ pub(super) fn connection(
     name: &str,
     agent: &str,
 ) -> Option<(String, &'static str)> {
-    crate::mcp::managed_connection(db, name, agent)
-        .or_else(|| crate::authenticated_http::managed_connection(db, name, agent))
+    let service = crate::credential_services::get(db, agent, name)?;
+    Some((service.endpoint, service.kind.name()))
 }
 
 fn target(db: &Connection, connector: &str, context: Context) -> ResultWeb<(String, &'static str)> {
@@ -291,7 +292,7 @@ fn delete_account(
     account: &str,
 ) -> rusqlite::Result<usize> {
     db.execute(
-        "DELETE FROM integration_accounts WHERE provider=?1 AND endpoint=?2 AND account=?3",
+        "DELETE FROM integration_accounts WHERE service=?1 AND endpoint=?2 AND account=?3",
         [connector, endpoint, account],
     )
 }

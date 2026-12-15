@@ -73,6 +73,7 @@ with tempfile.TemporaryDirectory() as tmp:
             with opener.open(base + "/metrics", timeout=2) as response:
                 assert response.headers.get_content_type() == "text/plain"
                 metrics = response.read().decode()
+                assert "bruce_gateway_credential_service_definitions 0" in metrics
             assert '# TYPE bruce_gateway_build_info gauge' in metrics
             assert any(line.startswith('bruce_gateway_build_info{version="')
                        and line.endswith('"} 1') for line in metrics.splitlines())
