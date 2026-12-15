@@ -1,3 +1,4 @@
+use crate::auth::AccountSecret;
 use cookie_store::CookieStore;
 use reqwest::{
     Client, Method, Url,
@@ -5,15 +6,7 @@ use reqwest::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{
-    collections::BTreeMap,
-    fs,
-    io::{BufReader, Read},
-    os::unix::fs::OpenOptionsExt,
-    path::Path,
-    sync::OnceLock,
-    time::Duration,
-};
+use std::{collections::BTreeMap, sync::OnceLock, time::Duration};
 
 const LIMIT: usize = 2_000_000;
 static SESSION: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -196,6 +189,56 @@ fn configured_connections(db: &rusqlite::Connection) -> Result<Connections, Fail
         .ok_or(("configuration", "invalid_settings"))
 }
 
+const ACCOUNT_PREFIX: &str = "http-account:";
+
+fn account_kind(connection: &Connection) -> Option<&'static str> {
+    match connection.authentication {
+        Authentication::Header { .. } => Some("header"),
+        Authentication::Cookies { .. } => Some("cookies"),
+        _ => None,
+    }
+}
+
+fn managed_connections_for_agent(db: &rusqlite::Connection, agent: &str) -> Connections {
+    db.query_row(
+        "SELECT value FROM agent_settings WHERE agent_id=?1 AND key='http_connections'",
+        [agent],
+        |row| row.get::<_, String>(0),
+    )
+    .ok()
+    .and_then(|raw| serde_json::from_str(&raw).ok())
+    .and_then(|value| parse(value).ok())
+    .unwrap_or_default()
+}
+
+pub fn managed_connection(
+    db: &rusqlite::Connection,
+    provider: &str,
+    agent: &str,
+) -> Option<(String, &'static str)> {
+    let name = provider.strip_prefix(ACCOUNT_PREFIX)?;
+    let connection = managed_connections_for_agent(db, agent).remove(name)?;
+    let kind = account_kind(&connection)?;
+    Some((connection.origin, kind))
+}
+
+pub fn managed_connections(db: &rusqlite::Connection, agent: &str) -> Vec<String> {
+    managed_connections_for_agent(db, agent)
+        .into_iter()
+        .filter(|(_, connection)| account_kind(connection).is_some())
+        .map(|(name, _)| format!("{ACCOUNT_PREFIX}{name}"))
+        .collect()
+}
+
+pub fn valid_cookie_seed(value: &str, endpoint: &str) -> bool {
+    let Some(url) = origin(endpoint) else {
+        return false;
+    };
+    value.len() <= 32 * 1024
+        && serde_json::from_str::<Vec<String>>(value).is_ok_and(|cookies| !cookies.is_empty())
+        && load_cookies(value, &url).is_ok()
+}
+
 pub fn bearer_connection(db: &rusqlite::Connection, name: &str) -> Option<String> {
     let connection = configured_connections(db).ok()?.remove(name)?;
     (matches!(connection.authentication, Authentication::LinkedBearer)
@@ -293,15 +336,16 @@ async fn execute(
     if !query.is_empty() {
         url.query_pairs_mut().extend_pairs(query);
     }
-    let secret = Path::new("/auth-secrets/http-accounts")
-        .join(agent)
-        .join(
-            connection
-                .origin
-                .strip_prefix("https://")
-                .expect("validated origin"),
-        )
-        .join(account);
+    let provider = format!("{ACCOUNT_PREFIX}{name}");
+    let credential = || {
+        let db = db.lock().expect("db lock");
+        if configured_connections(&db)?.get(&name) != Some(connection) {
+            return Err(("authorize", "connection_configuration_changed"));
+        }
+        crate::auth::account_secret(&db, &provider, &connection.origin, agent, account)
+            .map_err(|_| ("credential", "credential_lookup_failed"))?
+            .ok_or(("credential", "credential_unavailable"))
+    };
     let client = client()?;
     let method =
         Method::from_bytes(method.as_bytes()).map_err(|_| ("arguments", "invalid_method"))?;
@@ -353,7 +397,9 @@ async fn execute(
             send(request.bearer_auth(token), "request", None).await
         }
         Authentication::Header { name } => {
-            let key = read_secret(&secret)?;
+            let AccountSecret::Header { value: key } = credential()? else {
+                return Err(("credential", "invalid_header_credential"));
+            };
             let mut value = HeaderValue::from_str(key.trim())
                 .ok()
                 .filter(|v| !v.is_empty())
@@ -364,9 +410,36 @@ async fn execute(
         Authentication::Cookies { check } => {
             // Serialize cookie reads, renewal and persistence within this agent worker.
             let _session = SESSION.lock().await;
-            let mut jar = load_cookies(&secret, &endpoint(connection, "/"))?;
+            let previous = credential()?;
+            let AccountSecret::Cookies { value } = &previous else {
+                return Err(("credential", "invalid_cookie_store"));
+            };
+            let mut jar = load_cookies(value, &endpoint(connection, "/"))?;
+            let persist = |jar: &CookieStore| {
+                let updated = AccountSecret::Cookies {
+                    value: serialize_cookies(jar)?,
+                };
+                let mut db = db.lock().expect("db lock");
+                if configured_connections(&db)?.get(&name) != Some(connection) {
+                    return Err(("authorize", "connection_configuration_changed"));
+                }
+                if !crate::auth::replace_account_secret(
+                    &mut db,
+                    &provider,
+                    &connection.origin,
+                    agent,
+                    account,
+                    &previous,
+                    &updated,
+                )
+                .map_err(|_| ("credential", "cookie_store_write_failed"))?
+                {
+                    return Err(("credential", "cookie_store_changed"));
+                }
+                Ok(())
+            };
             if let Some(check) = check {
-                ensure_session(client, connection, check, &secret, &mut jar).await?;
+                ensure_session(client, connection, check, &mut jar, &persist).await?;
             }
             let result = send(
                 cookie_request(request, &jar, &url)?,
@@ -375,7 +448,7 @@ async fn execute(
             )
             .await?;
             if check.is_none() {
-                save_cookies(&secret, &jar)?;
+                persist(&jar)?;
             }
             Ok(result)
         }
@@ -406,52 +479,27 @@ fn client() -> Result<&'static Client, Failure> {
         .ok_or(("client", "client_initialization_failed"))
 }
 
-fn read_secret(path: &Path) -> Result<String, Failure> {
-    let mut value = String::new();
-    fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)
-        .and_then(|file| file.take((LIMIT + 1) as u64).read_to_string(&mut value))
-        .map_err(|_| ("credential", "credential_unavailable"))?;
-    if value.len() > LIMIT {
-        return Err(("credential", "credential_too_large"));
-    }
-    Ok(value)
-}
-
-fn load_cookies(path: &Path, origin: &Url) -> Result<CookieStore, Failure> {
-    let seed = read_secret(path)?;
+fn load_cookies(seed: &str, origin: &Url) -> Result<CookieStore, Failure> {
     let invalid = ("credential", "invalid_cookie_store");
-    if let Ok(cookies) = serde_json::from_str::<Vec<String>>(&seed) {
+    if let Ok(cookies) = serde_json::from_str::<Vec<String>>(seed) {
         let mut jar = CookieStore::default();
         for cookie in cookies {
             jar.parse(&cookie, origin).map_err(|_| invalid)?;
         }
         return Ok(jar);
     }
-    cookie_store::serde::json::load(BufReader::new(seed.as_bytes())).map_err(|_| invalid)
+    cookie_store::serde::json::load(seed.as_bytes()).map_err(|_| invalid)
 }
 
-fn save_cookies(path: &Path, jar: &CookieStore) -> Result<(), Failure> {
-    let temp = path.with_extension(format!("{}.tmp", std::process::id()));
+fn serialize_cookies(jar: &CookieStore) -> Result<String, Failure> {
+    let mut bytes = Vec::new();
     let error = ("credential", "cookie_store_write_failed");
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&temp)
+    cookie_store::serde::json::save_incl_expired_and_nonpersistent(jar, &mut bytes)
         .map_err(|_| error)?;
-    let result = (|| {
-        cookie_store::serde::json::save_incl_expired_and_nonpersistent(jar, &mut file)
-            .map_err(|_| error)?;
-        file.sync_all().map_err(|_| error)?;
-        fs::rename(&temp, path).map_err(|_| error)
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(temp);
+    if bytes.len() > LIMIT {
+        return Err(error);
     }
-    result
+    String::from_utf8(bytes).map_err(|_| error)
 }
 
 fn cookie_request(
@@ -480,8 +528,8 @@ async fn ensure_session(
     client: &Client,
     connection: &Connection,
     check: &SessionCheck,
-    secret: &Path,
     jar: &mut CookieStore,
+    persist: impl FnOnce(&CookieStore) -> Result<(), Failure>,
 ) -> Result<(), Failure> {
     let check_url = endpoint(connection, &check.path);
     if session_valid(client, &check_url, check, &mut jar.clone()).await? {
@@ -490,7 +538,7 @@ async fn ensure_session(
     let renew_url = endpoint(connection, &check.renew_path);
     let renew = cookie_request(client.get(renew_url.clone()), jar, &renew_url)?;
     send(renew, "renew", Some((jar, &renew_url))).await?;
-    save_cookies(secret, jar)?;
+    persist(jar)?;
     if !session_valid(client, &check_url, check, &mut jar.clone()).await? {
         return Err(("session_check", "session_unauthenticated"));
     }
@@ -644,22 +692,75 @@ mod tests {
 
     #[test]
     fn cookie_rotation_survives_reloading_and_respects_scope() {
-        let dir = std::env::temp_dir().join(format!("bruce-http-cookies-{}", std::process::id()));
-        fs::create_dir(&dir).unwrap();
-        let secret = dir.join("account");
         let shop = Url::parse("https://shop.example/").unwrap();
-        fs::write(
-            &secret,
+        let mut jar = load_cookies(
             r#"["access=initial; Secure; Path=/","refresh=original; Secure; Path=/auth"]"#,
+            &shop,
         )
         .unwrap();
-        let mut jar = load_cookies(&secret, &shop).unwrap();
         let heartbeat = shop.join("auth/heartbeat").unwrap();
         jar.parse("refresh=rotated; Secure; Path=/auth", &heartbeat)
             .unwrap();
-        save_cookies(&secret, &jar).unwrap();
-        let jar = load_cookies(&secret, &shop).unwrap();
-        fs::remove_dir_all(dir).unwrap();
+        let mut db = rusqlite::Connection::open_in_memory().unwrap();
+        crate::init(&db).unwrap();
+        let access = crate::auth::AccountAccess {
+            account: "household".into(),
+            label: None,
+            all_agents: false,
+            agents: vec!["family".into()],
+            defaults: vec![],
+        };
+        let provider = "http-account:shop";
+        let endpoint = "https://shop.example";
+        let previous = AccountSecret::Cookies {
+            value: r#"["refresh=original; Secure; Path=/auth"]"#.into(),
+        };
+        let updated = AccountSecret::Cookies {
+            value: serialize_cookies(&jar).unwrap(),
+        };
+        crate::auth::save_account(&mut db, provider, endpoint, &access, Some(&previous)).unwrap();
+        assert!(
+            !crate::auth::replace_account_secret(
+                &mut db,
+                provider,
+                endpoint,
+                "adrian",
+                "household",
+                &previous,
+                &updated
+            )
+            .unwrap()
+        );
+        assert!(
+            crate::auth::replace_account_secret(
+                &mut db,
+                provider,
+                endpoint,
+                "family",
+                "household",
+                &previous,
+                &updated
+            )
+            .unwrap()
+        );
+        assert!(
+            !crate::auth::replace_account_secret(
+                &mut db,
+                provider,
+                endpoint,
+                "family",
+                "household",
+                &previous,
+                &updated
+            )
+            .unwrap()
+        );
+        let Some(AccountSecret::Cookies { value }) =
+            crate::auth::account_secret(&db, provider, endpoint, "family", "household").unwrap()
+        else {
+            panic!("cookie account missing");
+        };
+        let jar = load_cookies(&value, &shop).unwrap();
         assert!(
             jar.get_request_values(&heartbeat)
                 .any(|pair| pair == ("refresh", "rotated"))

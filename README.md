@@ -334,22 +334,23 @@ For example, this setting grants one agent access to a status endpoint.
   "status-api": {
     "origin": "https://api.example.com",
     "routes": [{"method": "GET", "path": "/v1/status"}],
-    "accounts": {"example-agent": "status-reader"},
+    "accounts": {"example-agent": "saved-account-id"},
     "authentication": {"kind": "header", "name": "Authorization"}
   }
 }
 ```
 
-Provision the credential as a gateway-only file at
-`/auth-secrets/http-accounts/<agent-id>/<origin-host[:port]>/<account-name>`.
-The runtime identity and canonical origin are part of the credential path.
-Use gateway-owned directories and mode 0600 for each credential. Header
-authentication uses `{"kind":"header","name":"Authorization"}` or an
-`X-…` header name, with the complete header value as the file contents.
-Cookie authentication accepts a JSON array of Set-Cookie strings with their
-attributes. The worker saves cookie updates atomically in its cookie-store
-format. For checked sessions it treats the check as read-only and persists
-renewal updates.
+In Bruce Settings, open the HTTP connection's accounts page, save the
+credential and grant the appropriate agents access. Then map each agent
+to the account ID shown in Settings. The gateway looks up the account by
+connection name, origin and account ID, and checks the agent grant.
+
+Header authentication takes the complete value for `Authorization` or the
+configured `X-…` header. Cookie authentication takes a JSON array of
+Set-Cookie strings with their attributes. Cookie rotation updates the
+same managed account. For checked sessions the gateway treats checks as
+read-only and persists renewal updates. Existing file-backed connections
+need a credential provisioned through Settings.
 
 ### Use the gateway's GitHub sign-in for HTTP
 

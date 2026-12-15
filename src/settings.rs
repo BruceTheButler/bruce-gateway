@@ -599,7 +599,7 @@ pub fn connect_integration(db: &crate::Db, connector: Option<&str>) -> Value {
     let db = db.lock().expect("db lock");
     let agent = crate::agents::id();
     let mut available = crate::mcp::bearer_connections(&db);
-    available.extend(crate::mcp::managed_connections(&db, &agent));
+    available.extend(managed::connections_for_settings(&db, &agent));
     available.extend(crate::authenticated_http::bearer_connections(&db));
     available.sort_unstable();
     available.dedup();
@@ -610,12 +610,13 @@ pub fn connect_integration(db: &crate::Db, connector: Option<&str>) -> Value {
             .or_else(|| {
                 available.iter().find(|key| {
                     key.strip_prefix("http:")
+                        .or_else(|| key.strip_prefix("http-account:"))
                         .is_some_and(|registered| registered.eq_ignore_ascii_case(name))
                 })
             })
     });
     if let (Some(config), Some(name)) = (stored_config(&db), requested) {
-        if crate::mcp::managed_connection(&db, name, &agent).is_some() {
+        if managed::connection(&db, name, &agent).is_some() {
             let url = format!(
                 "{}/settings/accounts/{}?agent={}",
                 config.origin, name, agent

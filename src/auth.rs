@@ -82,11 +82,13 @@ pub fn token_for_sender(
     linked_bearer(db, connection, endpoint, &issuer, &team, sender)
 }
 
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(serde::Serialize, serde::Deserialize, PartialEq)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum AccountSecret {
     Bearer { token: String },
     Password { username: String, password: String },
+    Header { value: String },
+    Cookies { value: String },
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -234,6 +236,29 @@ pub fn account_secret(
                 rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(error)))
         },
     ).optional()
+}
+
+pub fn replace_account_secret(
+    db: &mut rusqlite::Connection,
+    provider: &str,
+    endpoint: &str,
+    agent: &str,
+    account: &str,
+    previous: &AccountSecret,
+    updated: &AccountSecret,
+) -> rusqlite::Result<bool> {
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    if account_secret(&tx, provider, endpoint, agent, account)?.as_ref() != Some(previous) {
+        return Ok(false);
+    }
+    let secret = serde_json::to_string(updated)
+        .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
+    tx.execute(
+        "UPDATE integration_accounts SET secret=?4 WHERE provider=?1 AND endpoint=?2 AND account=?3",
+        rusqlite::params![provider, endpoint, account, secret],
+    )?;
+    tx.commit()?;
+    Ok(true)
 }
 
 const GITHUB_DEVICE_PROVIDER: &str = "github-device";

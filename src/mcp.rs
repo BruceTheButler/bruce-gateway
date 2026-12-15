@@ -1214,6 +1214,12 @@ impl Connection {
                     .env(&setup.username_env, username)
                     .env(&setup.password_env, password);
             }
+            Some(
+                crate::auth::AccountSecret::Header { .. }
+                | crate::auth::AccountSecret::Cookies { .. },
+            ) => {
+                return Err(std::io::Error::other("Invalid MCP credential type"));
+            }
             None => {}
         }
         if server.github_oauth {
