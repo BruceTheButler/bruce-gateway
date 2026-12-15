@@ -144,8 +144,12 @@ pub fn runtime_services(db: &Connection, agent: &str) -> rusqlite::Result<Servic
         })
 }
 
+pub fn lookup(db: &Connection, agent: &str, name: &str) -> rusqlite::Result<Option<Service>> {
+    runtime_services(db, agent).map(|mut services| services.remove(name))
+}
+
 pub fn get(db: &Connection, agent: &str, name: &str) -> Option<Service> {
-    runtime_services(db, agent).ok()?.remove(name)
+    lookup(db, agent, name).ok().flatten()
 }
 
 #[cfg(test)]

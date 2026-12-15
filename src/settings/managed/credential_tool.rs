@@ -75,7 +75,9 @@ pub async fn call(
             admin(&db, sender)?;
             if input.action == "list" {
                 let mut connections = Vec::new();
-                for name in connections_for_settings(&db, &agent) {
+                for (name, service) in crate::credential_services::runtime_services(&db, &agent)
+                    .map_err(|_| DATABASE)?
+                {
                     if input
                         .connector
                         .as_ref()
@@ -83,11 +85,9 @@ pub async fn call(
                     {
                         continue;
                     }
-                    if let Some((endpoint, _)) = connection(&db, &name, &agent) {
-                        let accounts = crate::auth::account_access(&db, &name, &endpoint)
-                            .map_err(|_| DATABASE)?;
-                        connections.push(json!({"connector":name,"accounts":accounts}));
-                    }
+                    let accounts = crate::auth::account_access(&db, &name, &service.endpoint)
+                        .map_err(|_| DATABASE)?;
+                    connections.push(json!({"connector":name,"accounts":accounts}));
                 }
                 return Ok(json!({"agent":agent,"agents":agents,"connections":connections}));
             }
@@ -96,8 +96,7 @@ pub async fn call(
                 .account
                 .filter(|id| crate::auth::valid_account(id))
                 .ok_or(invalid)?;
-            let (endpoint, _) =
-                connection(&db, &connector, &agent).ok_or(CONNECTION_UNAVAILABLE)?;
+            let (endpoint, _) = connection(&db, &connector, &agent)?;
             let current = crate::auth::account_access(&db, &connector, &endpoint)
                 .map_err(|_| DATABASE)?
                 .into_iter()
@@ -136,8 +135,8 @@ pub async fn call(
         }
         let mut db = db.lock().expect("db lock");
         admin(&db, sender)?;
-        let target = connection(&db, &connector, &agent);
-        if target.as_ref().map(|(url, _)| url) != Some(&endpoint)
+        let (target, _) = connection(&db, &connector, &agent)?;
+        if target != endpoint
             || !crate::auth::account_access(&db, &connector, &endpoint)
                 .map_err(|_| DATABASE)?
                 .into_iter()
