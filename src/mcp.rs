@@ -35,7 +35,7 @@ pub struct Server {
     default_tool_policy: ToolPolicy,
     tool_policies: BTreeMap<String, ToolPolicy>,
     registration: Option<Value>,
-    editable_url: Option<String>,
+    stdio_url: Option<String>,
     github_oauth: bool,
     linked_token: bool,
     bearer: Option<BearerSetup>,
@@ -132,6 +132,7 @@ struct Options {
     enabled: Option<bool>,
     url: Option<String>,
     url_env: Option<String>,
+    url_arg: Option<String>,
     executable: Option<String>,
     args: Option<Vec<String>>,
     env: Option<BTreeMap<String, String>>,
@@ -153,6 +154,7 @@ pub fn settings_schema(_: &[String]) -> Value {
         "type":"object","additionalProperties":false,
         "properties":{
             "enabled":{"type":"boolean"},"url":{"type":"string"},
+            "url_arg":{"type":"string","description":"Stdio command-line flag followed by the registered URL"},
             "url_env":{"type":"string","description":"Stdio environment variable that receives the registered URL (default CONNECTOR_URL for managed auth)"},
             "executable":{"type":"string","description":"Filename of a trusted stdio executable installed in /opt/bruce-mcp"},
             "args":{"type":"array","items":{"type":"string"}},
@@ -199,10 +201,13 @@ fn configured_runtime(
     options: &Options,
     connector_dir: &str,
 ) -> Result<Server, &'static str> {
-    if options.url_env.is_some()
+    if options.url_env.is_some() && options.url_arg.is_some() {
+        return Err("choose_one_connector_url_destination");
+    }
+    if (options.url_env.is_some() || options.url_arg.is_some())
         && (RUNTIMES.contains(&name) || options.executable.is_none() || options.url.is_none())
     {
-        return Err("url_env_requires_stdio_url");
+        return Err("url_destination_requires_stdio_url");
     }
     if RUNTIMES.contains(&name) {
         if options.executable.is_some()
@@ -251,11 +256,11 @@ fn configured_runtime(
         .as_deref()
         .filter(|value| filename(value))
         .ok_or("invalid_connector_executable_filename")?;
-    let args = options.args.clone().unwrap_or_default();
+    let mut args = options.args.clone().unwrap_or_default();
     if args.iter().any(|arg| arg.contains('\0')) {
         return Err("invalid_connector_argument");
     }
-    let env = options.env.clone().unwrap_or_default();
+    let mut env = options.env.clone().unwrap_or_default();
     for (key, value) in &env {
         if key.is_empty()
             || key.contains(['=', '\0'])
@@ -277,8 +282,8 @@ fn configured_runtime(
             return Err("invalid_connector_environment");
         }
     }
-    if let Some(key) = &options.url_env {
-        if key.is_empty()
+    if let Some(key) = &options.url_env
+        && (key.is_empty()
             || !key
                 .bytes()
                 .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit() || byte == b'_')
@@ -295,10 +300,9 @@ fn configured_runtime(
             || options
                 .password_auth
                 .as_ref()
-                .is_some_and(|auth| &auth.username_env == key || &auth.password_env == key)
-        {
-            return Err("invalid_connector_url_env");
-        }
+                .is_some_and(|auth| &auth.username_env == key || &auth.password_env == key))
+    {
+        return Err("invalid_connector_url_env");
     }
     let mut secret_files = BTreeMap::new();
     for (key, basename) in options.secret_files.iter().flatten() {
@@ -315,16 +319,54 @@ fn configured_runtime(
         }
         secret_files.insert(key.clone(), format!("/run/bruce-mcp/{basename}"));
     }
+    let stdio_url = options
+        .url
+        .as_deref()
+        .map(endpoint)
+        .transpose()?
+        .map(String::from);
+    if let Some(url) = &stdio_url {
+        if let Some(flag) = &options.url_arg {
+            let valid_flag = flag
+                .strip_prefix("--")
+                .or_else(|| flag.strip_prefix('-'))
+                .is_some_and(|name| {
+                    !name.is_empty()
+                        && name.bytes().all(|byte| {
+                            byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_'
+                        })
+                });
+            if !valid_flag
+                || args.iter().any(|arg| {
+                    arg == flag
+                        || arg
+                            .strip_prefix(flag)
+                            .is_some_and(|suffix| suffix.starts_with('='))
+                })
+            {
+                return Err("invalid_connector_url_arg");
+            }
+            args.extend([flag.clone(), url.clone()]);
+        } else {
+            let key = options
+                .url_env
+                .as_deref()
+                .or_else(|| {
+                    (options.bearer.is_some() || options.password_auth.is_some())
+                        .then_some("CONNECTOR_URL")
+                })
+                .filter(|key| !secret_files.contains_key(*key))
+                .ok_or("this connector does not have an editable URL")?;
+            env.insert(key.into(), url.clone());
+        }
+    }
     Ok(Server {
         name: name.into(),
         command: format!("{connector_dir}/{executable}"),
         args,
         env,
         secret_files,
-        editable_url: options.url_env.clone().or_else(|| {
-            (options.bearer.is_some() || options.password_auth.is_some())
-                .then(|| "CONNECTOR_URL".into())
-        }),
+        stdio_url,
         password_auth: options.password_auth.clone(),
         bearer: options.bearer.clone(),
         credential_output: options.credential_output.clone(),
@@ -417,15 +459,6 @@ fn configured_servers(value: Value, connector_dir: &str) -> Result<Vec<Server>, 
                 .remove(&format!("{}_FILE", setup.token_env));
         }
         scope_credentials(&mut server)?;
-        if let Some(url) = options.url.filter(|_| server.remote_url.is_none()) {
-            let key = server
-                .editable_url
-                .as_ref()
-                .filter(|key| !server.secret_files.contains_key(*key))
-                .ok_or("this connector does not have an editable URL")?;
-            let parsed = endpoint(&url)?;
-            server.env.insert(key.clone(), parsed.into());
-        }
         server.registration = Some(value[&name].clone());
         if let Some(tools) = options.allow_tools {
             if options.default_tool_policy.is_some() || options.tool_policies.is_some() {
@@ -441,11 +474,7 @@ fn configured_servers(value: Value, connector_dir: &str) -> Result<Vec<Server>, 
             server.tool_policies = options.tool_policies.unwrap_or_default();
         }
         if options.enabled.unwrap_or(true) {
-            if server.password_auth.is_none()
-                && server
-                    .editable_url
-                    .as_ref()
-                    .is_some_and(|key| !server.env.contains_key(key))
+            if server.bearer.is_some() && server.remote_url.is_none() && server.stdio_url.is_none()
             {
                 return Err("provide the connector URL to register this connector");
             }
@@ -630,7 +659,7 @@ impl Server {
         if let Some(url) = &self.remote_url {
             return Some((url.to_string(), kind));
         }
-        let endpoint = self.editable_url.as_ref().and_then(|key| self.env.get(key));
+        let endpoint = self.stdio_url.as_ref();
         // A password connector with a fixed upstream has one scope per registration.
         match endpoint {
             Some(endpoint) => Some((endpoint.clone(), kind)),
@@ -718,16 +747,11 @@ impl Server {
     fn personal_token(&self, db: &crate::Db) -> Option<String> {
         let sender = self.slack_sender.as_deref()?;
         let db = db.lock().expect("db lock");
-        crate::auth::token_for_sender(
-            &db,
-            &self.name,
-            self.env.get(self.editable_url.as_ref()?)?,
-            sender,
-        )
-        .inspect_err(|_| {
-            crate::diagnostics::event(&self.name, "mcp_credential", "credential_lookup_failed")
-        })
-        .ok()?
+        crate::auth::token_for_sender(&db, &self.name, self.stdio_url.as_deref()?, sender)
+            .inspect_err(|_| {
+                crate::diagnostics::event(&self.name, "mcp_credential", "credential_lookup_failed")
+            })
+            .ok()?
     }
 
     fn registration_is_current(&self, db: &crate::Db) -> bool {
@@ -1434,8 +1458,24 @@ mod tests {
 
         registration["fixture"]["url_env"] = json!("FIXTURE_TOKEN");
         assert_eq!(
-            configured(registration).err(),
+            configured(registration.clone()).err(),
             Some("invalid_connector_url_env")
+        );
+        registration["fixture"]
+            .as_object_mut()
+            .unwrap()
+            .remove("url_env");
+        registration["fixture"]["url_arg"] = json!("--endpoint");
+        let servers = configured(registration.clone()).unwrap();
+        assert_eq!(servers[0].args, ["--endpoint", "https://example.com/"]);
+        assert_eq!(
+            servers[0].managed_target(),
+            Some(("https://example.com/".into(), "bearer"))
+        );
+        registration["fixture"]["args"] = json!(["--endpoint=https://other.example"]);
+        assert_eq!(
+            configured(registration).err(),
+            Some("invalid_connector_url_arg")
         );
     }
 
@@ -1676,7 +1716,7 @@ for line in sys.stdin:
             default_tool_policy: ToolPolicy::Reject,
             tool_policies: BTreeMap::from([("query_loki_logs".into(), ToolPolicy::Allow)]),
             registration: None,
-            editable_url: None,
+            stdio_url: None,
             github_oauth: false,
             linked_token: false,
             bearer: None,

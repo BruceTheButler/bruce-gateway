@@ -81,7 +81,9 @@ Use `env` for non-secret stdio environment variables, such as cache directories
 or logging settings. Use managed auth or credential files for secrets.
 For a stdio connector that expects its endpoint in a specific environment
 variable, set `url_env` to that variable name and supply the endpoint in
-`url`. The same URL scopes any managed credential. Stdio connectors with
+`url`. For a command-line flag, set `url_arg` (for example, `"--endpoint"`)
+instead. The gateway appends the flag and URL as separate arguments. The same
+URL scopes any managed credential. Stdio connectors with
 managed auth default to `CONNECTOR_URL`.
 
 Register a Streamable HTTP server with its `url` and no `executable`. Add
