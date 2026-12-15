@@ -8,6 +8,7 @@ pub(super) const ALL: &[super::Migration] = &[
     version_004,
     version_005,
     version_006,
+    version_007,
 ];
 
 fn version_001(db: &Connection) -> rusqlite::Result<()> {
@@ -49,6 +50,12 @@ fn version_005(db: &Connection) -> rusqlite::Result<()> {
 
 fn version_006(db: &Connection) -> rusqlite::Result<()> {
     db.execute_batch(include_str!("006-websocket-metrics.sql"))
+}
+
+fn version_007(db: &Connection) -> rusqlite::Result<()> {
+    db.execute_batch(
+        "CREATE TABLE codex_subagent_metrics (outcome TEXT PRIMARY KEY, count INTEGER NOT NULL)",
+    )
 }
 
 pub(super) fn legacy_schema(conn: &Connection) -> rusqlite::Result<()> {

@@ -37,6 +37,8 @@ def serve():
     assert not any(os.environ.get(key) for key in ("OPENAI_API_KEY", "CODEX_API_KEY")), (
         "fixture must not receive API credentials"
     )
+    assert any(sys.argv[i:i + 2] == ["--disable", "multi_agent"]
+               for i in range(len(sys.argv) - 1)), sys.argv
     worker = "features.image_generation=true" in sys.argv
     assert "skills.bundled.enabled=false" in sys.argv
     assert worker or "features.image_generation=false" in sys.argv
@@ -77,6 +79,7 @@ def serve():
         elif method == "thread/start":
             assert initialized
             guidance = params["developerInstructions"]
+            delegated = not worker and params["ephemeral"]
             if worker:
                 assert params["ephemeral"] is True and params["dynamicTools"] == [], params
             else:
@@ -86,7 +89,7 @@ def serve():
                 assert "not files, tool arguments, or other artifacts" in guidance, params
             thread_id = f"fixture-thread-{uuid.uuid4()}"
             threads[thread_id] = params
-            assert params["environments"] == [] and params["ephemeral"] is worker, params
+            assert params["environments"] == [] and params["ephemeral"] is (worker or delegated), params
             assert params["sandbox"] == "read-only" and params["approvalPolicy"] == "never", params
             reply(request, thread={"id": thread_id, "environments": []}, model=params["model"],
                   modelProvider="openai", approvalPolicy="never",
@@ -113,7 +116,7 @@ def serve():
             model = params.get("model") or thread.get("model")
             assert model in (DEFAULT_MODEL, NEXT_MODEL), (params, thread)
             prompt = "\n".join(item["text"] for item in params["input"] if item["type"] == "text")
-            if not worker:
+            if not thread.get("ephemeral", False):
                 with Path(os.environ["FIXTURE_CODEX_LOG"]).open("a") as log:
                     log.write(json.dumps({"model": model, "prompt": prompt,
                                           "instructions": thread["developerInstructions"],
@@ -239,7 +242,54 @@ def serve():
                 else:
                     assert result["ok"] and result["path"].startswith("/workspace/bruce-image-"), result
                     answer = "Image saved in workspace"
+            elif prompt == "Exercise project subagent":
+                args = {"task": "Review fixture diff", "workdir": "/workspace/fixture-review",
+                        "agent": "guidelines-reviewer", "scopes": ["src"]}
+                result = call("run_subagent", args)
+                assert result == {"ok": True, "answer": "Reviewed fixture."}, result
+                result = call("run_subagent", {"task": "Exercise inherited tools"})
+                assert result == {"ok": True, "answer": "Inherited tools worked."}, result
+                result = call("run_subagent", {"task": "Exercise narrowed delegation", "tools": ["run_subagent"]})
+                assert result == {"ok": True, "answer": "Nested access stayed narrow."}, result
+                result = call("run_subagent", dict(args, task="Attempt forbidden child tool"))
+                assert result == {"ok": False, "stage": "turn", "error": "tool_not_granted_or_repeated"}, result
+                answer = "Project reviewer and inherited tools worked."
+            elif prompt == "Review fixture diff":
+                for expected in ("Fixture repository instructions", "Fixture scoped instructions",
+                                 "Fixture reviewer instructions"):
+                    assert expected in thread["developerInstructions"], thread
+                assert set(tools) == {"read_workspace_file"}, tools
+                result = call("read_workspace_file", {"path": "AGENTS.md"})
+                assert result["ok"] and "Fixture repository instructions" in result["stdout"], result
+                answer = "Reviewed fixture."
+            elif prompt == "Exercise inherited tools":
+                assert {"sandbox_exec", "configuration", "run_subagent", "slack_api"} <= set(tools), tools
+                result = call("sandbox_exec", {"command": "fixture-child-sandbox"})
+                assert result["ok"] and result["stdout"] == "child ran in sandbox\n", result
+                result = call("configuration", {"action": "get", "key": "model"})
+                assert result["value"] == NEXT_MODEL, result
+                answer = "Inherited tools worked."
+            elif prompt == "Exercise narrowed delegation":
+                assert set(tools) == {"run_subagent"}, tools
+                result = call("run_subagent", {"task": "Do not start", "tools": ["sandbox_exec"]})
+                assert result == {"ok": False, "stage": "request", "error": "tool_not_granted"}, result
+                answer = "Nested access stayed narrow."
+            elif prompt == "Attempt forbidden child tool":
+                assert set(tools) == {"read_workspace_file"}, tools
+                message(id=987, method="item/tool/call",
+                        params={"threadId": thread_id, "turnId": turn_id, "callId": "forbidden",
+                                "tool": "sandbox_exec",
+                                "arguments": {"command": "fixture-child-must-not-execute"}})
+                assert json.loads(next(requests)).get("error"), "child tool request was not rejected"
+                continue
             elif TOOL_TURN in prompt:
+                for event, kind in (("item/started", "collabAgentToolCall"),
+                                    ("item/completed", "collabAgentToolCall"),
+                                    ("item/completed", "subAgentActivity"),
+                                    ("item/completed", "fixture-private-future-type")):
+                    message(method=event, params={"threadId": thread_id, "turnId": turn_id,
+                            "item": {"id": "fixture-notification", "type": kind,
+                                     "status": "failed", "detail": "fixture-private-item-detail"}})
                 schema = tools["sandbox_exec"]["inputSchema"]
                 assert set(schema["properties"]) == {"command", "workdir", "timeout_seconds"}, schema
                 assert schema["properties"]["command"]["type"] == "string", schema

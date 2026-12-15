@@ -59,6 +59,8 @@ the proxy if the listener is published.
   agents. Failed and unknown outbox rows reflect retained records. If the
   database query fails, `bruce_gateway_queue_metrics_up` drops to zero and the
   scrape omits the queue series while still serving other metrics.
+- `bruce_gateway_codex_subagent_runs_total` counts delegated Codex runs across
+  workers by outcome (`success`, `failure`, or `timeout`).
 - Standard Linux `process_*` metrics describe the primary gateway process.
 
 ## Runtime configuration
@@ -72,9 +74,20 @@ and applies it to future turns for all agents. An empty string clears it. If
 upgrading a deployment that used `BRUCE_CODEX_ADDITIONAL_INSTRUCTIONS`, propose
 that text through the configuration tool and remove the environment variable.
 
-For deployments that supply instructions outside the workspace,
-`BRUCE_CODEX_INSTRUCTIONS_FILE` can override the workspace file for the primary
-agent, and `instructions_file` can do the same for an additional agent.
+The gateway loads each agent's instructions from `AGENTS.md` at the root of
+its own sandbox workspace. Remove any legacy `instructions_file` entry from
+additional agent configuration before upgrading.
+
+Use `run_subagent` to delegate work to a separate Codex thread. The child
+inherits the parent's gateway tool catalogue, requester, and approval rules.
+Pass a `tools` list to narrow access, or an empty list for a tool-free task.
+Nested delegation stays within the caller's permissions and supports up to
+four levels. Shell commands run through the gateway's existing sandbox tool.
+
+Project and scoped `AGENTS.md` files and the selected
+`.codex/agents/<name>.toml` are loaded through the sandbox. A project agent with
+`sandbox_mode = "read-only"` gets only `read_workspace_file` if its parent has
+granted it. Results return to the calling agent.
 
 Slack members authorised to use an agent share access to its workspace,
 registered tools, and settings. Any authorised member can propose and approve
