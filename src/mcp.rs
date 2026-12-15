@@ -161,7 +161,7 @@ pub fn settings_schema(_: &[String]) -> Value {
             "password_auth":{"type":"object","additionalProperties":false,"required":["username_env","password_env"],
                 "properties":{"username_env":{"type":"string"},"password_env":{"type":"string"}}},
             "linked_token":{"type":"boolean","description":"Use the requesting Slack user’s saved bearer credential"},
-            "timeout_seconds":{"type":"integer","minimum":1,"maximum":300,"description":"Tool call timeout in seconds (default 60)"},
+            "timeout_seconds":{"type":"integer","minimum":1,"description":"Tool call timeout in seconds (default 60)"},
             "stateful":{"type":"boolean","description":"Reuse the tool-call connection within a turn"},
             "allow_tools":{"type":"array","items":{"type":"string"},"description":"Legacy shorthand for default reject and explicit allow entries. Use by itself."},
             "default_tool_policy":policy,
@@ -271,10 +271,7 @@ fn configured_servers(value: Value, connector_dir: &str) -> Result<Vec<Server>, 
             return Err("invalid_mcp_runtime_name");
         }
         let mut server = configured_runtime(&name, &options, connector_dir)?;
-        if options
-            .timeout_seconds
-            .is_some_and(|seconds| !(1..=300).contains(&seconds))
-        {
+        if options.timeout_seconds == Some(0) {
             return Err("invalid_connector_timeout");
         }
         server.timeout_seconds = options.timeout_seconds;
@@ -1203,7 +1200,7 @@ mod tests {
             "fixture": {
                 "executable": "fixture",
                 "password_auth": {"username_env": "FIXTURE_EMAIL", "password_env": "FIXTURE_PASSWORD"},
-                "timeout_seconds": 240
+                "timeout_seconds": 86_400
             },
             "github": {"allow_tools": ["get_me"]}
         }))
@@ -1214,7 +1211,7 @@ mod tests {
             servers[0].managed_target(),
             Some((String::new(), "password"))
         );
-        assert_eq!(servers[0].timeout_seconds, Some(240));
+        assert_eq!(servers[0].timeout_seconds, Some(86_400));
         assert_eq!(servers[1].name, "github");
         assert_eq!(servers[1].tool_policy("get_me"), ToolPolicy::Allow);
         assert!(
