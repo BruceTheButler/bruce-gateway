@@ -500,7 +500,13 @@ async fn style(State(web): State<Web>, headers: HeaderMap) -> Response {
 
 async fn icon(State(web): State<Web>, headers: HeaderMap, Path(name): Path<String>) -> Response {
     if name == "akubra.svg" {
-        return asset(web, headers, "image/svg+xml", include_str!("settings/icons/akubra.svg")).await;
+        return asset(
+            web,
+            headers,
+            "image/svg+xml",
+            include_str!("settings/icons/akubra.svg"),
+        )
+        .await;
     }
     let body = match name.as_str() {
         "overview.webp" => include_bytes!("settings/icons/overview.webp").as_slice(),
