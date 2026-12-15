@@ -69,15 +69,76 @@ button.secondary, button.danger { background: #fff; border: 1px solid currentCol
 button.danger { color: #8a352c; }
 
 .settings-icon {
+  --icon-ink: #245847;
+  --icon-accent: #ac682e;
+  --icon-paper: #eff2e7;
+  position: relative;
   display: grid;
   place-items: center;
-  width: 2.75rem;
-  height: 2.75rem;
+  width: 3rem;
+  height: 3rem;
   margin-bottom: .85rem;
-  border-radius: .8rem;
-  background: #e2ece2;
-  color: var(--green);
-  font: 1.65rem/1 system-ui, sans-serif;
+  border: 1px solid #d3ded0;
+  border-radius: 1rem .75rem 1rem .75rem;
+  background: var(--icon-paper);
+  color: var(--icon-ink);
+}
+.settings-icon > span {
+  position: relative;
+  display: block;
+  width: 1.625rem;
+  height: 1.625rem;
+}
+.settings-icon > span::before, .settings-icon > span::after {
+  position: absolute;
+  content: "";
+  display: block;
+}
+.settings-icon--overview > span {
+  background: repeating-linear-gradient(
+    to bottom, currentColor 0 2px, transparent 2px 9px
+  ) center / 1.5rem 1.25rem no-repeat;
+}
+.settings-icon--overview > span::before {
+  top: .1rem;
+  left: .38rem;
+  width: .44rem;
+  height: .44rem;
+  border-radius: 50%;
+  background: var(--icon-accent);
+  box-shadow: .63rem .56rem var(--icon-accent), -.12rem 1.12rem var(--icon-accent);
+}
+.settings-icon--credentials > span { transform: rotate(-38deg); }
+.settings-icon--credentials > span::before {
+  top: .42rem;
+  left: .03rem;
+  width: .78rem;
+  height: .78rem;
+  border: 2px solid currentColor;
+  border-radius: 50%;
+  background: radial-gradient(circle, var(--icon-accent) 0 1.25px, transparent 1.5px);
+}
+.settings-icon--credentials > span::after {
+  top: .76rem;
+  left: .75rem;
+  width: .85rem;
+  height: .45rem;
+  border-top: 2px solid currentColor;
+  border-right: 2px solid currentColor;
+  background: linear-gradient(currentColor, currentColor) .38rem top / 2px .24rem no-repeat;
+}
+.settings-icon--identities > span { transform: rotate(-40deg); }
+.settings-icon--identities > span::before, .settings-icon--identities > span::after {
+  top: .45rem;
+  width: .96rem;
+  height: .72rem;
+  border: 2px solid currentColor;
+  border-radius: .45rem .35rem .45rem .35rem;
+}
+.settings-icon--identities > span::before { left: .02rem; }
+.settings-icon--identities > span::after {
+  right: .02rem;
+  border-color: var(--icon-accent);
 }
 .settings-grid {
   display: grid;

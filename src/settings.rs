@@ -891,7 +891,7 @@ mod tests {
                 .await
                 .unwrap();
             let html = std::str::from_utf8(&body).unwrap();
-            assert!(html.contains("class=\"settings-icon\""));
+            assert!(html.contains("class=\"settings-icon settings-icon--"));
             for text in expected {
                 assert!(html.contains(text), "Missing {text}");
             }
