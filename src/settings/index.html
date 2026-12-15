@@ -3,38 +3,33 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Identity links · Bruce Settings</title>
+<title>Bruce Settings</title>
 <link rel="stylesheet" href="/settings/settings.css">
-<script src="/settings/settings.js" defer></script>
 </head>
 <body>
-<header><div class="shell masthead">
-  <a href="/settings">Bruce <span>Settings</span></a>
-  <span id="account"></span>
-</div><nav class="shell settings-nav" aria-label="Settings"><a href="/settings/connections">Connections</a><a href="/settings/identities" aria-current="page">Identity links</a></nav></header>
+<header>
+  <div class="shell masthead"><a href="/settings">Bruce <span>Settings</span></a></div>
+  <nav class="shell settings-nav" aria-label="Settings">
+    <a href="/settings" aria-current="page">Overview</a>
+    <a href="/settings/connections">Integration credentials</a>
+    <a href="/settings/identities">Identity links</a>
+  </nav>
+</header>
 <main class="shell">
-  <h1>Identity links</h1>
-  <p class="intro">Connect a Google account and a Slack account to the same person in Bruce.</p>
-  <p id="notice" role="status" aria-live="polite">Loading identity links…</p>
-  <section id="create" class="card" hidden>
-    <h2>Link accounts</h2>
-    <p class="hint">Search for an account or enter its exact email or username to set up a pending link.</p>
-    <form id="link-form">
-      <div class="fields">
-        <label>Google email <input id="google" type="email" list="google-users" placeholder="name@example.com" required maxlength="254" autocomplete="off"></label>
-        <datalist id="google-users"></datalist>
-        <label>Slack username <input id="slack" type="text" list="slack-users" placeholder="Search by name or enter @username" required maxlength="81" autocomplete="off"></label>
-        <datalist id="slack-users"></datalist>
-      </div>
-      <p id="directory" class="hint" hidden></p>
-      <button type="submit">Save identity link</button>
-    </form>
-  </section>
-  <section id="saved" hidden>
-    <h2>Saved links</h2>
-    <ul id="links"></ul>
-    <p id="empty" class="hint" hidden>No identity links yet.</p>
-  </section>
+  <span class="settings-icon" aria-hidden="true">⚙</span>
+  <h1>Settings</h1>
+  <div class="settings-grid">
+    <a class="card settings-tile" href="/settings/connections">
+      <span class="settings-icon" aria-hidden="true">🔑</span>
+      <h2>Integration credentials</h2>
+      <p>Manage saved tokens, passwords and agent access.</p>
+    </a>
+    <a class="card settings-tile" href="/settings/identities">
+      <span class="settings-icon" aria-hidden="true">🔗</span>
+      <h2>Identity links</h2>
+      <p>Link Google and Slack accounts to the same person.</p>
+    </a>
+  </div>
 </main>
 </body>
 </html>

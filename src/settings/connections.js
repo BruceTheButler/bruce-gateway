@@ -9,7 +9,7 @@ function link(label, href) {
 
 async function load() {
   const response = await fetch('/settings/api/connections');
-  if (!response.ok) throw new Error('Could not load connections. Reload the page to try again.');
+  if (!response.ok) throw new Error('Could not load integration credentials. Reload the page to try again.');
   const data = await response.json();
   document.getElementById('account').textContent = data.email;
   data.connections.sort((a, b) => a.name.localeCompare(b.name));
@@ -48,7 +48,7 @@ async function load() {
     document.getElementById('connections').append(card);
   }
   notice.hidden = data.connections.length > 0;
-  notice.textContent = 'No connections available.';
+  notice.textContent = 'No integrations with credentials available.';
 }
 
 load().catch(error => { notice.textContent = error.message; });

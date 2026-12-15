@@ -157,12 +157,12 @@ impl Web {
 
     pub async fn serve(self, listener: tokio::net::TcpListener) -> std::io::Result<()> {
         let router = Router::new()
-            .route("/", get(managed::index_page))
-            .route("/settings", get(managed::index_page))
+            .route("/", get(home_page))
+            .route("/settings", get(home_page))
             .route("/settings/connections", get(managed::index_page))
             .route("/settings/connections.js", get(managed::index_script))
             .route("/settings/api/connections", get(managed::index))
-            .route("/settings/identities", get(page))
+            .route("/settings/identities", get(identity_page))
             .route("/settings/settings.js", get(script))
             .route("/settings/settings.css", get(style))
             .route("/settings/connections/{connector}", get(connection_page))
@@ -444,12 +444,22 @@ async fn asset(web: Web, headers: HeaderMap, kind: &'static str, body: &'static 
     )
 }
 
-async fn page(State(web): State<Web>, headers: HeaderMap) -> Response {
+async fn home_page(State(web): State<Web>, headers: HeaderMap) -> Response {
     asset(
         web,
         headers,
         "text/html; charset=utf-8",
         include_str!("settings/index.html"),
+    )
+    .await
+}
+
+async fn identity_page(State(web): State<Web>, headers: HeaderMap) -> Response {
+    asset(
+        web,
+        headers,
+        "text/html; charset=utf-8",
+        include_str!("settings/identities.html"),
     )
     .await
 }
@@ -844,7 +854,7 @@ mod tests {
             "cf-access-authenticated-user-email",
             "owner@example.com".parse().unwrap(),
         );
-        let response = page(State(web.clone()), headers.clone()).await;
+        let response = home_page(State(web.clone()), headers.clone()).await;
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
         assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
         // Public test key and assertion. The signing key was discarded.
@@ -858,10 +868,34 @@ mod tests {
         });
         let assertion = "eyJhbGciOiJSUzI1NiIsImtpZCI6ImZpeHR1cmUifQ.eyJpc3MiOiJodHRwczovL2V4YW1wbGUuY2xvdWRmbGFyZWFjY2Vzcy5jb20iLCJzdWIiOiJmaXh0dXJlLXVzZXIiLCJlbWFpbCI6Im93bmVyQGV4YW1wbGUuY29tIiwiYXVkIjpbImFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWEiXSwiZXhwIjo0MTAyNDQ0ODAwLCJuYmYiOjEsInR5cGUiOiJhcHAifQ.WvZAPiW6UFWNNaRRTxNLCPorPLIjIvWdfJY-DjByu61tBlS_XQEzH16p-HYrgDp1TRm-hTtoS2xLM4UKqzjvHiI0AosssKyAFKzBV8LT84qmC9hiNlPZDw1s2Ktujjr_vO0mLBRVrUY3KYFPANXF-wqF_ANcPv13vF-nfKZVKdo8WKcvduonSOq2btYjc4Bd5eYhy31aw6D2xH_Q7uoZllYQtrYtecJuTuPYpVlnZOZ5aiqi4F0apNM-6EqelSw-am1mncKuHWUxsX6bwZEzIqGAbelFOUtjy9X5JiyDAgRxGBSiQ9EqI7L6YlelXbYIZl0AL1qbQy24UHQ_MRmxgw";
         headers.insert("cf-access-jwt-assertion", assertion.parse().unwrap());
-        assert_eq!(
-            page(State(web.clone()), headers.clone()).await.status(),
-            StatusCode::OK
-        );
+        for (response, expected) in [
+            (
+                home_page(State(web.clone()), headers.clone()).await,
+                &[
+                    "<h1>Settings</h1>",
+                    "href=\"/settings/connections\"",
+                    "href=\"/settings/identities\"",
+                ][..],
+            ),
+            (
+                identity_page(State(web.clone()), headers.clone()).await,
+                &["<h1>Identity links</h1>", "id=\"link-form\""][..],
+            ),
+            (
+                managed::index_page(State(web.clone()), headers.clone()).await,
+                &["<h1>Integration credentials</h1>", "id=\"connections\""][..],
+            ),
+        ] {
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = axum::body::to_bytes(response.into_body(), 16384)
+                .await
+                .unwrap();
+            let html = std::str::from_utf8(&body).unwrap();
+            assert!(html.contains("class=\"settings-icon\""));
+            for text in expected {
+                assert!(html.contains(text), "Missing {text}");
+            }
+        }
         let endpoint = "http://127.0.0.1:1/fixture";
         {
             let db = web.app.db.lock().unwrap();
@@ -1077,7 +1111,7 @@ mod tests {
         let tampered = assertion.rsplit_once('.').unwrap().0.to_owned() + ".AAAA";
         headers.insert("cf-access-jwt-assertion", tampered.parse().unwrap());
         assert_eq!(
-            page(State(web), headers).await.status(),
+            identity_page(State(web), headers).await.status(),
             StatusCode::UNAUTHORIZED
         );
     }
