@@ -2,16 +2,20 @@
 
 Apply these guidelines when designing, implementing, or reviewing Bruce changes.
 
-## Keep code and controls simple
+## Put simplicity first
 
-Choose the simplest design that meets the requirement. Prefer clear access rules that users can understand and operators can verify. Avoid fine-grained permissions, special cases, and extra approval steps unless a concrete requirement calls for them. Keep the code direct and easy to maintain.
+Simplicity is the highest design priority. Choose the simplest design that
+meets the user's goal and binding requirements. Prefer direct code, clear
+access rules, and fewer settings and workflows.
 
-When a user gives a clear instruction, implement the simplest design that
-satisfies it. Do not add unrequested settings, gates, approvals, or other
-requirements. If you believe an additional complication is necessary, explain
-the specific constraint and obtain the user's confirmation before adding it.
-Follow existing binding requirements and continue any work that can proceed
-without the decision.
+If dropping or changing an existing detail would materially simplify the
+design, recommend the simpler option, explain what would change, and ask the
+user if that trade-off is acceptable. Ask whether the detail matters before
+adding complexity to preserve it. Keep working on parts that do not depend on
+the answer.
+
+Implement clear instructions directly. Add settings, special cases, approval
+steps, or other requirements only when a concrete need justifies them.
 
 ## Build reusable integration components
 

@@ -3,7 +3,9 @@
 ## Bruce 2.0 design guidelines
 
 Follow the [Bruce 2.0 design guidelines](docs/design-guidelines.md) for every
-design, implementation, and review. Keep code and access controls simple.
+design, implementation, and review. Simplicity is the highest design priority.
+When preserving an existing detail would complicate a change, recommend the
+simpler option, explain the trade-off, and ask whether the detail matters.
 Reuse integration mechanisms so new integrations can plug in through
 configuration wherever practical. Use the configuration database for application
 settings, with only minimal bootstrap inputs outside it. Make the agent capable
