@@ -68,17 +68,7 @@ li div span { color: var(--muted); }
 button.secondary, button.danger { background: #fff; border: 1px solid currentColor; color: var(--green); }
 button.danger { color: #8a352c; }
 
-.settings-icon {
-  display: block;
-  width: 4.25rem;
-  height: 4.25rem;
-  margin-bottom: .85rem;
-  border-radius: 1rem;
-  background: #e6eee6;
-}
-.settings-icon--credentials { background: #f5ead8; }
-.settings-icon--identities { background: #e7edf2; }
-
+.settings-icon { display: block; margin-bottom: .85rem; }
 .settings-grid {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(min(100%, 16rem), 1fr));

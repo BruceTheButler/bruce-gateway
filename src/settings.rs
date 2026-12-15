@@ -138,7 +138,7 @@ fn reply(result: ResultWeb<Response>) -> Response {
     headers.insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
     headers.insert(header::X_CONTENT_TYPE_OPTIONS, "nosniff".parse().unwrap());
     headers.insert(header::CONTENT_SECURITY_POLICY,
-        "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'".parse().unwrap());
+        "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'".parse().unwrap());
     response
 }
 
@@ -165,6 +165,7 @@ impl Web {
             .route("/settings/identities", get(identity_page))
             .route("/settings/settings.js", get(script))
             .route("/settings/settings.css", get(style))
+            .route("/settings/icons/{name}", get(icon))
             .route("/settings/connections/{connector}", get(connection_page))
             .route("/settings/accounts/{connector}", get(managed::page))
             .route("/settings/accounts.js", get(managed::script))
@@ -480,6 +481,16 @@ async fn style(State(web): State<Web>, headers: HeaderMap) -> Response {
         include_str!("settings/settings.css"),
     )
     .await
+}
+
+async fn icon(State(web): State<Web>, headers: HeaderMap, Path(name): Path<String>) -> Response {
+    let body = match name.as_str() {
+        "overview.svg" => include_str!("settings/icons/overview.svg"),
+        "credentials.svg" => include_str!("settings/icons/credentials.svg"),
+        "identities.svg" => include_str!("settings/icons/identities.svg"),
+        _ => return StatusCode::NOT_FOUND.into_response(),
+    };
+    asset(web, headers, "image/svg+xml", body).await
 }
 
 async fn list(State(web): State<Web>, headers: HeaderMap) -> Response {
@@ -891,10 +902,19 @@ mod tests {
                 .await
                 .unwrap();
             let html = std::str::from_utf8(&body).unwrap();
-            assert!(html.contains("class=\"settings-icon settings-icon--"));
+            assert!(html.contains("<img class=\"settings-icon\" src=\"/settings/icons/"));
             for text in expected {
                 assert!(html.contains(text), "Missing {text}");
             }
+        }
+        for name in ["overview.svg", "credentials.svg", "identities.svg"] {
+            let response = icon(State(web.clone()), headers.clone(), Path(name.into())).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.headers()[header::CONTENT_TYPE], "image/svg+xml");
+            let body = axum::body::to_bytes(response.into_body(), 4096)
+                .await
+                .unwrap();
+            assert!(body.starts_with(b"<svg "));
         }
         let endpoint = "http://127.0.0.1:1/fixture";
         {
