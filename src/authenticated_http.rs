@@ -21,7 +21,6 @@ struct Connection {
     origin: String,
     routes: Vec<Route>,
     account: Option<String>,
-    accounts: Option<BTreeMap<String, String>>,
     authentication: Authentication,
     websocket: Option<websocket::Config>,
 }
@@ -131,11 +130,9 @@ fn parse(value: Value) -> Result<Connections, &'static str> {
         if !identifier(name)
             || origin(&connection.origin).is_none()
             || (connection.routes.is_empty() && connection.websocket.is_none())
-            || match (&connection.account, &connection.accounts) {
-                (Some(account), None) => !identifier(account) || account_kind(connection).is_none(),
-                (None, Some(accounts)) => accounts
-                    .iter()
-                    .any(|(agent, account)| !identifier(agent) || !identifier(account)),
+            || match (account_kind(connection), &connection.account) {
+                (Some(_), Some(account)) => !identifier(account),
+                (None, None) => false,
                 _ => true,
             }
             || connection.routes.iter().any(|r| {
@@ -190,7 +187,6 @@ pub fn encode(value: Value, _: &[String]) -> Result<String, &'static str> {
 pub fn schema(_: &[String]) -> Value {
     json!({"type":"object","additionalProperties":{"type":"object","additionalProperties":false,
         "required":["origin","routes","authentication"],
-        "oneOf":[{"required":["account"]},{"required":["accounts"]}],
         "properties":{
             "origin":{"type":"string","description":"Canonical HTTPS origin, without a trailing slash"},
             "routes":{"type":"array","items":{"type":"object","required":["method","path"],"properties":{
@@ -198,7 +194,6 @@ pub fn schema(_: &[String]) -> Value {
                 "path":{"type":"string","description":"Exact path, /* for one nonempty segment, /** for a subtree, or /{id} for one numeric segment"}
             },"additionalProperties":false}},
             "account":{"type":"string","description":"Managed credential account ID. Credential grants control agent access."},
-            "accounts":{"type":"object","description":"Runtime agent IDs mapped to credential names or the expected GitHub login (lowercase)","additionalProperties":{"type":"string"}},
             "websocket":websocket::config_schema(),
             "authentication":{"oneOf":[
                 {"type":"object","required":["kind","name"],"properties":{"kind":{"const":"header"},"name":{"type":"string"}},"additionalProperties":false},
@@ -243,11 +238,7 @@ fn account_for_agent<'a>(
             })
             .then_some(account));
     }
-    Ok(connection
-        .accounts
-        .as_ref()
-        .and_then(|accounts| accounts.get(agent))
-        .map(String::as_str))
+    Ok(Some(""))
 }
 
 fn account_kind(connection: &Connection) -> Option<&'static str> {
@@ -301,26 +292,14 @@ pub fn valid_cookie_seed(value: &str, endpoint: &str) -> bool {
 
 pub fn bearer_connection(db: &rusqlite::Connection, name: &str) -> Option<String> {
     let connection = configured_connections(db).ok()?.remove(name)?;
-    (matches!(connection.authentication, Authentication::LinkedBearer)
-        && connection
-            .accounts
-            .as_ref()
-            .is_some_and(|accounts| accounts.contains_key(&crate::agents::id())))
-    .then_some(connection.origin)
+    matches!(connection.authentication, Authentication::LinkedBearer).then_some(connection.origin)
 }
 
 pub fn bearer_connections(db: &rusqlite::Connection) -> Vec<String> {
-    let agent = crate::agents::id();
     configured_connections(db)
         .unwrap_or_default()
         .into_iter()
-        .filter(|(_, connection)| {
-            matches!(connection.authentication, Authentication::LinkedBearer)
-                && connection
-                    .accounts
-                    .as_ref()
-                    .is_some_and(|accounts| accounts.contains_key(&agent))
-        })
+        .filter(|(_, connection)| matches!(connection.authentication, Authentication::LinkedBearer))
         .map(|(name, _)| format!("http:{name}"))
         .collect()
 }
@@ -473,14 +452,14 @@ async fn execute(
     }
     match &connection.authentication {
         Authentication::GitHubOAuth => {
-            let Some(token) = crate::auth::github_token(db, Some(account)) else {
+            let Some(token) = crate::auth::github_token(db, None) else {
                 crate::diagnostics::event(
                     "authenticated_http",
                     "credential",
-                    "github_sign_in_required_or_account_mismatch",
+                    "github_sign_in_required",
                 );
                 return Ok(json!({
-                    "error": "The configured GitHub account is unavailable. Use the existing GitHub sign-in for the expected account.",
+                    "error": "GitHub sign-in is unavailable. Use the existing GitHub sign-in flow.",
                     "stage": "credential"
                 }));
             };
@@ -732,13 +711,13 @@ mod tests {
             "shop": {
                 "origin": "https://shop.example",
                 "routes": [{"method":"GET","path":"/products/{id}"}],
-                "accounts": {"adrian":"personal","family":"household"},
+                "account": "household",
                 "authentication": {"kind":"cookies"}
             },
             "catalog": {
                 "origin": "https://catalog.example",
                 "routes": [{"method":"GET","path":"/products"}],
-                "accounts": {"adrian":"reader"},
+                "account": "reader",
                 "authentication": {"kind":"header","name":"Authorization"}
             }
         })
@@ -778,11 +757,25 @@ mod tests {
 
     #[tokio::test]
     async fn discovery_and_requests_enforce_runtime_agent_bindings() {
-        let db = rusqlite::Connection::open_in_memory().unwrap();
+        let mut db = rusqlite::Connection::open_in_memory().unwrap();
         crate::init(&db).unwrap();
         db.execute(
             "INSERT INTO agent_settings VALUES (gateway_agent(),'http_connections', ?1)",
             [fixtures().to_string()],
+        )
+        .unwrap();
+        crate::auth::save_account(
+            &mut db,
+            "http-account:shop",
+            "https://shop.example",
+            &crate::auth::AccountAccess {
+                account: "household".into(),
+                label: None,
+                all_agents: false,
+                agents: vec!["family".into()],
+                defaults: vec![],
+            },
+            Some(&AccountSecret::Cookies { value: "[]".into() }),
         )
         .unwrap();
         let db = Arc::new(Mutex::new(db));
@@ -825,6 +818,7 @@ mod tests {
     fn github_oauth_is_restricted_to_the_github_api_origin() {
         let mut config = fixtures();
         config["catalog"]["authentication"] = json!({"kind":"github_oauth"});
+        config["catalog"].as_object_mut().unwrap().remove("account");
         assert!(parse(config.clone()).is_err());
         config["catalog"]["origin"] = json!("https://api.github.com");
         assert!(parse(config.clone()).is_ok());
@@ -923,7 +917,7 @@ mod tests {
         let mut db = rusqlite::Connection::open_in_memory().unwrap();
         crate::init(&db).unwrap();
         let mut config = fixtures();
-        config["catalog"]["account"] = json!("reader");
+        config["catalog"]["accounts"] = json!({"family":"reader"});
         assert!(parse(config.clone()).is_err());
         config["catalog"]
             .as_object_mut()
@@ -994,7 +988,7 @@ mod tests {
         let request = json!({"action":"request","connection":"catalog","websocket":{"action":"connect","duration_ms":0}});
         assert_eq!(
             execute(&db, "adrian", Some("U1"), ("C1", "1"), &request).await,
-            Err(("credential", "credential_unavailable"))
+            Err(("authorize", "connection_unavailable"))
         );
         db.lock().unwrap().execute(
             "INSERT INTO integration_account_grants VALUES ('http-account:catalog','https://catalog.example','reader','adrian')",

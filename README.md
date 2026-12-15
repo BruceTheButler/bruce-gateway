@@ -335,8 +335,7 @@ approval. The setting is stored in the current gateway worker's SQLite DB.
 Apply the same definition in another worker DB when that agent needs access.
 For a managed credential shared by the agents it grants access to, set
 `account` to its saved account ID. The credential's grants determine which
-agents can discover and use the connection. Use `accounts` for existing
-per-agent mappings or when different agents need different credentials.
+agents can discover and use the connection.
 
 For example, this setting grants one agent access to a status endpoint.
 
@@ -345,7 +344,7 @@ For example, this setting grants one agent access to a status endpoint.
   "status-api": {
     "origin": "https://api.example.com",
     "routes": [{"method": "GET", "path": "/v1/status"}],
-    "accounts": {"example-agent": "saved-account-id"},
+    "account": "saved-account-id",
     "authentication": {"kind": "header", "name": "Authorization"}
   }
 }
@@ -410,13 +409,12 @@ MCP server configured with `github_oauth`. Configure an HTTP connection such as:
   "github-profile": {
     "origin": "https://api.github.com",
     "routes": [{"method": "GET", "path": "/user"}],
-    "accounts": {"example-agent": "example-user"},
     "authentication": {"kind": "github_oauth"}
   }
 }
 ```
 
-Map each permitted agent to the expected GitHub login in lowercase. Approve
+The connection uses the worker’s GitHub sign-in. Approve
 the settings change in Slack. If the account is already connected, the HTTP
 route works with that sign-in. Otherwise, ask to sign in to GitHub using the
 existing chat flow. Re-linking and disconnecting through that flow apply to
@@ -485,4 +483,4 @@ to pass the requesting Slack user's token in the declared environment variable.
 For a registered HTTP connection, set `authentication` to
 `{"kind":"linked_bearer"}` in the approved `http_connections` setting. The
 requesting Slack user's token is sent as an Authorization bearer header
-on requests allowed by the existing origin, route, and agent settings.
+on requests allowed by the origin and route settings.

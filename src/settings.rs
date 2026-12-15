@@ -940,7 +940,6 @@ mod tests {
                 "INSERT INTO agent_settings VALUES (gateway_agent(),'http_connections', ?1)",
                 [json!({"reports":{"origin":http_origin,
                     "routes":[{"method":"GET","path":"/reports"}],
-                    "accounts":{(crate::agents::id()):"reports"},
                     "authentication":{"kind":"linked_bearer"}}})
                 .to_string()],
             )
