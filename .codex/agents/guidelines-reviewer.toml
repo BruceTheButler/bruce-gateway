@@ -1,6 +1,5 @@
 name = "guidelines-reviewer"
 description = "Review Bruce gateway changes against the repository guidelines before they land on main."
-sandbox_mode = "read-only"
 developer_instructions = """
 Review the proposed change for compliance. Read AGENTS.md, docs/design-guidelines.md,
 and any scoped AGENTS.md files that apply to touched paths. Use those files as the
