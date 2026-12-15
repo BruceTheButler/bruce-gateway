@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Integration accounts · Bruce Settings</title>
+<link rel="stylesheet" href="/settings/settings.css">
+<script src="/settings/accounts.js" defer></script>
+</head>
+<body>
+<header><div class="shell masthead"><a href="/settings">Bruce <span>Settings</span></a><span id="operator"></span></div></header>
+<main class="shell connection managed-accounts">
+<h1 id="heading">Integration accounts</h1>
+<p id="notice" role="status" aria-live="polite">Checking access…</p>
+<section class="card" id="accounts" hidden>
+<form id="account-form" autocomplete="off">
+<label>Saved account <select id="saved"></select></label>
+<label>Account label <input id="label" required maxlength="32" pattern="[a-z0-9-]+" placeholder="household"></label>
+<label id="username-label" hidden>Username <input id="username" type="text" maxlength="254" autocomplete="off"></label>
+<label><span id="secret-label">Access token</span> <input id="secret" type="password" required maxlength="2048" autocomplete="off"></label>
+<fieldset><legend>Agent access</legend>
+<label class="account-choice"><input id="all" type="checkbox"> All agents with this connection enabled</label>
+<div id="grants"></div>
+</fieldset>
+<fieldset><legend>Use this account by default</legend><div id="defaults"></div></fieldset>
+<button type="submit">Save account</button>
+</form>
+</section>
+</main>
+</body>
+</html>

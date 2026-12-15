@@ -81,3 +81,206 @@ pub fn token_for_sender(
     };
     linked_bearer(db, connection, endpoint, &issuer, &team, sender)
 }
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum AccountSecret {
+    Bearer { token: String },
+    Password { username: String, password: String },
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AccountAccess {
+    pub account: String,
+    pub all_agents: bool,
+    pub agents: Vec<String>,
+    pub defaults: Vec<String>,
+}
+
+pub fn valid_account(name: &str) -> bool {
+    (1..=32).contains(&name.len())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+pub fn save_account(
+    db: &mut rusqlite::Connection,
+    provider: &str,
+    endpoint: &str,
+    access: &AccountAccess,
+    secret: Option<&AccountSecret>,
+) -> rusqlite::Result<()> {
+    use rusqlite::{TransactionBehavior, params};
+    let secret = secret
+        .map(serde_json::to_string)
+        .transpose()
+        .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if let Some(secret) = secret {
+        tx.execute(
+            "INSERT INTO integration_accounts VALUES (?1,?2,?3,?4,?5)
+             ON CONFLICT(provider,endpoint,account) DO UPDATE SET secret=excluded.secret,all_agents=excluded.all_agents",
+            params![provider,endpoint,access.account,secret,access.all_agents],
+        )?;
+    } else if tx.execute(
+        "UPDATE integration_accounts SET all_agents=?4 WHERE provider=?1 AND endpoint=?2 AND account=?3",
+        params![provider,endpoint,access.account,access.all_agents],
+    )? == 0 {
+        return Err(rusqlite::Error::QueryReturnedNoRows);
+    }
+    for table in ["integration_account_grants", "integration_account_defaults"] {
+        tx.execute(
+            &format!("DELETE FROM {table} WHERE provider=?1 AND endpoint=?2 AND account=?3"),
+            params![provider, endpoint, access.account],
+        )?;
+    }
+    for agent in &access.agents {
+        tx.execute(
+            "INSERT INTO integration_account_grants VALUES (?1,?2,?3,?4)",
+            params![provider, endpoint, access.account, agent],
+        )?;
+    }
+    for agent in &access.defaults {
+        tx.execute(
+            "INSERT INTO integration_account_defaults VALUES (?1,?2,?3,?4)
+             ON CONFLICT(provider,endpoint,agent_id) DO UPDATE SET account=excluded.account",
+            params![provider, endpoint, agent, access.account],
+        )?;
+    }
+    tx.commit()
+}
+
+pub fn account_access(
+    db: &rusqlite::Connection,
+    provider: &str,
+    endpoint: &str,
+) -> rusqlite::Result<Vec<AccountAccess>> {
+    let mut statement = db.prepare(
+        "SELECT account,all_agents FROM integration_accounts
+         WHERE provider=?1 AND endpoint=?2 ORDER BY account",
+    )?;
+    let mut grants = db.prepare(
+        "SELECT agent_id FROM integration_account_grants WHERE provider=?1 AND endpoint=?2 AND account=?3 ORDER BY agent_id",
+    )?;
+    let mut defaults = db.prepare(
+        "SELECT agent_id FROM integration_account_defaults WHERE provider=?1 AND endpoint=?2 AND account=?3 ORDER BY agent_id",
+    )?;
+    statement
+        .query_map([provider, endpoint], |row| {
+            let account: String = row.get(0)?;
+            let agents = grants
+                .query_map([provider, endpoint, &account], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            let defaults = defaults
+                .query_map([provider, endpoint, &account], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            Ok(AccountAccess {
+                account,
+                all_agents: row.get(1)?,
+                agents,
+                defaults,
+            })
+        })?
+        .collect()
+}
+
+pub fn eligible_accounts(
+    db: &rusqlite::Connection,
+    provider: &str,
+    endpoint: &str,
+    agent: &str,
+) -> rusqlite::Result<Vec<(String, bool)>> {
+    let mut statement = db.prepare(
+        "SELECT a.account,COALESCE(d.account=a.account,0)
+         FROM integration_accounts a
+         LEFT JOIN integration_account_defaults d
+           ON d.provider=a.provider AND d.endpoint=a.endpoint AND d.agent_id=?3
+         WHERE a.provider=?1 AND a.endpoint=?2 AND
+           (a.all_agents OR EXISTS(SELECT 1 FROM integration_account_grants g
+             WHERE g.provider=a.provider AND g.endpoint=a.endpoint AND g.account=a.account AND g.agent_id=?3))
+         ORDER BY a.account",
+    )?;
+    statement
+        .query_map([provider, endpoint, agent], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect()
+}
+
+pub fn account_secret(
+    db: &rusqlite::Connection,
+    provider: &str,
+    endpoint: &str,
+    agent: &str,
+    account: &str,
+) -> rusqlite::Result<Option<AccountSecret>> {
+    use rusqlite::OptionalExtension;
+    db.query_row(
+        "SELECT a.secret FROM integration_accounts a
+         WHERE a.provider=?1 AND a.endpoint=?2 AND a.account=?4 AND
+           (a.all_agents OR EXISTS(SELECT 1 FROM integration_account_grants g
+             WHERE g.provider=a.provider AND g.endpoint=a.endpoint AND g.account=a.account AND g.agent_id=?3))",
+        [provider,endpoint,agent,account],
+        |row| {
+            let secret = row.get::<_,String>(0)?;
+            serde_json::from_str(&secret).map_err(|error|
+                rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(error)))
+        },
+    ).optional()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn grants_and_defaults_follow_the_agent_and_endpoint() {
+        let mut db = rusqlite::Connection::open_in_memory().unwrap();
+        crate::init(&db).unwrap();
+        let endpoint = "https://metrics.example/";
+        let token = AccountSecret::Bearer {
+            token: "fixture".into(),
+        };
+        let global = AccountAccess {
+            account: "household".into(),
+            all_agents: true,
+            agents: vec![],
+            defaults: vec![],
+        };
+        let mut private = AccountAccess {
+            account: "work".into(),
+            all_agents: false,
+            agents: vec!["primary".into()],
+            defaults: vec!["primary".into()],
+        };
+        save_account(&mut db, "fixture", endpoint, &global, Some(&token)).unwrap();
+        save_account(&mut db, "fixture", endpoint, &private, Some(&token)).unwrap();
+        assert_eq!(
+            eligible_accounts(&db, "fixture", endpoint, "primary").unwrap(),
+            vec![("household".into(), false), ("work".into(), true)]
+        );
+        assert_eq!(
+            eligible_accounts(&db, "fixture", endpoint, "secondary").unwrap(),
+            vec![("household".into(), false)]
+        );
+        assert!(
+            account_secret(&db, "fixture", endpoint, "secondary", "work")
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            account_secret(&db, "fixture", "https://other.example/", "primary", "work")
+                .unwrap()
+                .is_none()
+        );
+
+        private.agents.clear();
+        private.defaults.clear();
+        save_account(&mut db, "fixture", endpoint, &private, None).unwrap();
+        assert!(
+            account_secret(&db, "fixture", endpoint, "primary", "work")
+                .unwrap()
+                .is_none()
+        );
+    }
+}

@@ -420,7 +420,7 @@ async fn run(
         }));
     tools.as_array_mut().expect("tool array").push(json!({
         "type":"function","name":"connect_integration",
-        "description":"Get the secure Settings link when a user asks to connect a registered integration or update its bearer credential. Never ask for the token in chat.",
+        "description":"Get secure Settings links to connect an integration. Use accounts_url for an agent-scoped or shared credential and url for a personal bearer token. Never ask for credentials in chat.",
         "inputSchema":{"type":"object","properties":{"connector":{"type":"string","description":"Registered integration name"}},"additionalProperties":false}
     }));
     tools

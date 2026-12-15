@@ -38,7 +38,9 @@ the unversioned agent-scoping migration.
 | Authenticated HTTP registrations | Always agent-specific in this migration | Each agent retains its configuration and existing account mapping checks. |
 | Git repository registrations and GitHub login name | Always agent-specific | Repository and sign-in policies remain with the agent that uses them. |
 | Verified browser identities and Slack identity links | Always global | These describe people and Slack workspace memberships. A link does not confer access to an agent. |
-| Existing Settings integration tokens | Person and connector specific today | Retain existing issuer, subject, Slack workspace/user and connector endpoint checks. Credential-to-agent bindings are follow-up work. |
+| Existing Settings integration tokens | Person and connector specific today | Retain existing issuer, subject, Slack workspace/user and connector endpoint checks. Existing personal tokens remain available when the agent has no eligible managed account. |
+
+| Managed integration accounts | User-selected agent grants | Each account belongs to a connector name and endpoint. Agents can share it, use separate accounts, or have several eligible accounts with a per-agent default. |
 
 ## Persistent data outside SQLite
 
@@ -52,10 +54,15 @@ the unversioned agent-scoping migration.
   files. The gateway scopes access to native conversations through its own
   agent-specific thread mappings. Log storage is deployment-wide and may
   contain agent-specific operational diagnostics.
-- **Credential access by user choice** is the follow-up category for integration
-  accounts. A credential should be assignable to an explicit set of agents.
-  Different agents can use different credentials for the same service. The
-  browser identity authorises administration and the runtime agent identifies
-  the consumer. The credential format and how agents are selected are
-  independent of the service. The database migration leaves credential formats,
-  grant semantics and file-backed integrations in place for that follow-up.
+## Manage integration accounts
+
+Ask Bruce to connect the MCP integration and open the accounts link in
+Settings. A Settings administrator can save an account with access for all
+agents running the matching connection, or select specific agents. To change
+access or defaults for an existing account, leave the credential input blank.
+Clearing all agent access disables the account for gateway calls.
+
+With several eligible accounts, use an account named by the user or the
+agent's configured default. A sole eligible account is used automatically.
+If there is no default and no selection, the gateway requests a choice.
+The connector's tool and Slack approval policies still apply.

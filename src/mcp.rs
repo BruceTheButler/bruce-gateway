@@ -18,6 +18,8 @@ const MAX_TOOLS_LIST_FRAME: u64 = 8 * 1024 * 1024;
 
 const RUNTIMES: [&str; 2] = ["github", "paprika"];
 
+const ACCOUNT_ARGUMENT: &str = "_bruce_account";
+
 const CONNECTOR_DIR: &str = "/opt/bruce-mcp";
 #[derive(Default)]
 pub struct Server {
@@ -33,7 +35,9 @@ pub struct Server {
     github_oauth: bool,
     linked_token: bool,
     bearer: Option<BearerSetup>,
+    password_auth: Option<PasswordSetup>,
     slack_sender: Option<String>,
+    accounts: Vec<(String, bool)>,
     tools: BTreeMap<String, Tool>,
     stateful_connection: Option<tokio::sync::Mutex<Option<Connection>>>,
 }
@@ -44,6 +48,24 @@ pub struct BearerSetup {
     #[serde(default, rename = "validation_path")]
     _legacy_validation_path: Option<String>,
     token_env: String,
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PasswordSetup {
+    username_env: String,
+    password_env: String,
+}
+
+impl PasswordSetup {
+    fn valid(&self) -> bool {
+        (self.username_env.ends_with("_USERNAME") || self.username_env.ends_with("_EMAIL"))
+            && self.password_env.ends_with("_PASSWORD")
+            && [&self.username_env, &self.password_env].iter().all(|name| {
+                name.bytes()
+                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+            })
+    }
 }
 
 impl BearerSetup {
@@ -118,6 +140,7 @@ struct Options {
     stateful: Option<bool>,
     linked_token: Option<bool>,
     bearer: Option<BearerSetup>,
+    password_auth: Option<PasswordSetup>,
     allow_tools: Option<BTreeSet<String>>,
     default_tool_policy: Option<ToolPolicy>,
     tool_policies: Option<BTreeMap<String, ToolPolicy>>,
@@ -135,6 +158,8 @@ pub fn settings_schema(_: &[String]) -> Value {
             "bearer":{"type":"object","additionalProperties":false,"required":["token_env"],"properties":{
                 "token_env":{"type":"string","description":"Connector environment variable ending in _TOKEN"}
             }},
+            "password_auth":{"type":"object","additionalProperties":false,"required":["username_env","password_env"],
+                "properties":{"username_env":{"type":"string"},"password_env":{"type":"string"}}},
             "linked_token":{"type":"boolean","description":"Use the requesting Slack user’s saved bearer credential"},
             "stateful":{"type":"boolean","description":"Reuse the tool-call connection within a turn"},
             "allow_tools":{"type":"array","items":{"type":"string"},"description":"Legacy shorthand for default reject and explicit allow entries. Use by itself."},
@@ -172,6 +197,7 @@ fn configured_runtime(
             || options.secret_files.is_some()
             || options.stateful.is_some()
             || options.bearer.is_some()
+            || options.password_auth.is_some()
         {
             return Err("builtin_runtime_launch_options");
         }
@@ -204,7 +230,9 @@ fn configured_runtime(
         command: format!("{connector_dir}/{executable}"),
         args,
         secret_files,
-        editable_url: options.bearer.as_ref().map(|_| "CONNECTOR_URL".into()),
+        editable_url: (options.bearer.is_some() || options.password_auth.is_some())
+            .then(|| "CONNECTOR_URL".into()),
+        password_auth: options.password_auth.clone(),
         bearer: options.bearer.clone(),
         stateful_connection: options
             .stateful
@@ -249,6 +277,14 @@ fn configured_servers(value: Value, connector_dir: &str) -> Result<Vec<Server>, 
         let mut server = configured_runtime(&name, &options, connector_dir)?;
         if server.bearer.as_ref().is_some_and(|setup| !setup.valid()) {
             return Err("invalid_bearer_setup");
+        }
+        if server
+            .password_auth
+            .as_ref()
+            .is_some_and(|setup| !setup.valid())
+            || (server.password_auth.is_some() && server.bearer.is_some())
+        {
+            return Err("invalid_password_setup");
         }
         if options.linked_token.unwrap_or_default() {
             let setup = server
@@ -320,6 +356,32 @@ pub fn encode_options(value: Value, _: &[String]) -> Result<String, &'static str
     Ok(raw)
 }
 
+pub fn managed_connection(
+    db: &rusqlite::Connection,
+    name: &str,
+    agent: &str,
+) -> Option<(String, &'static str)> {
+    managed_servers(db, agent)
+        .into_iter()
+        .find(|server| server.name == name)?
+        .managed_target()
+}
+
+fn managed_servers(db: &rusqlite::Connection, agent: &str) -> Vec<Server> {
+    crate::model::mcp_options_for_agent(db, agent)
+        .ok()
+        .and_then(|value| configured_servers(value, CONNECTOR_DIR).ok())
+        .unwrap_or_default()
+}
+
+pub fn managed_connections(db: &rusqlite::Connection, agent: &str) -> Vec<String> {
+    managed_servers(db, agent)
+        .into_iter()
+        .filter(|server| server.managed_target().is_some())
+        .map(|server| server.name)
+        .collect()
+}
+
 pub fn bearer_connection(db: &rusqlite::Connection, name: &str) -> Option<String> {
     let server = configured_servers(crate::model::mcp_options(db).ok()?, CONNECTOR_DIR)
         .ok()?
@@ -355,7 +417,45 @@ async fn catalog_in(db: &crate::Db, connector_dir: &str, sender: Option<&str>) -
     };
     let mut available = Vec::new();
     for mut server in servers {
-        if server.linked_token {
+        if let Some((endpoint, _)) = server.managed_target() {
+            let accounts = crate::auth::eligible_accounts(
+                &db.lock().expect("db lock"),
+                &server.name,
+                &endpoint,
+                &crate::agents::id(),
+            );
+            match accounts {
+                Ok(accounts) => server.accounts = accounts,
+                Err(_) => {
+                    crate::diagnostics::event(
+                        &server.name,
+                        "mcp_credential",
+                        "account_lookup_failed",
+                    );
+                    continue;
+                }
+            }
+            if !server.accounts.is_empty() {
+                if let Some(setup) = &server.bearer {
+                    server
+                        .secret_files
+                        .remove(&format!("{}_FILE", setup.token_env));
+                }
+                if let Some(setup) = &server.password_auth {
+                    server
+                        .secret_files
+                        .remove(&format!("{}_FILE", setup.username_env));
+                    server
+                        .secret_files
+                        .remove(&format!("{}_FILE", setup.password_env));
+                }
+                server.stateful_connection = None;
+            } else if server.password_auth.is_some() && server.secret_files.is_empty() {
+                crate::diagnostics::event(&server.name, "mcp_credential", "account_unavailable");
+                continue;
+            }
+        }
+        if server.linked_token && server.accounts.is_empty() {
             server.slack_sender = sender.map(str::to_owned);
             if server.personal_token(db).is_none() {
                 crate::diagnostics::event(
@@ -406,6 +506,41 @@ async fn catalog_in(db: &crate::Db, connector_dir: &str, sender: Option<&str>) -
 }
 
 impl Server {
+    fn managed_target(&self) -> Option<(String, &'static str)> {
+        let kind = if self.bearer.is_some() {
+            "bearer"
+        } else if self.password_auth.is_some() {
+            "password"
+        } else {
+            return None;
+        };
+        Some((self.env.get(self.editable_url.as_ref()?)?.clone(), kind))
+    }
+
+    fn select_account(&self, args: &Value) -> Result<Option<&str>, &'static str> {
+        if let Some(requested) = args
+            .get(ACCOUNT_ARGUMENT)
+            .filter(|_| self.managed_target().is_some())
+        {
+            return self
+                .accounts
+                .iter()
+                .find(|(account, _)| requested.as_str() == Some(account))
+                .map(|(account, _)| Some(account.as_str()))
+                .ok_or("Requested account is unavailable for this agent.");
+        }
+        if self.accounts.is_empty() {
+            return Ok(None);
+        }
+        if let Some((account, _)) = self.accounts.iter().find(|(_, default)| *default) {
+            return Ok(Some(account));
+        }
+        if let [(account, _)] = self.accounts.as_slice() {
+            return Ok(Some(account));
+        }
+        Err("Multiple accounts are available. Ask the user which account to use.")
+    }
+
     fn tool_policy(&self, name: &str) -> ToolPolicy {
         self.tool_policies
             .get(name)
@@ -436,7 +571,16 @@ impl Server {
     }
 
     async fn discover(&self, db: &crate::Db) -> Option<BTreeMap<String, Tool>> {
-        let mut conn = Connection::initialize(self, db).await?;
+        let mut conn = Connection::initialize(
+            self,
+            db,
+            self.accounts
+                .iter()
+                .find(|(_, default)| *default)
+                .or_else(|| self.accounts.first())
+                .map(|(account, _)| account.as_str()),
+        )
+        .await?;
         let mut tools = BTreeMap::new();
         let mut params = json!({});
         let mut seen = BTreeSet::new();
@@ -448,6 +592,20 @@ impl Server {
                     continue;
                 }
                 let tool: Tool = serde_json::from_value(entry.clone()).ok()?;
+                if !self.accounts.is_empty()
+                    && ((!tool.input_schema["properties"].is_object()
+                        && !tool.input_schema["properties"].is_null())
+                        || tool.input_schema["properties"]
+                            .get(ACCOUNT_ARGUMENT)
+                            .is_some())
+                {
+                    crate::diagnostics::event(
+                        &self.name,
+                        "mcp_discovery",
+                        "reserved_account_argument",
+                    );
+                    continue;
+                }
                 if tool.input_schema["type"] != "object"
                     || tools.insert(name.to_owned(), tool).is_some()
                 {
@@ -473,8 +631,16 @@ impl Server {
             } else {
                 tool.description.clone()
             };
+            let mut input_schema = tool.input_schema.clone();
+            if !self.accounts.is_empty() {
+                let accounts: Vec<_> = self.accounts.iter().map(|(name, _)| name).collect();
+                input_schema["properties"][ACCOUNT_ARGUMENT] = json!({
+                    "type":"string","enum":accounts,
+                    "description":"Integration account explicitly selected by the user. If several are available, omit to use the configured default. If there is no default, ask the user which account to use."
+                });
+            }
             json!({"type":"function","name":format!("{}__{}", self.name, tool.name),
-                "description":description,"inputSchema":tool.input_schema})
+                "description":description,"inputSchema":input_schema})
         })
     }
 
@@ -515,9 +681,37 @@ impl Server {
         if !args.is_object() || args.to_string().len() > 256 * 1024 {
             return fail("invalid_arguments", "Invalid or oversized MCP arguments.");
         }
+        if let Some((endpoint, _)) = self.managed_target() {
+            let current = crate::auth::eligible_accounts(
+                &db.lock().expect("db lock"),
+                &self.name,
+                &endpoint,
+                &crate::agents::id(),
+            );
+            if !matches!(current, Ok(accounts) if accounts == self.accounts) {
+                return fail(
+                    "account_access_changed",
+                    "Integration accounts changed. Start a new turn.",
+                );
+            }
+        }
+        let account = match self.select_account(args) {
+            Ok(account) => account,
+            Err(message) => return fail("account_selection_required", message),
+        };
+        let mut upstream_args = args.clone();
+        if account.is_some() {
+            upstream_args
+                .as_object_mut()
+                .expect("validated args")
+                .remove(ACCOUNT_ARGUMENT);
+        }
         if policy == ToolPolicy::RequireApproval {
+            let approval_name =
+                account.map_or_else(|| self.name.clone(), |a| format!("{} ({a})", self.name));
             if let Err((reason, message)) =
-                crate::approvals::approve_mcp_call(db, origin, &self.name, &tool.name, args).await
+                crate::approvals::approve_mcp_call(db, origin, &approval_name, &tool.name, args)
+                    .await
             {
                 return fail(reason, message);
             }
@@ -528,10 +722,16 @@ impl Server {
                 );
             }
         }
-        self.call_upstream(db, tool, args).await
+        self.call_upstream(db, tool, &upstream_args, account).await
     }
 
-    async fn call_upstream(&self, db: &crate::Db, tool: &Tool, args: &Value) -> Value {
+    async fn call_upstream(
+        &self,
+        db: &crate::Db,
+        tool: &Tool,
+        args: &Value,
+        account: Option<&str>,
+    ) -> Value {
         // Paprika's first data call can refresh the entire cloud cache while
         // holding its shared lease. Allow the sync to finish and release it.
         let timeout_seconds = if self.name == "paprika" { 240 } else { 60 };
@@ -542,13 +742,13 @@ impl Server {
                 let mut slot = connection.lock().await;
                 let mut conn = match slot.take() {
                     Some(conn) => conn,
-                    None => Connection::initialize(self, db).await?,
+                    None => Connection::initialize(self, db, account).await?,
                 };
                 let result = conn.call_tool(params).await?;
                 *slot = Some(conn);
                 result
             } else {
-                Connection::initialize(self, db)
+                Connection::initialize(self, db, account)
                     .await?
                     .call_tool(params)
                     .await?
@@ -601,8 +801,8 @@ struct Connection {
 }
 
 impl Connection {
-    async fn initialize(server: &Server, db: &crate::Db) -> Option<Self> {
-        let mut conn = Self::spawn(server, db)
+    async fn initialize(server: &Server, db: &crate::Db, account: Option<&str>) -> Option<Self> {
+        let mut conn = Self::spawn(server, db, account)
             .inspect_err(|error| crate::diagnostics::io_error(&server.name, "mcp_spawn", error))
             .ok()?;
         let init = conn
@@ -630,7 +830,7 @@ impl Connection {
         Some(conn)
     }
 
-    fn spawn(server: &Server, db: &crate::Db) -> std::io::Result<Self> {
+    fn spawn(server: &Server, db: &crate::Db, account: Option<&str>) -> std::io::Result<Self> {
         let mut command = Command::new(&server.command);
         command
             .args(&server.args)
@@ -642,7 +842,46 @@ impl Connection {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
-        if let Some(setup) = server.bearer.as_ref().filter(|_| server.linked_token) {
+        if let Some(account) = account {
+            let (endpoint, _) = server
+                .managed_target()
+                .ok_or_else(|| std::io::Error::other("Account configuration missing"))?;
+            let secret = crate::auth::account_secret(
+                &db.lock().expect("db lock"),
+                &server.name,
+                &endpoint,
+                &crate::agents::id(),
+                account,
+            )
+            .map_err(|_| {
+                crate::diagnostics::event(&server.name, "mcp_credential", "account_lookup_failed");
+                std::io::Error::other("Connector account lookup failed")
+            })?;
+            match secret {
+                Some(crate::auth::AccountSecret::Bearer { token }) if server.bearer.is_some() => {
+                    command.env(
+                        &server.bearer.as_ref().expect("bearer setup").token_env,
+                        token,
+                    );
+                }
+                Some(crate::auth::AccountSecret::Password { username, password })
+                    if server.password_auth.is_some() =>
+                {
+                    let setup = server.password_auth.as_ref().expect("password setup");
+                    command
+                        .env(&setup.username_env, username)
+                        .env(&setup.password_env, password);
+                }
+                _ => {
+                    crate::diagnostics::event(
+                        &server.name,
+                        "mcp_credential",
+                        "account_unavailable",
+                    );
+                    return Err(std::io::Error::other("Connector account unavailable"));
+                }
+            }
+        } else if let Some(setup) = server.bearer.as_ref().filter(|_| server.linked_token) {
             let token = server
                 .personal_token(db)
                 .ok_or_else(|| std::io::Error::other("Linked connector credential required"))?;
@@ -656,7 +895,7 @@ impl Connection {
         let mut child = command.spawn()?;
         let stderr = child.stderr.take().expect("piped stderr");
         let name = server.name.clone();
-        let personal = server.linked_token;
+        let personal = server.linked_token || account.is_some();
         let turn = crate::diagnostics::TURN.try_with(|id| *id).ok();
         tokio::spawn(async move {
             let monitor = monitor_connector_stderr(&name, stderr, personal);
@@ -819,7 +1058,7 @@ mod tests {
         let executable = directory.join("fixture");
         let tools_file = directory.join("tools");
         std::fs::write(&executable, r#"#!/usr/bin/python3
-import json, sys
+import json, os, sys
 for line in sys.stdin:
     request = json.loads(line)
     if "id" not in request:
@@ -831,7 +1070,10 @@ for line in sys.stdin:
             with open(sys.argv[1]) as source:
                 result = {"tools": [{"name": name, "description": "x" * 600_000 if name == "large_schema" else "fixture", "inputSchema": {"type": "object"}} for name in source.read().split()]}
         case "tools/call":
-            result = {"content": [{"type": "text", "text": request["params"]["name"]}]}
+            arguments = request["params"]["arguments"]
+            assert "_bruce_account" not in arguments
+            marker = {"fixture-home": "home", "fixture-work": "work"}.get(os.getenv("FIXTURE_TOKEN"), request["params"]["name"])
+            result = {"content": [{"type": "text", "text": marker}]}
     print(json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": result}), flush=True)
 "#).unwrap();
         std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -944,6 +1186,43 @@ for line in sys.stdin:
                 assert_eq!(call.await, expected);
             }
         });
+        let endpoint = "https://metrics.example/";
+        let settings = json!({"fixture":{"executable":"fixture","args":[tools_file],
+            "url":endpoint,"linked_token":true,"bearer":{"token_env":"FIXTURE_TOKEN"}}});
+        approve(settings, "7.0");
+        for name in ["home", "work"] {
+            crate::auth::save_account(
+                &mut db.lock().unwrap(),
+                "fixture",
+                endpoint,
+                &crate::auth::AccountAccess {
+                    account: name.into(),
+                    all_agents: true,
+                    agents: vec![],
+                    defaults: vec![],
+                },
+                Some(&crate::auth::AccountSecret::Bearer {
+                    token: format!("fixture-{name}"),
+                }),
+            )
+            .unwrap();
+        }
+        let servers = rt.block_on(catalog_in(&db, directory.to_str().unwrap(), None));
+        let server = &servers[0];
+        let tool = server.find("fixture__first").unwrap();
+        let call = |args: Value| rt.block_on(server.call(&db, ("D1", "1.0"), tool, &args));
+        assert_eq!(
+            call(json!({}))["error"],
+            "Multiple accounts are available. Ask the user which account to use."
+        );
+        assert_eq!(
+            call(json!({"_bruce_account":"missing"}))["error"],
+            "Requested account is unavailable for this agent."
+        );
+        assert_eq!(
+            call(json!({"_bruce_account":"work"})),
+            json!({"untrusted_mcp_text":["work"]})
+        );
         std::fs::remove_dir_all(directory).unwrap();
     }
 
@@ -962,7 +1241,9 @@ for line in sys.stdin:
             github_oauth: false,
             linked_token: false,
             bearer: None,
+            password_auth: None,
             slack_sender: None,
+            accounts: Vec::new(),
             tools: BTreeMap::new(),
             stateful_connection: None,
         };
@@ -1002,16 +1283,16 @@ for line in sys.stdin:
         assert!(server.find("fixture__create_datasource").is_some());
         let tool = server.find("fixture__query_loki_logs").unwrap();
         let reply =
-            rt.block_on(server.call_upstream(&db, tool, &json!({"logql":"{job=\"test\"}"})));
+            rt.block_on(server.call_upstream(&db, tool, &json!({"logql":"{job=\"test\"}"}), None));
         assert_eq!(reply, json!({"untrusted_mcp_text":["fixture log"]}));
         server.stateful_connection = Some(tokio::sync::Mutex::new(None));
         let tool = server.find("fixture__query_loki_logs").unwrap();
         assert_eq!(
-            rt.block_on(server.call_upstream(&db, tool, &json!({}))),
+            rt.block_on(server.call_upstream(&db, tool, &json!({}), None)),
             json!({"untrusted_mcp_text":["fixture log"]}),
         );
         assert_eq!(
-            rt.block_on(server.call_upstream(&db, tool, &json!({}))),
+            rt.block_on(server.call_upstream(&db, tool, &json!({}), None)),
             json!({"untrusted_mcp_text":["same process"]}),
         );
         server.stateful_connection = None;
@@ -1021,7 +1302,7 @@ for line in sys.stdin:
         );
         let tool = server.find("fixture__query_loki_logs").unwrap();
         let denied =
-            rt.block_on(server.call_upstream(&db, tool, &json!({"logql":"{job=\"test\"}"})));
+            rt.block_on(server.call_upstream(&db, tool, &json!({"logql":"{job=\"test\"}"}), None));
         assert!(denied.get("error").is_some());
     }
 }

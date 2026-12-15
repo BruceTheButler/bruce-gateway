@@ -42,11 +42,20 @@ pub fn id() -> String {
         .unwrap_or_else(|_| DEFAULT_AGENT_ID.into())
 }
 
-fn valid_id(id: &str) -> bool {
+pub fn valid_id(id: &str) -> bool {
     (1..=63).contains(&id.len())
         && id
             .bytes()
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
+}
+
+pub fn configured_ids() -> io::Result<BTreeSet<String>> {
+    let mut ids = BTreeSet::from([id()]);
+    if let Some(path) = env::var_os("BRUCE_AGENTS_CONFIG") {
+        let config: Config = serde_json::from_reader(fs::File::open(path)?)?;
+        ids.extend(config.agents.into_iter().map(|agent| agent.id));
+    }
+    Ok(ids)
 }
 
 pub fn validate_id() -> io::Result<()> {

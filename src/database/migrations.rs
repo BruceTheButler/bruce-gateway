@@ -1,7 +1,7 @@
 use rusqlite::Connection;
 
 // Append new migrations. The position in this list is the SQLite schema version.
-pub(super) const ALL: &[super::Migration] = &[version_001];
+pub(super) const ALL: &[super::Migration] = &[version_001, version_002];
 
 fn version_001(db: &Connection) -> rusqlite::Result<()> {
     // Adopt databases created by the unversioned agent-scope migration.
@@ -15,6 +15,10 @@ fn version_001(db: &Connection) -> rusqlite::Result<()> {
     }
     legacy_schema(db)?;
     db.execute_batch(include_str!("001-agent-scope.sql"))
+}
+
+fn version_002(db: &Connection) -> rusqlite::Result<()> {
+    db.execute_batch(include_str!("002-integration-accounts.sql"))
 }
 
 pub(super) fn legacy_schema(conn: &Connection) -> rusqlite::Result<()> {

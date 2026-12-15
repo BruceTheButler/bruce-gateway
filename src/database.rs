@@ -94,7 +94,7 @@ mod tests {
     fn adopts_the_previous_unversioned_agent_schema() {
         let db = Connection::open_in_memory().unwrap();
         configure(&db, "primary").unwrap();
-        migrate(&db).unwrap();
+        run_migrations(&db, &migrations::ALL[..1]).unwrap();
         db.execute_batch(
             "INSERT INTO updates(agent_id,channel,thread,request,state)
                           VALUES ('primary','C','1','fixture','queued');
@@ -105,7 +105,7 @@ mod tests {
         assert_eq!(
             db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
                 .unwrap(),
-            1
+            2
         );
         assert_eq!(
             db.query_row("SELECT request FROM updates", [], |row| row

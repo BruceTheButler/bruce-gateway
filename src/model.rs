@@ -260,6 +260,21 @@ pub fn http_connections(db: &Connection) -> rusqlite::Result<String> {
         .unwrap_or_else(|| HTTP_CONNECTIONS.default_raw.into()))
 }
 
+pub fn mcp_options_for_agent(db: &Connection, agent: &str) -> Result<Value, &'static str> {
+    let raw: Option<String> = db
+        .query_row(
+            "SELECT value FROM agent_settings WHERE agent_id=?1 AND key='mcp_servers'",
+            [agent],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|_| "settings_read_failed")?;
+    raw.map_or_else(
+        || Ok(MCP_SERVERS.default()),
+        |raw| (MCP_SERVERS.decode)(raw).map_err(|_| "settings_decode_failed"),
+    )
+}
+
 pub fn mcp_options(db: &Connection) -> Result<Value, &'static str> {
     match MCP_SERVERS.read(db).map_err(|_| "settings_read_failed")? {
         Some(raw) => (MCP_SERVERS.decode)(raw).map_err(|_| "settings_decode_failed"),

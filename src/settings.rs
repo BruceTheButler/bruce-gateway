@@ -1,3 +1,4 @@
+mod managed;
 use crate::{App, slack_api::SlackApi};
 use axum::{
     Json, Router,
@@ -161,6 +162,12 @@ impl Web {
             .route("/settings/settings.js", get(script))
             .route("/settings/settings.css", get(style))
             .route("/settings/connections/{connector}", get(connection_page))
+            .route("/settings/accounts/{connector}", get(managed::page))
+            .route("/settings/accounts.js", get(managed::script))
+            .route(
+                "/settings/api/accounts/{connector}",
+                get(managed::status).post(managed::save),
+            )
             .route("/settings/connection.js", get(connection_script))
             .route(
                 "/settings/api/connections/{connector}",
@@ -555,8 +562,12 @@ pub fn configured_issuer(db: &Connection) -> Option<String> {
 
 pub fn connect_integration(db: &crate::Db, connector: Option<&str>) -> Value {
     let db = db.lock().expect("db lock");
+    let agent = crate::agents::id();
     let mut available = crate::mcp::bearer_connections(&db);
+    available.extend(crate::mcp::managed_connections(&db, &agent));
     available.extend(crate::authenticated_http::bearer_connections(&db));
+    available.sort_unstable();
+    available.dedup();
     let requested = connector.and_then(|name| {
         available
             .iter()
@@ -571,7 +582,9 @@ pub fn connect_integration(db: &crate::Db, connector: Option<&str>) -> Value {
     if let (Some(config), Some(name)) = (stored_config(&db), requested) {
         return json!({
             "url": format!("{}/settings/connections/{}", config.origin, name),
-            "message": "Open Settings to enter or replace your access token."
+            "accounts_url": crate::mcp::managed_connection(&db, name, &agent)
+                .map(|_| format!("{}/settings/accounts/{}?agent={}", config.origin, name, agent)),
+            "message": "Open Settings to enter your personal token, or use the accounts link to manage credentials for agents."
         });
     }
     crate::diagnostics::event("settings", "connect_integration", "setup_unavailable");
@@ -861,6 +874,39 @@ mod tests {
             .status(),
             StatusCode::FORBIDDEN
         );
+        let shared_payload =
+            || {
+                Ok(Json(serde_json::from_value(json!({
+                "access":{"account":"household","all_agents":true,"agents":[],"defaults":[]},
+                "secret":{"kind":"bearer","token":"fixture-shared-token"}
+            })).unwrap()))
+            };
+        assert_eq!(
+            managed::save(
+                State(web.clone()),
+                Path("fixture".into()),
+                axum::extract::Query(serde_json::from_value(json!({})).unwrap()),
+                headers.clone(),
+                shared_payload()
+            )
+            .await
+            .status(),
+            StatusCode::OK
+        );
+        let response = managed::status(
+            State(web.clone()),
+            Path("fixture".into()),
+            axum::extract::Query(serde_json::from_value(json!({})).unwrap()),
+            headers.clone(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 16384)
+            .await
+            .unwrap();
+        let json: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["accounts"][0]["account"], "household");
+        assert!(!String::from_utf8_lossy(&body).contains("fixture-shared-token"));
         let issuer = "https://example.cloudflareaccess.com";
         {
             let db = web.app.db.lock().unwrap();
