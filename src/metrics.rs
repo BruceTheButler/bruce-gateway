@@ -218,7 +218,9 @@ pub(crate) async fn scrape(State(db): State<Db>) -> Response {
         let db = db.lock().expect("db lock");
         let registry = queue_metrics(&db)?;
         subagent_metrics(&db, &registry)?;
-        credential_service_metrics(&db, &registry)?;
+        if credential_service_metrics(&db, &registry).is_err() {
+            diagnostics::event("metrics", "read_credential_services", "query_failed");
+        }
         Ok::<_, rusqlite::Error>((registry, websocket::gather(&db)?))
     })
     .await

@@ -84,7 +84,7 @@ pub(super) struct Context {
 }
 
 pub(super) fn connections_for_settings(db: &Connection, agent: &str) -> Vec<String> {
-    crate::credential_services::for_agent(db, agent)
+    crate::credential_services::runtime_services(db, agent)
         .unwrap_or_default()
         .into_keys()
         .collect()

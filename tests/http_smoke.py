@@ -90,6 +90,17 @@ with tempfile.TemporaryDirectory() as tmp:
             assert 'bruce_gateway_websocket_operations_total{operation="connect",outcome="failure"} 0' in metrics
             assert 'bruce_gateway_websocket_operation_duration_seconds_count{operation="receive",outcome="success"} 0' in metrics
             assert 'process_start_time_seconds ' in metrics
+            with sqlite3.connect(db) as conn:
+                conn.execute("insert into agent_settings values (?, ?, ?)",
+                             ("bruce", "credential_services", "fixture-private-payload"))
+            with opener.open(base + "/metrics", timeout=2) as response:
+                metrics = response.read().decode()
+            assert "bruce_gateway_credential_service_definitions" not in metrics
+            assert "bruce_gateway_queue_metrics_up 1" in metrics
+            assert "bruce_gateway_websocket_active_sessions 0" in metrics
+            assert 'bruce_gateway_codex_subagent_runs_total{outcome="success"} 0' in metrics
+            with sqlite3.connect(db) as conn:
+                conn.execute("delete from agent_settings where key='credential_services'")
         finally:
             proc.kill()
             proc.wait(timeout=5)
