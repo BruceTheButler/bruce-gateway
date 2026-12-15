@@ -134,6 +134,7 @@ mod tests {
             (long_name.clone()): {"url":"https://collision.example/mcp"},
             "disabled": {"enabled":false,"oauth_account":"missing"},
             "github": {"url":"https://other.example/mcp","bearer":{}},
+            "github-device": {"url":"https://github.com/","bearer":{}},
             "archive": {"url":"https://archive.example/mcp","oauth_account":"reports"},
             "reports": {"url":"https://reports.example/mcp","oauth":{
                 "authorization_url":"https://login.example/authorize","token_url":"https://login.example/token",
@@ -156,13 +157,17 @@ mod tests {
         db.execute_batch(
             r#"INSERT INTO integration_accounts VALUES
                ('http-account:shop','https://shop.example','fixture','{"kind":"bearer","token":"fixture-token"}',0,'Shop'),
-               ('github','https://other.example/mcp','other-account','{"kind":"bearer","token":"mcp-token"}',1,'MCP');
+               ('github','https://other.example/mcp','other-account','{"kind":"bearer","token":"mcp-token"}',1,'MCP'),
+               ('github-device','https://github.com/','0123456789abcdef0123456789abcdef','{"kind":"bearer","token":"other-mcp-token"}',0,'Device MCP');
+             INSERT INTO integration_account_grants VALUES ('github-device','https://github.com/','0123456789abcdef0123456789abcdef','primary');
+             INSERT INTO integration_account_defaults VALUES ('github-device','https://github.com/','primary','0123456789abcdef0123456789abcdef');
              INSERT INTO integration_account_grants VALUES ('http-account:shop','https://shop.example','fixture','primary');
              INSERT INTO integration_account_defaults VALUES ('http-account:shop','https://shop.example','primary','fixture');"#
         ).unwrap();
         if existing_device {
             db.execute_batch(r#"INSERT INTO integration_accounts VALUES
-                ('github-device','https://github.com/','primary','{"kind":"bearer","token":"device-token"}',1,'Device');"#).unwrap();
+                ('github-device','https://github.com/','primary','{"kind":"bearer","token":"device-token"}',0,'Device');
+                INSERT INTO integration_account_grants VALUES ('github-device','https://github.com/','primary','primary');"#).unwrap();
         }
         migrate(&db).unwrap();
         migrate(&db).unwrap();
@@ -176,6 +181,13 @@ mod tests {
         );
         let mcp = crate::model::mcp_options_for_agent(&db, "primary").unwrap();
         assert_eq!(mcp["archive"]["credential_service"], "reports");
+        let device_mcp =
+            crate::auth::account_access(&db, "github-device", "https://github.com/").unwrap();
+        assert_eq!(device_mcp.len(), 1);
+        assert_eq!(device_mcp[0].label.as_deref(), Some("Device MCP"));
+        assert_eq!(device_mcp[0].agents, ["primary"]);
+        assert_eq!(device_mcp[0].defaults, ["primary"]);
+        assert_eq!(mcp["github-device"]["credential_service"], "github-device");
         let imported = mcp["github"]["credential_service"].as_str().unwrap();
         assert_eq!(services[imported].endpoint, "https://other.example/mcp");
         if existing_device {

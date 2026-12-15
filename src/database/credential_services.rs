@@ -53,7 +53,7 @@ pub(super) fn migrate(db: &Connection) -> rusqlite::Result<()> {
     }
     db.execute_batch("PRAGMA defer_foreign_keys=ON;")?;
     for (old, new) in &names {
-        move_accounts(db, old, new, None)?;
+        move_accounts(db, old, new, None, None)?;
     }
     // Historical device tokens used this synthetic service and exact origin.
     // Preserve any separately stored credential that already used the same name.
@@ -67,10 +67,27 @@ pub(super) fn migrate(db: &Connection) -> rusqlite::Result<()> {
             }
             number += 1;
         };
-        move_accounts(db, "github", &alternative, None)?;
+        move_accounts(db, "github", &alternative, None, None)?;
         alternative
     };
-    move_accounts(db, "github-device", "github", Some(github_endpoint))?;
+    let mut device_accounts = db.prepare(
+        "SELECT a.account FROM integration_accounts a JOIN integration_account_grants g ON g.provider=a.provider AND g.endpoint=a.endpoint
+           AND g.account=a.account AND g.agent_id=a.account
+         WHERE a.provider='github-device' AND a.endpoint=?1 AND a.label IS NOT NULL
+           AND json_valid(a.secret) AND json_extract(a.secret,'$.kind')='bearer'",
+    )?;
+    let device_accounts = device_accounts
+        .query_map([github_endpoint], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for account in device_accounts {
+        move_accounts(
+            db,
+            "github-device",
+            "github",
+            Some(github_endpoint),
+            Some(&account),
+        )?;
+    }
     let mut services: BTreeMap<String, BTreeMap<String, Service>> = BTreeMap::new();
     for entry in &mut settings {
         let agent_services = services.entry(entry.agent.clone()).or_default();
@@ -234,6 +251,7 @@ fn move_accounts(
     old: &str,
     new: &str,
     endpoint: Option<&str>,
+    account: Option<&str>,
 ) -> rusqlite::Result<()> {
     for table in [
         "integration_account_grants",
@@ -242,9 +260,9 @@ fn move_accounts(
     ] {
         db.execute(
             &format!(
-                "UPDATE {table} SET provider=?2 WHERE provider=?1 AND (?3 IS NULL OR endpoint=?3)"
+                "UPDATE {table} SET provider=?2 WHERE provider=?1 AND (?3 IS NULL OR endpoint=?3) AND (?4 IS NULL OR account=?4)"
             ),
-            params![old, new, endpoint],
+            params![old, new, endpoint, account],
         )?;
     }
     Ok(())
