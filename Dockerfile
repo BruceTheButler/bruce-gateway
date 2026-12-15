@@ -6,16 +6,32 @@ FROM ghcr.io/github/github-mcp-server:v2.3.0@sha256:f8ee4dedc7d5c8cb32854ab91cc9
 FROM rust:1.100.1-bookworm@sha256:e8e9a26557403bec5a37ba8b0c3f57ec0992f984ade7dee820071ab418a86b85 AS compile
 RUN apt-get update && apt-get install -y --no-install-recommends make curl ca-certificates python3 git && rm -rf /var/lib/apt/lists/*
 WORKDIR /source
-COPY Cargo.toml Cargo.lock Makefile ./
+COPY Cargo.toml Cargo.lock ./
+RUN mkdir src && printf "fn main() {}\n" > src/main.rs && cargo fetch --locked
+
+FROM compile AS test-dependencies
+ENV CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0
+RUN rustup component add rustfmt clippy \
+    && cargo clippy --locked --offline --all-targets \
+    && cargo build --locked --offline \
+    && cargo clean -p bruce-gateway
+
+FROM test-dependencies AS test
+COPY Makefile ./
 COPY src ./src
 COPY tests ./tests
 COPY repository ./repository
-RUN rustup component add rustfmt clippy && cargo fetch --locked
+# Keep per-commit test output out of the exported dependency cache.
+RUN --mount=type=bind,from=test-dependencies,source=/source/target,target=/source/target,rw make test
 
-FROM compile AS test
-RUN make test
+FROM compile AS release-dependencies
+# Compile locked dependencies against a placeholder, then discard the package output.
+RUN cargo build --release --locked --offline && cargo clean --release -p bruce-gateway
 
-FROM compile AS release
+FROM release-dependencies AS release
+COPY Makefile ./
+COPY src ./src
+COPY repository ./repository
 RUN make build-release
 
 FROM compile AS codex-cli
