@@ -1,7 +1,13 @@
 use rusqlite::Connection;
 
 // Append new migrations. The position in this list is the SQLite schema version.
-pub(super) const ALL: &[super::Migration] = &[version_001, version_002, version_003, version_004];
+pub(super) const ALL: &[super::Migration] = &[
+    version_001,
+    version_002,
+    version_003,
+    version_004,
+    version_005,
+];
 
 fn version_001(db: &Connection) -> rusqlite::Result<()> {
     // Adopt databases created by the unversioned agent-scope migration.
@@ -27,6 +33,17 @@ fn version_003(db: &Connection) -> rusqlite::Result<()> {
 
 fn version_004(db: &Connection) -> rusqlite::Result<()> {
     db.execute_batch("ALTER TABLE integration_accounts ADD COLUMN label TEXT")
+}
+
+fn version_005(db: &Connection) -> rusqlite::Result<()> {
+    db.execute_batch(
+        "CREATE INDEX updates_metrics_state ON updates(state)
+            WHERE state IN ('queued','running','steering','cancelling');
+         CREATE INDEX outbox_metrics_state ON outbox(state)
+            WHERE state IN ('pending','sending','failed','unknown');
+         CREATE INDEX approvals_metrics_status ON config_approvals(status)
+            WHERE status IN ('pending','authorized');",
+    )
 }
 
 pub(super) fn legacy_schema(conn: &Connection) -> rusqlite::Result<()> {

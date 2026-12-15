@@ -70,6 +70,20 @@ with tempfile.TemporaryDirectory() as tmp:
                     conn.execute("insert into outbox(agent_id,channel,thread,text,state) values ('bruce','D1','1.0','fixture','sending')")
                 else:
                     assert conn.execute("select state from outbox").fetchone() == ("unknown",)
+            with opener.open(base + "/metrics", timeout=2) as response:
+                assert response.headers.get_content_type() == "text/plain"
+                metrics = response.read().decode()
+            assert '# TYPE bruce_gateway_build_info gauge' in metrics
+            assert any(line.startswith('bruce_gateway_build_info{version="')
+                       and line.endswith('"} 1') for line in metrics.splitlines())
+            assert 'bruce_gateway_http_requests_total{method="POST",route="/slack/events",status="401"} 1' in metrics
+            assert 'bruce_gateway_http_request_duration_seconds_count{method="POST",route="/slack/events"} 3' in metrics
+            assert 'bruce_gateway_http_requests_in_flight 0' in metrics
+            assert 'bruce_gateway_queue_metrics_up 1' in metrics
+            assert 'bruce_gateway_turns{state="queued"} 0' in metrics
+            state = "unknown" if restart else "sending"
+            assert f'bruce_gateway_outbox_messages{{state="{state}"}} 1' in metrics
+            assert 'process_start_time_seconds ' in metrics
         finally:
             proc.kill()
             proc.wait(timeout=5)

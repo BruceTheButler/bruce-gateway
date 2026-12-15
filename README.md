@@ -37,6 +37,30 @@ The first meaningful Codex commentary update starts a Slack message in the
 thread. Later updates append to that message in order up to Slack's message
 length limit. The completed reply is posted separately.
 
+## Prometheus metrics
+
+Scrape `GET /metrics` on the primary gateway's `BRUCE_BIND` listener, which
+defaults to `127.0.0.1:8080`. This endpoint serves Prometheus text format without
+authentication. Keep it on a private monitoring network or restrict access at
+the proxy if the listener is published.
+
+- `bruce_gateway_build_info{version="…"} 1` reports the Cargo package version.
+- `bruce_gateway_http_requests_total`, `bruce_gateway_http_request_duration_seconds`,
+  and `bruce_gateway_http_requests_in_flight` cover the gateway and Settings
+  listeners. Counts include HTTP status, and the latency histogram measures time
+  to produce response headers. Both use route templates and omit probes to
+  `/healthz` and `/metrics`.
+- `bruce_gateway_slack_socket_connected`,
+  `bruce_gateway_slack_socket_connection_attempts_total`, and
+  `bruce_gateway_slack_socket_errors_total` report Socket Mode health. With Socket
+  Mode disabled the gauge and counters stay at zero.
+- `bruce_gateway_turns`, `bruce_gateway_outbox_messages`, and
+  `bruce_gateway_approvals` report current database counts by state across all
+  agents. Failed and unknown outbox rows reflect retained records. If the
+  database query fails, `bruce_gateway_queue_metrics_up` drops to zero and the
+  scrape omits the queue series while still serving other metrics.
+- Standard Linux `process_*` metrics describe the primary gateway process.
+
 ## Runtime configuration
 
 The deployment sets the Slack identity and state paths. Each agent loads

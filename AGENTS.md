@@ -28,3 +28,17 @@ When changing a failure path, exercise a representative failure and verify that 
 Register runtime settings with the gateway's existing agent-facing
 `configuration` tool and use its Slack approval flow for changes. Keep only the
 minimum bootstrap inputs in `.env`.
+
+## Prometheus metrics
+
+Add appropriate Prometheus metrics for every new feature in the same change.
+Instrument the operation boundary that knows the outcome. Use counters for
+events and failures, histograms in seconds for latency, and gauges for current
+state such as queue depth and in-flight work. For work performed by agent
+workers, ensure the primary gateway scrape reflects those workers.
+
+Use the `bruce_gateway_` prefix, bounded labels, and documented units. Use route
+templates and fixed operation or outcome names. Keep raw URLs, user and thread
+IDs, payloads, credentials, and free-form error strings out of labels. Document
+new metrics and exercise them through `/metrics`, including a representative
+failure or empty state where applicable.

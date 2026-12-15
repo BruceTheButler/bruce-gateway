@@ -27,6 +27,7 @@ mod diagnostics;
 mod executor;
 mod github;
 mod mcp;
+mod metrics;
 mod model;
 mod repository;
 mod sandbox;
@@ -546,6 +547,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 .with_state(app.clone()),
         );
     }
+    let router = router
+        .merge(
+            Router::new()
+                .route("/metrics", get(metrics::scrape))
+                .with_state(db.clone()),
+        )
+        .layer(axum::middleware::from_fn(metrics::observe_http));
     let listener = if secondary {
         None
     } else {

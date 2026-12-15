@@ -114,6 +114,7 @@ async fn connection(
         "upgrade",
         check("slack_socket", "upgrade_deadline", stream)?,
     )?;
+    let _connected = crate::metrics::socket_connected();
     eprintln!("Slack Socket Mode connected");
     while let Some(msg) = check(
         "slack_socket",
@@ -174,12 +175,14 @@ pub async fn run(app: Arc<App>, token: String) -> Result<(), Failure> {
         .map(|port| format!("http://127.0.0.1:{port}/api/apps.connections.open"));
     let mut delay = 1;
     loop {
+        crate::metrics::SOCKET_ATTEMPTS.inc();
         let started = std::time::Instant::now();
         // Don't log request errors or URLs: the WebSocket URL contains a ticket.
         if connection(app.clone(), &http, &token, fixture.as_deref())
             .await
             .is_err()
         {
+            crate::metrics::SOCKET_ERRORS.inc();
             eprintln!("component=slack_socket outcome=reconnecting backoff_seconds={delay}");
         }
         if started.elapsed() > Duration::from_secs(60) {
