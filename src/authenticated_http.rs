@@ -221,10 +221,12 @@ fn account_for_agent<'a>(
     agent: &str,
 ) -> Result<Option<&'a str>, Failure> {
     let account = connection.account.as_str();
-    let Some(service) = crate::credential_services::get(db, agent, &connection.credential_service)
-        .filter(|service| {
-            service.endpoint == connection.origin && service.kind.name() == account_kind(connection)
-        })
+    let Some(service) =
+        crate::credential_services::get(db, &crate::agents::id(), &connection.credential_service)
+            .filter(|service| {
+                service.endpoint == connection.origin
+                    && service.kind.name() == account_kind(connection)
+            })
     else {
         return Ok(None);
     };
@@ -858,11 +860,11 @@ mod tests {
         crate::credential_services::seed(
             &db,
             "family",
-            json!({"catalog":{"kind":"header","endpoint":"https://catalog.example"}}),
+            json!({"catalog":{"kind":"header","endpoint":"https://different.example"}}),
         );
         crate::credential_services::seed(
             &db,
-            "adrian",
+            &crate::agents::id(),
             json!({"catalog":{"kind":"header","endpoint":"https://catalog.example"}}),
         );
         let mut config = fixtures();
