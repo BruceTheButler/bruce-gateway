@@ -58,12 +58,11 @@ pub(super) fn migrate(db: &Connection) -> rusqlite::Result<()> {
     // Historical device tokens used this synthetic service and exact origin.
     // Preserve any separately stored credential that already used the same name.
     let github_endpoint = "https://github.com/";
-    let existing_github: bool = db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM integration_accounts WHERE provider='github' AND endpoint=?1)
-          AND EXISTS(SELECT 1 FROM integration_accounts WHERE provider='github-device' AND endpoint=?1)",
+    let has_device_credentials: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM integration_accounts WHERE provider='github-device' AND endpoint=?1)",
         [github_endpoint], |row| row.get(0),
     )?;
-    if existing_github {
+    let github_mcp_service = if has_device_credentials {
         let mut number = 1;
         let alternative = loop {
             let candidate = format!("github-imported-{number}");
@@ -72,8 +71,11 @@ pub(super) fn migrate(db: &Connection) -> rusqlite::Result<()> {
             }
             number += 1;
         };
-        move_accounts(db, "github", &alternative, Some(github_endpoint))?;
-    }
+        move_accounts(db, "github", &alternative, None)?;
+        alternative
+    } else {
+        "github".to_owned()
+    };
     move_accounts(db, "github-device", "github", Some(github_endpoint))?;
     let mut services: BTreeMap<String, BTreeMap<String, Service>> = BTreeMap::new();
     for entry in &mut settings {
@@ -100,10 +102,20 @@ pub(super) fn migrate(db: &Connection) -> rusqlite::Result<()> {
                         }
                         return Err(rusqlite::Error::InvalidQuery);
                     }
-                    options.insert("credential_service".into(), json!(owner));
+                    let service_name = if owner == "github" {
+                        &github_mcp_service
+                    } else {
+                        owner
+                    };
+                    options.insert("credential_service".into(), json!(service_name));
                 } else if let Some(service) = known.get(name) {
-                    options.insert("credential_service".into(), json!(name));
-                    agent_services.insert(name.clone(), service.clone());
+                    let service_name = if name == "github" {
+                        &github_mcp_service
+                    } else {
+                        name
+                    };
+                    options.insert("credential_service".into(), json!(service_name));
+                    agent_services.insert(service_name.clone(), service.clone());
                 }
             }
         } else {

@@ -127,6 +127,7 @@ mod tests {
         let mcp = json!({
             (long_name.clone()): {"url":"https://collision.example/mcp"},
             "disabled": {"enabled":false,"oauth_account":"missing"},
+            "github": {"url":"https://other.example/mcp","bearer":{}},
             "archive": {"url":"https://archive.example/mcp","oauth_account":"reports"},
             "reports": {"url":"https://reports.example/mcp","oauth":{
                 "authorization_url":"https://login.example/authorize","token_url":"https://login.example/token",
@@ -148,7 +149,9 @@ mod tests {
         }
         db.execute_batch(
             r#"INSERT INTO integration_accounts VALUES
-               ('http-account:shop','https://shop.example','fixture','{"kind":"bearer","token":"fixture-token"}',0,'Shop');
+               ('http-account:shop','https://shop.example','fixture','{"kind":"bearer","token":"fixture-token"}',0,'Shop'),
+               ('github-device','https://github.com/','primary','{"kind":"bearer","token":"device-token"}',1,'Device'),
+               ('github','https://other.example/mcp','other-account','{"kind":"bearer","token":"mcp-token"}',1,'MCP');
              INSERT INTO integration_account_grants VALUES ('http-account:shop','https://shop.example','fixture','primary');
              INSERT INTO integration_account_defaults VALUES ('http-account:shop','https://shop.example','primary','fixture');"#
         ).unwrap();
@@ -164,6 +167,18 @@ mod tests {
         );
         let mcp = crate::model::mcp_options_for_agent(&db, "primary").unwrap();
         assert_eq!(mcp["archive"]["credential_service"], "reports");
+        let imported = mcp["github"]["credential_service"].as_str().unwrap();
+        assert_eq!(services[imported].endpoint, "https://other.example/mcp");
+        assert_eq!(services["github"].endpoint, "https://github.com/");
+        assert_eq!(
+            crate::auth::account_access(&db, imported, "https://other.example/mcp").unwrap()[0]
+                .account,
+            "other-account"
+        );
+        assert_eq!(
+            crate::auth::account_access(&db, "github", "https://github.com/").unwrap()[0].account,
+            "primary"
+        );
         assert!(mcp["archive"].get("oauth_account").is_none());
         assert!(mcp["reports"].get("oauth").is_none());
         let raw: String = db

@@ -460,11 +460,6 @@ impl Pending {
         match crate::auth::save_github_token(&mut db.lock().expect("db lock"), &login, access) {
             Ok(true) => format!("GitHub connected as {login}."),
             Ok(false) => {
-                crate::diagnostics::event(
-                    "github",
-                    "credential_save",
-                    "credential_service_conflict",
-                );
                 "The github credential service is configured for a different endpoint or authentication type.".into()
             }
             Err(_) => {

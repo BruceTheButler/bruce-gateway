@@ -296,6 +296,7 @@ pub fn save_github_token(
             oauth: None,
         },
     )? {
+        crate::diagnostics::event("github", "credential_save", "credential_service_conflict");
         return Ok(false);
     }
     save_account(
@@ -385,8 +386,8 @@ pub fn oauth_client_secret(
 mod tests {
     use super::*;
 
-    #[test]
-    fn github_device_token_follows_the_verified_login_and_disconnect() {
+    #[tokio::test]
+    async fn github_device_token_follows_the_verified_login_and_disconnect() {
         let mut conn = rusqlite::Connection::open_in_memory().unwrap();
         crate::init(&conn).unwrap();
         conn.execute(
@@ -401,7 +402,14 @@ mod tests {
             &agent,
             serde_json::json!({"github":{"kind":"bearer","endpoint":"https://other.example/"}}),
         );
-        assert!(!save_github_token(&mut conn, "Octocat", "conflicting".into()).unwrap());
+        crate::diagnostics::TURN
+            .scope(722, async {
+                assert!(
+                    !save_github_token(&mut conn, "Octocat", "fixture-conflicting-token".into())
+                        .unwrap()
+                );
+            })
+            .await;
         assert!(
             account_access(&conn, GITHUB_CREDENTIAL_SERVICE, GITHUB_ENDPOINT)
                 .unwrap()
