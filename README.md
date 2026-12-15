@@ -333,6 +333,11 @@ trailing slash. A method of `*` allows GET, HEAD, POST, PUT, PATCH, and DELETE.
 Configure connections with the existing `configuration` tool and Slack
 approval. The setting is stored in the current gateway worker's SQLite DB.
 Apply the same definition in another worker DB when that agent needs access.
+For a managed credential shared by the agents it grants access to, set
+`account` to its saved account ID. The credential's grants determine which
+agents can discover and use the connection. Use `accounts` for existing
+per-agent mappings or when different agents need different credentials.
+
 For example, this setting grants one agent access to a status endpoint.
 
 ```json
