@@ -51,7 +51,7 @@ pub fn additional_instructions(db: &crate::Db) -> rusqlite::Result<String> {
 const MCP_SERVERS: Setting = Setting {
     key: "mcp_servers",
     label: "MCP server settings",
-    description: "Register installed MCP runtimes by name. For a custom connector, specify its executable filename. Set default_tool_policy and tool_policies per connector to allow, require_approval, or reject calls. Existing allow_tools lists are shorthand for rejecting unlisted tools. A proposal replaces the full list.",
+    description: "Register installed MCP runtimes by name. For a stdio connector, specify its executable filename. For a Streamable HTTP connector, specify its URL without an executable. Set default_tool_policy and tool_policies per connector to allow, require_approval, or reject calls. Existing allow_tools lists are shorthand for rejecting unlisted tools. A proposal replaces the full list.",
     value_schema: crate::mcp::settings_schema,
     default_raw: "{}",
     decode: |raw| serde_json::from_str(&raw),

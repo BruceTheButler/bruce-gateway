@@ -1,4 +1,5 @@
-//! Approved agent settings register trusted stdio MCP runtimes.
+//! Approved agent settings register stdio and Streamable HTTP MCP servers.
+mod http;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
@@ -26,6 +27,7 @@ const CONNECTOR_DIR: &str = "/opt/bruce-mcp";
 pub struct Server {
     name: String,
     command: String,
+    remote_url: Option<reqwest::Url>,
     args: Vec<String>,
     env: BTreeMap<String, String>,
     secret_files: BTreeMap<String, String>,
@@ -50,6 +52,7 @@ pub struct Server {
 pub struct BearerSetup {
     #[serde(default, rename = "validation_path")]
     _legacy_validation_path: Option<String>,
+    #[serde(default)]
     token_env: String,
 }
 
@@ -130,6 +133,7 @@ struct Options {
     url: Option<String>,
     executable: Option<String>,
     args: Option<Vec<String>>,
+    env: Option<BTreeMap<String, String>>,
     secret_files: Option<BTreeMap<String, String>>,
     stateful: Option<bool>,
     timeout_seconds: Option<u64>,
@@ -150,8 +154,9 @@ pub fn settings_schema(_: &[String]) -> Value {
             "enabled":{"type":"boolean"},"url":{"type":"string"},
             "executable":{"type":"string","description":"Filename of a trusted stdio executable installed in /opt/bruce-mcp"},
             "args":{"type":"array","items":{"type":"string"}},
+            "env":{"type":"object","description":"Non-secret environment variables for a stdio connector","additionalProperties":{"type":"string"}},
             "secret_files":{"type":"object","additionalProperties":{"type":"string","description":"Credential filename from the agent's MCP credential directory"}},
-            "bearer":{"type":"object","additionalProperties":false,"required":["token_env"],"properties":{
+            "bearer":{"type":"object","additionalProperties":false,"properties":{
                 "token_env":{"type":"string","description":"Connector environment variable ending in _TOKEN"}
             }},
             "credential_output":{"type":"object","additionalProperties":false,"required":["tool","token_pointer"],"properties":{
@@ -195,6 +200,7 @@ fn configured_runtime(
     if RUNTIMES.contains(&name) {
         if options.executable.is_some()
             || options.args.is_some()
+            || options.env.is_some()
             || options.secret_files.is_some()
             || options.stateful.is_some()
             || options.bearer.is_some()
@@ -205,6 +211,34 @@ fn configured_runtime(
         return builtin_runtime(name);
     }
 
+    if options.executable.is_none() && options.url.is_some() {
+        if options.args.is_some()
+            || options.env.is_some()
+            || options.secret_files.is_some()
+            || options.password_auth.is_some()
+            || options.credential_output.is_some()
+            || options
+                .bearer
+                .as_ref()
+                .is_some_and(|setup| !setup.token_env.is_empty())
+        {
+            return Err("invalid_remote_connector_options");
+        }
+        let url = endpoint(options.url.as_deref().expect("remote URL"))?;
+        if options.bearer.is_some() && url.scheme() != "https" {
+            return Err("remote bearer authentication requires HTTPS");
+        }
+        return Ok(Server {
+            name: name.into(),
+            remote_url: Some(url),
+            bearer: options.bearer.clone(),
+            stateful_connection: options
+                .stateful
+                .unwrap_or_default()
+                .then(|| tokio::sync::Mutex::new(None)),
+            ..Server::default()
+        });
+    }
     let executable = options
         .executable
         .as_deref()
@@ -214,9 +248,34 @@ fn configured_runtime(
     if args.iter().any(|arg| arg.contains('\0')) {
         return Err("invalid_connector_argument");
     }
+    let env = options.env.clone().unwrap_or_default();
+    for (key, value) in &env {
+        if key.is_empty()
+            || key.contains(['=', '\0'])
+            || value.contains('\0')
+            || key == "CONNECTOR_URL"
+            || options
+                .secret_files
+                .as_ref()
+                .is_some_and(|files| files.contains_key(key))
+            || options
+                .bearer
+                .as_ref()
+                .is_some_and(|auth| &auth.token_env == key)
+            || options
+                .password_auth
+                .as_ref()
+                .is_some_and(|auth| &auth.username_env == key || &auth.password_env == key)
+        {
+            return Err("invalid_connector_environment");
+        }
+    }
     let mut secret_files = BTreeMap::new();
     for (key, basename) in options.secret_files.iter().flatten() {
-        if !key.ends_with("_FILE")
+        if !options
+            .secret_files
+            .as_ref()
+            .is_some_and(|files| files.contains_key(key))
             || !key
                 .bytes()
                 .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit() || byte == b'_')
@@ -230,6 +289,7 @@ fn configured_runtime(
         name: name.into(),
         command: format!("{connector_dir}/{executable}"),
         args,
+        env,
         secret_files,
         editable_url: (options.bearer.is_some() || options.password_auth.is_some())
             .then(|| "CONNECTOR_URL".into()),
@@ -242,6 +302,20 @@ fn configured_runtime(
             .then(|| tokio::sync::Mutex::new(None)),
         ..Server::default()
     })
+}
+
+fn endpoint(url: &str) -> Result<reqwest::Url, &'static str> {
+    let parsed = reqwest::Url::parse(url).map_err(|_| "invalid connector URL")?;
+    if !matches!(parsed.scheme(), "http" | "https")
+        || parsed.host().is_none()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        return Err("use an HTTP or HTTPS URL without credentials, query or fragment");
+    }
+    Ok(parsed)
 }
 
 fn scope_credentials(server: &mut Server) -> Result<(), &'static str> {
@@ -275,7 +349,8 @@ fn configured_servers(value: Value, connector_dir: &str) -> Result<Vec<Server>, 
             return Err("invalid_connector_timeout");
         }
         server.timeout_seconds = options.timeout_seconds;
-        if server.bearer.as_ref().is_some_and(|setup| !setup.valid()) {
+        if server.remote_url.is_none() && server.bearer.as_ref().is_some_and(|setup| !setup.valid())
+        {
             return Err("invalid_bearer_setup");
         }
         if server
@@ -310,22 +385,13 @@ fn configured_servers(value: Value, connector_dir: &str) -> Result<Vec<Server>, 
                 .remove(&format!("{}_FILE", setup.token_env));
         }
         scope_credentials(&mut server)?;
-        if let Some(url) = options.url {
+        if let Some(url) = options.url.filter(|_| server.remote_url.is_none()) {
             let key = server
                 .editable_url
                 .as_ref()
                 .filter(|key| !server.secret_files.contains_key(*key))
                 .ok_or("this connector does not have an editable URL")?;
-            let parsed = reqwest::Url::parse(&url).map_err(|_| "invalid connector URL")?;
-            if !matches!(parsed.scheme(), "http" | "https")
-                || parsed.host().is_none()
-                || !parsed.username().is_empty()
-                || parsed.password().is_some()
-                || parsed.query().is_some()
-                || parsed.fragment().is_some()
-            {
-                return Err("use an HTTP or HTTPS URL without credentials, query or fragment");
-            }
+            let parsed = endpoint(&url)?;
             server.env.insert(key.clone(), parsed.into());
         }
         server.registration = Some(value[&name].clone());
@@ -398,8 +464,9 @@ pub fn bearer_connection(db: &rusqlite::Connection, name: &str) -> Option<String
         .ok()?
         .into_iter()
         .find(|server| server.name == name)?;
-    server.bearer?;
-    server.env.get(server.editable_url.as_ref()?).cloned()
+    server
+        .managed_target()
+        .and_then(|(url, kind)| (kind == "bearer").then_some(url))
 }
 
 pub fn bearer_connections(db: &rusqlite::Connection) -> Vec<String> {
@@ -461,7 +528,10 @@ async fn catalog_in(db: &crate::Db, connector_dir: &str, sender: Option<&str>) -
                         .remove(&format!("{}_FILE", setup.password_env));
                 }
                 server.stateful_connection = None;
-            } else if server.password_auth.is_some() && server.secret_files.is_empty() {
+            } else if (server.password_auth.is_some()
+                || (server.remote_url.is_some() && !server.linked_token))
+                && server.secret_files.is_empty()
+            {
                 crate::diagnostics::event(&server.name, "mcp_credential", "account_unavailable");
                 continue;
             }
@@ -525,6 +595,9 @@ impl Server {
         } else {
             return None;
         };
+        if let Some(url) = &self.remote_url {
+            return Some((url.to_string(), kind));
+        }
         let endpoint = self.editable_url.as_ref().and_then(|key| self.env.get(key));
         // A password connector with a fixed upstream has one scope per registration.
         match endpoint {
@@ -569,6 +642,45 @@ impl Server {
             .get(name)
             .copied()
             .unwrap_or(self.default_tool_policy)
+    }
+
+    fn credential(
+        &self,
+        db: &crate::Db,
+        account: Option<&str>,
+    ) -> std::io::Result<Option<crate::auth::AccountSecret>> {
+        use crate::auth::AccountSecret;
+        let secret = if let Some(account) = account {
+            let (endpoint, _) = self
+                .managed_target()
+                .ok_or_else(|| std::io::Error::other("Account configuration missing"))?;
+            crate::auth::account_secret(
+                &db.lock().expect("db lock"),
+                &self.name,
+                &endpoint,
+                &crate::agents::id(),
+                account,
+            )
+            .map_err(|_| {
+                crate::diagnostics::event(&self.name, "mcp_credential", "account_lookup_failed");
+                std::io::Error::other("Connector account lookup failed")
+            })?
+        } else if self.linked_token {
+            self.personal_token(db)
+                .map(|token| AccountSecret::Bearer { token })
+        } else if self.remote_url.is_none() || self.bearer.is_none() {
+            return Ok(None);
+        } else {
+            None
+        };
+        match secret {
+            Some(AccountSecret::Bearer { .. }) if self.bearer.is_some() => Ok(secret),
+            Some(AccountSecret::Password { .. }) if self.password_auth.is_some() => Ok(secret),
+            _ => {
+                crate::diagnostics::event(&self.name, "mcp_credential", "account_unavailable");
+                Err(std::io::Error::other("Connector account unavailable"))
+            }
+        }
     }
 
     fn personal_token(&self, db: &crate::Db) -> Option<String> {
@@ -944,18 +1056,51 @@ impl Server {
 }
 
 struct Connection {
-    child: Child,
     server: String,
+    transport: Transport,
+    next_call_id: u64,
+}
+
+enum Transport {
+    Stdio(Box<StdioSession>),
+    Http(Box<http::Session>),
+}
+
+struct StdioSession {
+    child: Child,
     input: ChildStdin,
     output: BufReader<ChildStdout>,
-    next_call_id: u64,
 }
 
 impl Connection {
     async fn initialize(server: &Server, db: &crate::Db, account: Option<&str>) -> Option<Self> {
-        let mut conn = Self::spawn(server, db, account)
-            .inspect_err(|error| crate::diagnostics::io_error(&server.name, "mcp_spawn", error))
-            .ok()?;
+        let secret = server.credential(db, account).ok()?;
+        let transport = if let Some(url) = &server.remote_url {
+            let token = match secret {
+                Some(crate::auth::AccountSecret::Bearer { token }) => Some(token),
+                _ => None,
+            };
+            Transport::Http(Box::new(
+                http::Session::new(url.clone(), token)
+                    .inspect_err(|_| {
+                        crate::diagnostics::event(
+                            &server.name,
+                            "mcp_initialize",
+                            "http_client_setup_failed",
+                        );
+                    })
+                    .ok()?,
+            ))
+        } else {
+            Self::spawn(server, db, secret)
+                .inspect_err(|error| crate::diagnostics::io_error(&server.name, "mcp_spawn", error))
+                .ok()?
+        };
+        let mut conn = Self {
+            server: server.name.clone(),
+            transport,
+            next_call_id: 2,
+        };
         let init = conn
             .request(
                 1,
@@ -976,12 +1121,19 @@ impl Connection {
             );
             return None;
         }
-        conn.send(json!({"jsonrpc":"2.0","method":"notifications/initialized"}))
+        if let Transport::Http(session) = &mut conn.transport {
+            session.protocol = init["protocolVersion"].as_str()?.to_owned();
+        }
+        conn.notify(json!({"jsonrpc":"2.0","method":"notifications/initialized"}))
             .await?;
         Some(conn)
     }
 
-    fn spawn(server: &Server, db: &crate::Db, account: Option<&str>) -> std::io::Result<Self> {
+    fn spawn(
+        server: &Server,
+        db: &crate::Db,
+        secret: Option<crate::auth::AccountSecret>,
+    ) -> std::io::Result<Transport> {
         let mut command = Command::new(&server.command);
         command
             .args(&server.args)
@@ -993,50 +1145,20 @@ impl Connection {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
-        if let Some(account) = account {
-            let (endpoint, _) = server
-                .managed_target()
-                .ok_or_else(|| std::io::Error::other("Account configuration missing"))?;
-            let secret = crate::auth::account_secret(
-                &db.lock().expect("db lock"),
-                &server.name,
-                &endpoint,
-                &crate::agents::id(),
-                account,
-            )
-            .map_err(|_| {
-                crate::diagnostics::event(&server.name, "mcp_credential", "account_lookup_failed");
-                std::io::Error::other("Connector account lookup failed")
-            })?;
-            match secret {
-                Some(crate::auth::AccountSecret::Bearer { token }) if server.bearer.is_some() => {
-                    command.env(
-                        &server.bearer.as_ref().expect("bearer setup").token_env,
-                        token,
-                    );
-                }
-                Some(crate::auth::AccountSecret::Password { username, password })
-                    if server.password_auth.is_some() =>
-                {
-                    let setup = server.password_auth.as_ref().expect("password setup");
-                    command
-                        .env(&setup.username_env, username)
-                        .env(&setup.password_env, password);
-                }
-                _ => {
-                    crate::diagnostics::event(
-                        &server.name,
-                        "mcp_credential",
-                        "account_unavailable",
-                    );
-                    return Err(std::io::Error::other("Connector account unavailable"));
-                }
+        match secret {
+            Some(crate::auth::AccountSecret::Bearer { token }) => {
+                command.env(
+                    &server.bearer.as_ref().expect("bearer setup").token_env,
+                    token,
+                );
             }
-        } else if let Some(setup) = server.bearer.as_ref().filter(|_| server.linked_token) {
-            let token = server
-                .personal_token(db)
-                .ok_or_else(|| std::io::Error::other("Linked connector credential required"))?;
-            command.env(&setup.token_env, token);
+            Some(crate::auth::AccountSecret::Password { username, password }) => {
+                let setup = server.password_auth.as_ref().expect("password setup");
+                command
+                    .env(&setup.username_env, username)
+                    .env(&setup.password_env, password);
+            }
+            None => {}
         }
         if server.github_oauth {
             let token = crate::github::access_token(db, None)
@@ -1055,23 +1177,20 @@ impl Connection {
                 monitor.await;
             }
         });
-        Ok(Self {
+        Ok(Transport::Stdio(Box::new(StdioSession {
             input: child.stdin.take().expect("piped stdin"),
             output: BufReader::new(child.stdout.take().expect("piped stdout")),
-            next_call_id: 2,
             child,
-            server: server.name.clone(),
-        })
+        })))
     }
 
-    async fn send(&mut self, frame: Value) -> Option<()> {
-        let mut bytes = serde_json::to_vec(&frame).ok()?;
-        bytes.push(b'\n');
-        self.input
-            .write_all(&bytes)
-            .await
-            .inspect_err(|error| crate::diagnostics::io_error(&self.server, "mcp_write", error))
-            .ok()
+    async fn notify(&mut self, frame: Value) -> Option<()> {
+        match &mut self.transport {
+            Transport::Stdio(session) => {
+                write_frame(&mut session.input, &self.server, &frame).await
+            }
+            Transport::Http(session) => session.notify(&self.server, frame).await,
+        }
     }
 
     async fn call_tool(&mut self, params: Value) -> Option<Value> {
@@ -1081,43 +1200,38 @@ impl Connection {
     }
 
     async fn request(&mut self, id: u64, method: &str, params: Value) -> Option<Value> {
-        self.send(json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}))
-            .await?;
+        let request = json!({"jsonrpc":"2.0","id":id,"method":method,"params":params});
         let frame_limit = if method == "tools/list" {
             MAX_TOOLS_LIST_FRAME
         } else {
             MAX_FRAME
         };
-        for _ in 0..32 {
-            let mut line = Vec::new();
-            let bytes = (&mut self.output)
-                .take(frame_limit)
-                .read_until(b'\n', &mut line)
-                .await
-                .inspect_err(|error| crate::diagnostics::io_error(&self.server, method, error))
-                .ok()?;
-            if line.last() != Some(&b'\n') {
-                if bytes as u64 == frame_limit {
-                    crate::diagnostics::detail(
-                        &self.server,
-                        method,
-                        "frame_limit",
-                        format_args!("limit_bytes={frame_limit}"),
-                    );
-                } else {
-                    let status = self.child.try_wait().ok().flatten();
-                    crate::diagnostics::detail(
-                        &self.server,
-                        method,
-                        "stdout_closed",
-                        format_args!("partial_frame_bytes={bytes} exit_status={status:?}"),
-                    );
-                }
-                return None;
+        let mut http_response = match &mut self.transport {
+            Transport::Stdio(session) => {
+                write_frame(&mut session.input, &self.server, &request).await?;
+                None
             }
-            let frame: Value = serde_json::from_slice(&line)
-                .inspect_err(|_| crate::diagnostics::event(&self.server, method, "invalid_json"))
-                .ok()?;
+            Transport::Http(session) => Some(session.request(&self.server, method, request).await?),
+        };
+        for _ in 0..32 {
+            let frame: Value = match &mut self.transport {
+                Transport::Stdio(session) => {
+                    read_stdio(
+                        &mut session.child,
+                        &mut session.output,
+                        &self.server,
+                        method,
+                        frame_limit,
+                    )
+                    .await?
+                }
+                Transport::Http(_) => {
+                    http_response
+                        .as_mut()?
+                        .next(&self.server, method, frame_limit)
+                        .await?
+                }
+            };
             if frame["jsonrpc"] != "2.0" {
                 crate::diagnostics::event(&self.server, method, "invalid_jsonrpc_version");
                 return None;
@@ -1144,6 +1258,54 @@ impl Connection {
         }
         None
     }
+}
+
+async fn write_frame(input: &mut ChildStdin, server: &str, frame: &Value) -> Option<()> {
+    let mut bytes = serde_json::to_vec(frame).ok()?;
+    bytes.push(b'\n');
+    input
+        .write_all(&bytes)
+        .await
+        .inspect_err(|error| crate::diagnostics::io_error(server, "mcp_write", error))
+        .ok()
+}
+
+async fn read_stdio(
+    child: &mut Child,
+    output: &mut BufReader<ChildStdout>,
+    server: &str,
+    method: &str,
+    frame_limit: u64,
+) -> Option<Value> {
+    let mut line = Vec::new();
+    let bytes = output
+        .take(frame_limit)
+        .read_until(b'\n', &mut line)
+        .await
+        .inspect_err(|error| crate::diagnostics::io_error(server, method, error))
+        .ok()?;
+    if line.last() != Some(&b'\n') {
+        if bytes as u64 == frame_limit {
+            crate::diagnostics::detail(
+                server,
+                method,
+                "frame_limit",
+                format_args!("limit_bytes={frame_limit}"),
+            );
+        } else {
+            let status = child.try_wait().ok().flatten();
+            crate::diagnostics::detail(
+                server,
+                method,
+                "stdout_closed",
+                format_args!("partial_frame_bytes={bytes} exit_status={status:?}"),
+            );
+        }
+        return None;
+    }
+    serde_json::from_slice(&line)
+        .inspect_err(|_| crate::diagnostics::event(server, method, "invalid_json"))
+        .ok()
 }
 
 async fn monitor_connector_stderr(server: &str, stderr: ChildStderr) {
@@ -1448,6 +1610,7 @@ for line in sys.stdin:
         let mut server = Server {
             name: "fixture".into(),
             command: "/bin/sh".into(),
+            remote_url: None,
             args: Vec::new(),
             env: BTreeMap::new(),
             secret_files: BTreeMap::new(),
