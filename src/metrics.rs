@@ -1,0 +1,204 @@
+use std::{sync::LazyLock, time::Instant};
+
+use axum::{
+    extract::{MatchedPath, Request, State},
+    http::{StatusCode, header},
+    middleware::Next,
+    response::{IntoResponse, Response},
+};
+use prometheus::{
+    Encoder, IntGauge, IntGaugeVec, Opts, Registry, TextEncoder, register_histogram_vec,
+    register_int_counter, register_int_counter_vec, register_int_gauge,
+};
+use rusqlite::Connection;
+
+use crate::{Db, diagnostics};
+
+static BUILD: LazyLock<IntGauge> = LazyLock::new(|| {
+    let gauge = IntGauge::with_opts(
+        Opts::new("bruce_gateway_build_info", "Gateway build information.")
+            .const_label("version", env!("CARGO_PKG_VERSION")),
+    )
+    .unwrap();
+    gauge.set(1);
+    prometheus::register(Box::new(gauge.clone())).unwrap();
+    gauge
+});
+
+static HTTP_DURATION: LazyLock<prometheus::HistogramVec> = LazyLock::new(|| {
+    register_histogram_vec!(
+        "bruce_gateway_http_request_duration_seconds",
+        "Time to produce an HTTP response.",
+        &["method", "route"]
+    )
+    .unwrap()
+});
+static HTTP_REQUESTS: LazyLock<prometheus::IntCounterVec> = LazyLock::new(|| {
+    register_int_counter_vec!(
+        "bruce_gateway_http_requests_total",
+        "Completed HTTP requests.",
+        &["method", "route", "status"]
+    )
+    .unwrap()
+});
+static HTTP_ACTIVE: LazyLock<IntGauge> = LazyLock::new(|| {
+    register_int_gauge!(
+        "bruce_gateway_http_requests_in_flight",
+        "Active HTTP requests."
+    )
+    .unwrap()
+});
+static SOCKET_CONNECTED: LazyLock<IntGauge> = LazyLock::new(|| {
+    register_int_gauge!(
+        "bruce_gateway_slack_socket_connected",
+        "Whether the Slack Socket Mode WebSocket is connected."
+    )
+    .unwrap()
+});
+pub(crate) static SOCKET_ATTEMPTS: LazyLock<prometheus::IntCounter> = LazyLock::new(|| {
+    register_int_counter!(
+        "bruce_gateway_slack_socket_connection_attempts_total",
+        "Slack Socket Mode connection attempts."
+    )
+    .unwrap()
+});
+pub(crate) static SOCKET_ERRORS: LazyLock<prometheus::IntCounter> = LazyLock::new(|| {
+    register_int_counter!(
+        "bruce_gateway_slack_socket_errors_total",
+        "Slack Socket Mode attempts or sessions that ended in error."
+    )
+    .unwrap()
+});
+
+pub(crate) struct Active(&'static IntGauge);
+
+impl Drop for Active {
+    fn drop(&mut self) {
+        self.0.dec();
+    }
+}
+
+pub(crate) fn socket_connected() -> Active {
+    SOCKET_CONNECTED.inc();
+    Active(&SOCKET_CONNECTED)
+}
+
+pub(crate) async fn observe_http(request: Request, next: Next) -> Response {
+    let route = request.extensions().get::<MatchedPath>().cloned();
+    let route = route
+        .as_ref()
+        .map(MatchedPath::as_str)
+        .unwrap_or("unmatched");
+    if matches!(route, "/metrics" | "/healthz") {
+        return next.run(request).await;
+    }
+    let method = match request.method().as_str() {
+        "GET" => "GET",
+        "HEAD" => "HEAD",
+        "POST" => "POST",
+        "PUT" => "PUT",
+        "PATCH" => "PATCH",
+        "DELETE" => "DELETE",
+        "OPTIONS" => "OPTIONS",
+        _ => "OTHER",
+    };
+    HTTP_ACTIVE.inc();
+    let _active = Active(&HTTP_ACTIVE);
+    let started = Instant::now();
+    let response = next.run(request).await;
+    HTTP_DURATION
+        .with_label_values(&[method, route])
+        .observe(started.elapsed().as_secs_f64());
+    HTTP_REQUESTS
+        .with_label_values(&[method, route, response.status().as_str()])
+        .inc();
+    response
+}
+
+fn queue_metrics(db: &Connection) -> rusqlite::Result<Registry> {
+    let registry = Registry::new();
+    // These predicates match the partial indexes in the database migration.
+    for (name, help, states, sql) in [
+        (
+            "bruce_gateway_turns",
+            "Agent turns by active state across all agents.",
+            &["queued", "running", "steering", "cancelling"][..],
+            "SELECT state, count(*) FROM updates
+             WHERE state IN ('queued','running','steering','cancelling') GROUP BY state",
+        ),
+        (
+            "bruce_gateway_outbox_messages",
+            "Slack outbox messages by outstanding or unsuccessful state across all agents.",
+            &["pending", "sending", "failed", "unknown"][..],
+            "SELECT state, count(*) FROM outbox
+             WHERE state IN ('pending','sending','failed','unknown') GROUP BY state",
+        ),
+        (
+            "bruce_gateway_approvals",
+            "Unresolved gateway approvals across all agents.",
+            &["pending", "authorized"][..],
+            "SELECT status, count(*) FROM config_approvals
+             WHERE status IN ('pending','authorized') GROUP BY status",
+        ),
+    ] {
+        let gauge = IntGaugeVec::new(Opts::new(name, help), &["state"]).unwrap();
+        for state in states {
+            gauge.with_label_values(&[state]).set(0);
+        }
+        let mut statement = db.prepare_cached(sql)?;
+        let mut rows = statement.query([])?;
+        while let Some(row) = rows.next()? {
+            let state: String = row.get(0)?;
+            gauge.with_label_values(&[&state]).set(row.get(1)?);
+        }
+        registry.register(Box::new(gauge)).unwrap();
+    }
+    Ok(registry)
+}
+
+pub(crate) async fn scrape(State(db): State<Db>) -> Response {
+    LazyLock::force(&BUILD);
+    LazyLock::force(&HTTP_ACTIVE);
+    LazyLock::force(&SOCKET_CONNECTED);
+    LazyLock::force(&SOCKET_ATTEMPTS);
+    LazyLock::force(&SOCKET_ERRORS);
+
+    let (registry, queue_up) = match tokio::task::spawn_blocking(move || {
+        queue_metrics(&db.lock().expect("db lock"))
+    })
+    .await
+    {
+        Ok(Ok(registry)) => (registry, 1),
+        Ok(Err(error)) => {
+            diagnostics::detail(
+                "metrics",
+                "read_queues",
+                "sqlite_error",
+                format_args!("sqlite_code={:?}", error.sqlite_error_code()),
+            );
+            (Registry::new(), 0)
+        }
+        Err(_) => {
+            diagnostics::event("metrics", "read_queues", "task_failed");
+            (Registry::new(), 0)
+        }
+    };
+    let gauge = IntGauge::new(
+        "bruce_gateway_queue_metrics_up",
+        "Whether queue metrics were collected successfully.",
+    )
+    .unwrap();
+    gauge.set(queue_up);
+    registry.register(Box::new(gauge)).unwrap();
+    let mut families = prometheus::gather();
+    families.extend(registry.gather());
+
+    let encoder = TextEncoder::new();
+    match encoder.encode_to_string(&families) {
+        Ok(body) => ([(header::CONTENT_TYPE, encoder.format_type())], body).into_response(),
+        Err(_) => {
+            diagnostics::event("metrics", "encode", "text_encoding_failed");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+    }
+}

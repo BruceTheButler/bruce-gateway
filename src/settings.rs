@@ -184,7 +184,8 @@ impl Web {
             )
             .route("/settings/api/identities", get(list).post(save))
             .layer(DefaultBodyLimit::max(4096))
-            .with_state(self.clone());
+            .with_state(self.clone())
+            .layer(axum::middleware::from_fn(crate::metrics::observe_http));
         tokio::select! {
             result = axum::serve(listener, router) => result,
             _ = self.resolve_pending() => Ok(()),
