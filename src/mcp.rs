@@ -1049,11 +1049,9 @@ impl Connection {
         let mut child = command.spawn()?;
         let stderr = child.stderr.take().expect("piped stderr");
         let name = server.name.clone();
-        let personal =
-            server.linked_token || account.is_some() || server.credential_output.is_some();
         let turn = crate::diagnostics::TURN.try_with(|id| *id).ok();
         tokio::spawn(async move {
-            let monitor = monitor_connector_stderr(&name, stderr, personal);
+            let monitor = monitor_connector_stderr(&name, stderr);
             if let Some(turn) = turn {
                 crate::diagnostics::TURN.scope(turn, monitor).await;
             } else {
@@ -1151,14 +1149,14 @@ impl Connection {
     }
 }
 
-async fn monitor_connector_stderr(server: &str, stderr: ChildStderr, personal: bool) {
+async fn monitor_connector_stderr(server: &str, stderr: ChildStderr) {
     let mut stderr = BufReader::new(stderr);
     let mut line = Vec::new();
     loop {
         line.clear();
         match (&mut stderr).take(4096).read_until(b'\n', &mut line).await {
             Ok(0) => return,
-            Ok(_) if !personal => {
+            Ok(_) => {
                 let message = String::from_utf8_lossy(line.strip_suffix(b"\n").unwrap_or(&line));
                 crate::diagnostics::detail(
                     server,
@@ -1167,7 +1165,6 @@ async fn monitor_connector_stderr(server: &str, stderr: ChildStderr, personal: b
                     format_args!("message={message:?}"),
                 );
             }
-            Ok(_) => {}
             Err(error) => {
                 crate::diagnostics::io_error(server, "mcp_connector_stderr", &error);
                 return;
@@ -1182,6 +1179,20 @@ mod tests {
 
     fn configured(value: Value) -> Result<Vec<Server>, &'static str> {
         configured_servers(value, CONNECTOR_DIR)
+    }
+
+    #[tokio::test]
+    async fn connector_stderr_survives_startup_failure() {
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", "printf 'startup refused\\nsecond line' >&2; exit 1"])
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let stderr = child.stderr.take().unwrap();
+        crate::diagnostics::TURN
+            .scope(42, monitor_connector_stderr("fixture", stderr))
+            .await;
+        assert_eq!(child.wait().await.unwrap().code(), Some(1));
     }
 
     #[test]
