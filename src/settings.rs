@@ -1,4 +1,5 @@
 mod managed;
+mod oauth;
 use crate::{App, slack_api::SlackApi};
 use axum::{
     Json, Router,
@@ -117,6 +118,7 @@ pub struct Web {
     slack: SlackApi,
     client: reqwest::Client,
     keys: Arc<Mutex<Option<CachedKeys>>>,
+    oauth: Arc<Mutex<oauth::PendingFlows>>,
 }
 
 type Failure = (StatusCode, &'static str);
@@ -136,6 +138,7 @@ fn reply(result: ResultWeb<Response>) -> Response {
     });
     let headers = response.headers_mut();
     headers.insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
+    headers.insert(header::REFERRER_POLICY, "no-referrer".parse().unwrap());
     headers.insert(header::X_CONTENT_TYPE_OPTIONS, "nosniff".parse().unwrap());
     headers.insert(header::CONTENT_SECURITY_POLICY,
         "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'".parse().unwrap());
@@ -152,6 +155,7 @@ impl Web {
                 .redirect(reqwest::redirect::Policy::none())
                 .build()?,
             keys: Arc::default(),
+            oauth: Arc::default(),
         })
     }
 
@@ -169,6 +173,11 @@ impl Web {
             .route("/settings/connections/{connector}", get(connection_page))
             .route("/settings/accounts/{connector}", get(managed::page))
             .route("/settings/accounts.js", get(managed::script))
+            .route(
+                "/settings/api/accounts/{connector}/oauth",
+                axum::routing::post(oauth::start),
+            )
+            .route(oauth::CALLBACK, get(oauth::callback))
             .route(
                 "/settings/api/accounts/{connector}",
                 get(managed::status)

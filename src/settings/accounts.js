@@ -4,6 +4,8 @@ const node = id => document.getElementById(id);
 const form = node('account-form');
 const saved = node('saved');
 const notice = node('notice');
+const context = new URLSearchParams(location.search);
+const oauthUrl = '/settings/api/accounts/' + encodeURIComponent(connector) + '/oauth' + location.search;
 let model;
 node('heading').textContent = connector + ' accounts';
 
@@ -46,8 +48,18 @@ function selectAccount() {
   node('secret').required = !account && model.kind !== 'cookies';
   node('cookies').value = '';
   node('cookies').required = !account && model.kind === 'cookies';
+  const oauth = model.kind === 'oauth';
+  if (oauth) node('secret').required = false;
+  node('save-account').hidden = oauth && !account;
+  node('connect-oauth').hidden = !oauth;
+  node('connect-oauth').textContent = account ? 'Reconnect' : 'Authorise account';
+  if (oauth) {
+    node('credential-fields').hidden = Boolean(account);
+    node('credential-saved').textContent = 'OAuth grant saved';
+    node('change-credential').textContent = 'Change OAuth client secret';
+  }
   node('username').required = !account && model.kind === 'password';
-  for (const [container, selected] of [['grants', account?.agents], ['defaults', account?.defaults]]) {
+  for (const [container, selected] of [['grants', account?.agents ?? (oauth ? [model.agent] : [])], ['defaults', account?.defaults]]) {
     for (const input of node(container).querySelectorAll('input')) input.checked = Boolean(selected?.includes(input.value));
   }
   refreshScope();
@@ -76,8 +88,8 @@ async function load(selection) {
   const password = model.kind === 'password';
   node('username-label').hidden = !password;
   node('username').required = password;
-  node('secret-label').textContent = {password: 'Password', header: 'Complete header value'}[model.kind] ?? 'Access token';
-  node('secret').maxLength = model.kind === 'header' ? 8192 : 2048;
+  node('secret-label').textContent = {password: 'Password', oauth: 'OAuth client secret', header: 'Complete header value'}[model.kind] ?? 'Access token';
+  node('secret').maxLength = ['header', 'oauth'].includes(model.kind) ? 8192 : 2048;
   node('cookie-label').hidden = model.kind !== 'cookies';
   selectAccount();
   node('accounts').hidden = false;
@@ -85,13 +97,37 @@ async function load(selection) {
 saved.addEventListener('change',selectAccount);
 node('all').addEventListener('change',refreshScope);
 node('grants').addEventListener('change',refreshScope);
+function access() {
+  return {account:saved.value,label:node('label').value,all_agents:node('all').checked,agents:choices('grants'),defaults:choices('defaults')};
+}
+async function connectOAuth() {
+  if (!form.reportValidity()) return;
+  const button = node('connect-oauth');
+  button.disabled = true;
+  try {
+    const response = await fetch(oauthUrl, {
+      method:'POST',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({access:access(),client_secret:node('secret').value.trim()})
+    });
+    const result = await response.json();
+    if (!response.ok) {
+      throw new Error(result.error === 'oauth_client_secret_required'
+        ? 'Enter the OAuth client secret to authorise this account.'
+        : 'Could not start sign-in. Check the account settings and try again.');
+    }
+    node('secret').value = '';
+    location.assign(result.authorization_url);
+  } catch(error) { notice.textContent = error.message; }
+  finally { button.disabled = false; }
+}
+node('connect-oauth').addEventListener('click', connectOAuth);
 form.addEventListener('submit', async event => {
   event.preventDefault();
-  const button = form.querySelector('button');
+  if (model.kind === 'oauth' && !saved.value) return connectOAuth();
+  const button = node('save-account');
   button.disabled = true;
-  const account = saved.value;
   const value = node(model.kind === 'cookies' ? 'cookies' : 'secret').value;
-  const secret = value ? {
+  const secret = value && model.kind !== 'oauth' ? {
     password: {kind:'password',username:node('username').value,password:value},
     bearer: {kind:'bearer',token:value.trim()},
     header: {kind:'header',value:value.trim()},
@@ -99,7 +135,7 @@ form.addEventListener('submit', async event => {
   }[model.kind] : null;
   try {
     const result = await request({method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({
-      access:{account,label:node('label').value,all_agents:node('all').checked,agents:choices('grants'),defaults:choices('defaults')},secret
+      access:access(),secret
     })});
     node('secret').value = '';
     node('cookies').value = '';
@@ -134,4 +170,15 @@ node('delete-account').addEventListener('click', async () => {
     button.disabled = false;
   }
 });
-load(new URLSearchParams(location.search).get('account') ?? undefined).then(() => { notice.textContent = ''; }).catch(error => { notice.textContent = error.message; });
+load(context.get('account') ?? undefined).then(() => {
+  notice.textContent = ({
+    authorized:'Account authorised. Try a read-only tool to verify the connection.',
+    denied:'Sign-in was cancelled or refused.',
+    failed:'Could not complete sign-in. Check the client registration and try again.'
+  })[context.get('oauth')] ?? '';
+  if (context.has('oauth')) {
+    const clean = new URL(location.href);
+    clean.searchParams.delete('oauth');
+    history.replaceState(null, '', clean);
+  }
+}).catch(error => { notice.textContent = error.message; });

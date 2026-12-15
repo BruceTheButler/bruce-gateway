@@ -29,6 +29,7 @@ mod github;
 mod mcp;
 mod metrics;
 mod model;
+mod oauth;
 mod repository;
 mod sandbox;
 mod settings;

@@ -74,3 +74,43 @@ integration account store, scoped to the signing-in agent. GitHub MCP,
 authenticated HTTP and Git transport use that credential. Treat database backups
 as credential-bearing. After upgrading from file-backed GitHub sign-in, sign in
 again.
+
+### Remote MCP sign-in
+
+Register an HTTPS Streamable HTTP endpoint with an OAuth profile in the
+approved `mcp_servers` setting. The profile contains public configuration
+only. Register the Settings origin plus `/settings/oauth/callback` with the
+authorization server. For example:
+
+```json
+{
+  "reports": {
+    "url": "https://reports.example/mcp",
+    "oauth": {
+      "authorization_url": "https://login.example/authorize",
+      "token_url": "https://login.example/token",
+      "client_id": "reports-client",
+      "scopes": ["reports.read"]
+    },
+    "allow_tools": ["search_reports"]
+  }
+}
+```
+
+The profile supports client-secret POST authentication, authorization code
+with S256 PKCE, and optional `authorization_params` for issuer-specific
+consent parameters. Supply the client secret on the account page in Settings.
+Choose the agent access and select **Authorise account**. Settings reports
+when the grant is saved. Verify access with a real read-only MCP call.
+
+A grant belongs to its connector, endpoint and OAuth profile. The account
+store holds its client secret and tokens with the existing agent grants.
+The gateway refreshes an expiring token before use when a refresh token is
+available. Use **Reconnect** on the same account to replace the grant.
+
+If several HTTPS MCP endpoints accept the same OAuth grant, register the OAuth
+profile on one enabled connection. Set `oauth_account` to that registration
+name on each additional connection and specify its own `url`. Each connection
+has its own tool policies. Settings manages consent and agent access on the
+registration that owns the grant. Use only endpoints intended to receive the
+same token.
