@@ -221,19 +221,26 @@ fn account_for_agent<'a>(
     agent: &str,
 ) -> Result<Option<&'a str>, Failure> {
     let account = connection.account.as_str();
-    let Some(service) =
-        crate::credential_services::get(db, &crate::agents::id(), &connection.credential_service)
-            .filter(|service| {
-                service.endpoint == connection.origin
-                    && service.kind.name() == account_kind(connection)
-            })
-    else {
-        return Ok(None);
+    let service =
+        crate::credential_services::get(db, &crate::agents::id(), &connection.credential_service);
+    let reason = match &service {
+        None => Some("credential_service_missing"),
+        Some(service) if service.endpoint != connection.origin => {
+            Some("credential_service_endpoint_mismatch")
+        }
+        Some(service) if service.kind.name() != account_kind(connection) => {
+            Some("credential_service_kind_mismatch")
+        }
+        Some(_) => None,
     };
+    if let Some(reason) = reason {
+        crate::diagnostics::event("authenticated_http", "credential_binding", reason);
+        return Ok(None);
+    }
     let installed = crate::auth::account_secret(
         db,
         &connection.credential_service,
-        &service.endpoint,
+        &connection.origin,
         agent,
         account,
     )
@@ -853,8 +860,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_single_account_uses_credential_grants() {
+    #[tokio::test]
+    async fn a_single_account_uses_credential_grants() {
         let mut db = rusqlite::Connection::open_in_memory().unwrap();
         crate::init(&db).unwrap();
         crate::credential_services::seed(
@@ -897,6 +904,16 @@ mod tests {
             Ok(Some("reader"))
         );
         assert_eq!(account_for_agent(&db, catalog, "adrian"), Ok(None));
+        crate::credential_services::seed(
+            &db,
+            &crate::agents::id(),
+            json!({"catalog":{"kind":"header","endpoint":"https://fixture-private-mismatch.example"}}),
+        );
+        crate::diagnostics::TURN
+            .scope(723, async {
+                assert_eq!(account_for_agent(&db, catalog, "family"), Ok(None));
+            })
+            .await;
     }
 
     #[tokio::test]

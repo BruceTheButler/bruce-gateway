@@ -164,16 +164,26 @@ mod tests {
              INSERT INTO integration_account_grants VALUES ('http-account:shop','https://shop.example','fixture','primary');
              INSERT INTO integration_account_defaults VALUES ('http-account:shop','https://shop.example','primary','fixture');"#
         ).unwrap();
+        let current_agent = crate::agents::id();
         if existing_device {
-            db.execute_batch(r#"INSERT INTO integration_accounts VALUES
-                ('github-device','https://github.com/','primary','{"kind":"bearer","token":"device-token"}',0,'Device');
-                INSERT INTO integration_account_grants VALUES ('github-device','https://github.com/','primary','primary');
-                INSERT INTO agent_settings VALUES ('primary','github_username','"octocat"');"#).unwrap();
-        }
-        if all_agents {
-            db.execute_batch("UPDATE integration_accounts SET all_agents=1
-                WHERE provider='github-device' AND account='primary';
-                DELETE FROM integration_account_grants WHERE provider='github-device' AND account='primary';").unwrap();
+            db.execute(
+                r#"INSERT INTO integration_accounts VALUES
+                   ('github-device','https://github.com/',?1,'{"kind":"bearer","token":"device-token"}',?2,'octocat')"#,
+                rusqlite::params![current_agent, all_agents],
+            ).unwrap();
+            if !all_agents {
+                db.execute(
+                    "INSERT INTO integration_account_grants VALUES
+                    ('github-device','https://github.com/',?1,?1)",
+                    [&current_agent],
+                )
+                .unwrap();
+            }
+            db.execute(
+                "INSERT INTO agent_settings VALUES (?1,'github_username',?2)",
+                rusqlite::params![current_agent, r#""octocat""#],
+            )
+            .unwrap();
         }
         migrate(&db).unwrap();
         migrate(&db).unwrap();
@@ -196,9 +206,8 @@ mod tests {
         assert_eq!(mcp["github-device"]["credential_service"], "github-device");
         let imported = mcp["github"]["credential_service"].as_str().unwrap();
         assert_eq!(services[imported].endpoint, "https://other.example/mcp");
-        if existing_device {
-            assert_eq!(services["github"].endpoint, "https://github.com/");
-        }
+        assert!(!services.contains_key("github"));
+        assert!(crate::credential_services::encode(json!(services), &[]).is_ok());
         assert_eq!(
             crate::auth::account_access(&db, imported, "https://other.example/mcp").unwrap()[0]
                 .account,
@@ -208,7 +217,7 @@ mod tests {
             assert_eq!(
                 crate::auth::account_access(&db, "github", "https://github.com/").unwrap()[0]
                     .account,
-                "primary"
+                current_agent
             );
         } else {
             assert!(!services.contains_key("github"));
@@ -256,6 +265,13 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+        if existing_device {
+            let db = crate::Db::new(std::sync::Mutex::new(db));
+            assert_eq!(
+                crate::auth::github_token(&db, Some("octocat")).as_deref(),
+                Some("device-token")
+            );
+        }
     }
 
     #[test]
