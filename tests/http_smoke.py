@@ -83,6 +83,9 @@ with tempfile.TemporaryDirectory() as tmp:
             assert 'bruce_gateway_turns{state="queued"} 0' in metrics
             state = "unknown" if restart else "sending"
             assert f'bruce_gateway_outbox_messages{{state="{state}"}} 1' in metrics
+            assert 'bruce_gateway_websocket_active_sessions 0' in metrics
+            assert 'bruce_gateway_websocket_operations_total{operation="connect",outcome="failure"} 0' in metrics
+            assert 'bruce_gateway_websocket_operation_duration_seconds_count{operation="receive",outcome="success"} 0' in metrics
             assert 'process_start_time_seconds ' in metrics
         finally:
             proc.kill()

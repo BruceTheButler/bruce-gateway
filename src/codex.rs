@@ -682,7 +682,7 @@ async fn run(
                 } else if let Some(api) = slack.api.filter(|_| tool == Some("slack_api")) {
                     api.call(&db, origin, args).await
                 } else if tool == Some("authenticated_http") {
-                    crate::authenticated_http::call(&db, slack.requester, args).await
+                    crate::authenticated_http::call(&db, slack.requester, origin, args).await
                 } else if tool == Some("configuration") {
                     crate::model::config_call(&db, args, &models, origin)
                 } else if tool == Some("image_gen") {

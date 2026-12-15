@@ -352,6 +352,43 @@ same managed account. For checked sessions the gateway treats checks as
 read-only and persists renewal updates. Existing file-backed connections
 need a credential provisioned through Settings.
 
+### WebSocket sessions
+
+An authenticated HTTP connection can opt in to a WebSocket on the same
+HTTPS origin. Set `authentication.kind` to `bearer` and save the raw token
+in the connection's managed account. The gateway adds the HTTP Bearer
+prefix for REST and supplies the raw token in the WebSocket handshake.
+`linked_bearer` also works for sessions tied to the requesting Slack user.
+
+Set `websocket.path` to the exact socket path and `websocket.auth` to
+`challenge`, `message`, `token_field`, and `accept`. The challenge and
+accept objects match top-level fields in the service's JSON messages.
+The gateway adds the credential to the message under `token_field`.
+TLS is required and redirects are rejected. Configuration and transcripts
+only need the handshake shape, without the token.
+
+Call `authenticated_http` with `action: "request"`, the connection name, and
+a `websocket` object instead of HTTP arguments.
+
+- `connect` takes `duration_ms` and returns a connection ID and lease expiry
+  as `expires_at_unix_ms`.
+- `send` takes that ID and one of `text` or binary `base64`.
+- `receive` takes that ID and waits up to 20 seconds for the next message.
+  A timeout leaves the connection open.
+- `extend` takes the ID and resets its lease with `duration_ms`.
+- `disconnect` takes the ID and closes the session.
+
+Handles belong to the requesting agent, sender and thread. The gateway
+rechecks account access on each operation. Leases are limited to five
+minutes at a time and cannot survive a gateway restart. Each worker supports
+up to 16 concurrent sessions, with up to 32 unread messages per session and
+64 KiB per message. A full queue closes the session.
+
+Prometheus exposes `bruce_gateway_websocket_active_sessions`,
+`bruce_gateway_websocket_operations_total`,
+`bruce_gateway_websocket_operation_duration_seconds` and
+`bruce_gateway_websocket_sessions_closed_total` across agent workers.
+
 ### Use the gateway's GitHub sign-in for HTTP
 
 GitHub HTTP connections can use the same gateway-managed sign-in as a GitHub

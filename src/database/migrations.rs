@@ -7,6 +7,7 @@ pub(super) const ALL: &[super::Migration] = &[
     version_003,
     version_004,
     version_005,
+    version_006,
 ];
 
 fn version_001(db: &Connection) -> rusqlite::Result<()> {
@@ -44,6 +45,10 @@ fn version_005(db: &Connection) -> rusqlite::Result<()> {
          CREATE INDEX approvals_metrics_status ON config_approvals(status)
             WHERE status IN ('pending','authorized');",
     )
+}
+
+fn version_006(db: &Connection) -> rusqlite::Result<()> {
+    db.execute_batch(include_str!("006-websocket-metrics.sql"))
 }
 
 pub(super) fn legacy_schema(conn: &Connection) -> rusqlite::Result<()> {

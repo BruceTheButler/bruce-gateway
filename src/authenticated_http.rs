@@ -1,3 +1,5 @@
+mod websocket;
+
 use crate::auth::AccountSecret;
 use cookie_store::CookieStore;
 use reqwest::{
@@ -20,6 +22,7 @@ struct Connection {
     routes: Vec<Route>,
     accounts: BTreeMap<String, String>,
     authentication: Authentication,
+    websocket: Option<websocket::Config>,
 }
 
 #[derive(Deserialize, Serialize, PartialEq)]
@@ -38,6 +41,7 @@ enum Authentication {
     #[serde(rename = "github_oauth")]
     GitHubOAuth,
     LinkedBearer,
+    Bearer,
     Cookies {
         check: Option<SessionCheck>,
     },
@@ -58,10 +62,11 @@ enum Call {
     List {},
     Request {
         connection: String,
-        method: String,
-        path: String,
+        method: Option<String>,
+        path: Option<String>,
         query: Option<BTreeMap<String, String>>,
         body: Option<Value>,
+        websocket: Option<Box<websocket::Operation>>,
     },
 }
 
@@ -116,7 +121,7 @@ fn parse(value: Value) -> Result<Connections, &'static str> {
     for (name, connection) in &connections {
         if !identifier(name)
             || origin(&connection.origin).is_none()
-            || connection.routes.is_empty()
+            || (connection.routes.is_empty() && connection.websocket.is_none())
             || connection
                 .accounts
                 .iter()
@@ -127,6 +132,13 @@ fn parse(value: Value) -> Result<Connections, &'static str> {
             })
         {
             return Err("invalid HTTP connection, origin, routes or account binding");
+        }
+        if let Some(websocket) = &connection.websocket {
+            websocket.validate()?;
+            match &connection.authentication {
+                Authentication::LinkedBearer | Authentication::Bearer => {}
+                _ => return Err("WebSocket authentication requires bearer or linked_bearer"),
+            }
         }
         match &connection.authentication {
             Authentication::GitHubOAuth if connection.origin != "https://api.github.com" => {
@@ -167,12 +179,14 @@ pub fn schema(_: &[String]) -> Value {
                 "path":{"type":"string","description":"Exact path or a path ending in /{id} for one numeric segment"}
             },"additionalProperties":false}},
             "accounts":{"type":"object","description":"Runtime agent IDs mapped to credential names or the expected GitHub login (lowercase)","additionalProperties":{"type":"string"}},
+            "websocket":websocket::config_schema(),
             "authentication":{"oneOf":[
                 {"type":"object","required":["kind","name"],"properties":{"kind":{"const":"header"},"name":{"type":"string"}},"additionalProperties":false},
                 {"type":"object","required":["kind"],"properties":{"kind":{"const":"cookies"},"check":{
                     "type":"object","required":["path","pointer","equals","renew_path"],"additionalProperties":false,
                     "properties":{"path":{"type":"string"},"pointer":{"type":"string"},"equals":{},"renew_path":{"type":"string"}}
                 }},"additionalProperties":false},
+                {"type":"object","required":["kind"],"properties":{"kind":{"const":"bearer"}},"additionalProperties":false},
                 {"type":"object","required":["kind"],"properties":{"kind":{"const":"linked_bearer"}},"additionalProperties":false},
                 {"type":"object","required":["kind"],"properties":{"kind":{"const":"github_oauth"}},"additionalProperties":false}
             ]}
@@ -194,6 +208,7 @@ const ACCOUNT_PREFIX: &str = "http-account:";
 fn account_kind(connection: &Connection) -> Option<&'static str> {
     match connection.authentication {
         Authentication::Header { .. } => Some("header"),
+        Authentication::Bearer => Some("bearer"),
         Authentication::Cookies { .. } => Some("cookies"),
         _ => None,
     }
@@ -261,18 +276,24 @@ pub fn bearer_connections(db: &rusqlite::Connection) -> Vec<String> {
 
 pub fn tool() -> Value {
     json!({"type":"function","name":"authenticated_http",
-        "description":"List authenticated HTTP connections available to this agent, or make an allowed JSON request. Credentials are selected by the gateway.",
+        "description":"List authenticated HTTP connections available to this agent, or make an allowed JSON request or use a configured WebSocket. Credentials are selected by the gateway.",
         "inputSchema":{"type":"object","required":["action"],"additionalProperties":false,"properties":{
             "action":{"enum":["list","request"]},"connection":{"type":"string"},"method":{"type":"string"},
             "path":{"type":"string","description":"Relative API path beginning with /, without a query string"},
-            "query":{"type":"object","additionalProperties":{"type":"string"}},"body":{}
+            "query":{"type":"object","additionalProperties":{"type":"string"}},"body":{},
+            "websocket":websocket::operation_schema()
         }}
     })
 }
 
-pub async fn call(db: &crate::Db, sender: Option<&str>, args: &Value) -> Value {
+pub async fn call(
+    db: &crate::Db,
+    sender: Option<&str>,
+    origin: (&str, &str),
+    args: &Value,
+) -> Value {
     let agent = crate::agents::id();
-    match execute(db, &agent, sender, args).await {
+    match execute(db, &agent, sender, origin, args).await {
         Ok(result) => result,
         Err((stage, reason)) => {
             crate::diagnostics::event("authenticated_http", stage, reason);
@@ -285,6 +306,7 @@ async fn execute(
     db: &crate::Db,
     agent: &str,
     sender: Option<&str>,
+    origin: (&str, &str),
     args: &Value,
 ) -> Result<Value, Failure> {
     let action =
@@ -296,12 +318,19 @@ async fn execute(
         path,
         query,
         body,
+        websocket,
     } = action
     else {
         let list: Vec<_> = config
             .iter()
             .filter(|(_, c)| c.accounts.contains_key(agent))
-            .map(|(name, c)| json!({"connection":name,"origin":c.origin,"routes":c.routes}))
+            .map(|(name, c)| {
+                let mut entry = json!({"connection":name,"origin":c.origin,"routes":c.routes});
+                if let Some(websocket) = &c.websocket {
+                    entry["websocket"] = json!({"path":websocket.path});
+                }
+                entry
+            })
             .collect();
         return Ok(json!({"connections":list}));
     };
@@ -312,6 +341,54 @@ async fn execute(
         .accounts
         .get(agent)
         .ok_or(("authorize", "connection_unavailable"))?;
+    let provider = format!("{ACCOUNT_PREFIX}{name}");
+    let credential = || {
+        let db = db.lock().expect("db lock");
+        if configured_connections(&db)?.get(&name) != Some(connection) {
+            return Err(("authorize", "connection_configuration_changed"));
+        }
+        crate::auth::account_secret(&db, &provider, &connection.origin, agent, account)
+            .map_err(|_| ("credential", "credential_lookup_failed"))?
+            .ok_or(("credential", "credential_unavailable"))
+    };
+    let managed_bearer = || match credential()? {
+        AccountSecret::Bearer { token } => Ok(token),
+        _ => Err(("credential", "invalid_bearer_credential")),
+    };
+    let linked_bearer = || {
+        let sender = sender.ok_or(("credential", "linked_slack_sender_required"))?;
+        let db = db.lock().expect("db lock");
+        if configured_connections(&db)?.get(&name) != Some(connection) {
+            return Err(("authorize", "connection_configuration_changed"));
+        }
+        crate::auth::token_for_sender(&db, &format!("http:{name}"), &connection.origin, sender)
+            .map_err(|_| ("credential", "credential_lookup_failed"))?
+            .ok_or(("credential", "linked_bearer_required"))
+    };
+    if let Some(operation) = websocket {
+        if method.is_some() || path.is_some() || query.is_some() || body.is_some() {
+            return Err(("arguments", "websocket_with_http_arguments"));
+        }
+        let scope = websocket::Scope {
+            agent,
+            sender,
+            origin,
+            connection: &name,
+            endpoint: &connection.origin,
+            account,
+        };
+        return websocket::run(db, scope, connection.websocket.as_ref(), *operation, || {
+            match &connection.authentication {
+                Authentication::LinkedBearer => linked_bearer(),
+                Authentication::Bearer => managed_bearer(),
+                _ => Err(("credential", "invalid_websocket_credential")),
+            }
+        })
+        .await;
+    }
+    let (Some(method), Some(path)) = (method, path) else {
+        return Err(("arguments", "invalid_arguments"));
+    };
     if !identifier(agent)
         || !path_valid(&path)
         || !connection.routes.iter().any(|r| r.permits(&method, &path))
@@ -336,16 +413,6 @@ async fn execute(
     if !query.is_empty() {
         url.query_pairs_mut().extend_pairs(query);
     }
-    let provider = format!("{ACCOUNT_PREFIX}{name}");
-    let credential = || {
-        let db = db.lock().expect("db lock");
-        if configured_connections(&db)?.get(&name) != Some(connection) {
-            return Err(("authorize", "connection_configuration_changed"));
-        }
-        crate::auth::account_secret(&db, &provider, &connection.origin, agent, account)
-            .map_err(|_| ("credential", "credential_lookup_failed"))?
-            .ok_or(("credential", "credential_unavailable"))
-    };
     let client = client()?;
     let method =
         Method::from_bytes(method.as_bytes()).map_err(|_| ("arguments", "invalid_method"))?;
@@ -376,25 +443,11 @@ async fn execute(
             )
             .await
         }
+        Authentication::Bearer => {
+            send(request.bearer_auth(managed_bearer()?), "request", None).await
+        }
         Authentication::LinkedBearer => {
-            let sender = sender.ok_or(("credential", "linked_slack_sender_required"))?;
-            let token = {
-                let db = db.lock().expect("db lock");
-                // Recheck the approved connection before releasing a stored token.
-                let current = configured_connections(&db)?;
-                if current.get(&name) != Some(connection) {
-                    return Err(("authorize", "connection_configuration_changed"));
-                }
-                crate::auth::token_for_sender(
-                    &db,
-                    &format!("http:{name}"),
-                    &connection.origin,
-                    sender,
-                )
-                .map_err(|_| ("credential", "credential_lookup_failed"))?
-                .ok_or(("credential", "linked_bearer_required"))?
-            };
-            send(request.bearer_auth(token), "request", None).await
+            send(request.bearer_auth(linked_bearer()?), "request", None).await
         }
         Authentication::Header { name } => {
             let AccountSecret::Header { value: key } = credential()? else {
@@ -650,9 +703,15 @@ mod tests {
         )
         .unwrap();
         let db = Arc::new(Mutex::new(db));
-        let result = execute(&db, "family", Some("U1"), &json!({"action":"list"}))
-            .await
-            .unwrap();
+        let result = execute(
+            &db,
+            "family",
+            Some("U1"),
+            ("C1", "1"),
+            &json!({"action":"list"}),
+        )
+        .await
+        .unwrap();
         assert_eq!(
             result,
             json!({"connections":[{
@@ -663,18 +722,18 @@ mod tests {
         let request =
             json!({"action":"request","connection":"shop","method":"GET","path":"/products/42"});
         assert_eq!(
-            execute(&db, "unbound", Some("U1"), &request).await,
+            execute(&db, "unbound", Some("U1"), ("C1", "1"), &request).await,
             Err(("authorize", "connection_unavailable"))
         );
         let mut request = request;
         request["path"] = json!("/products/42%2fcheckout");
         assert_eq!(
-            execute(&db, "family", Some("U1"), &request).await,
+            execute(&db, "family", Some("U1"), ("C1", "1"), &request).await,
             Err(("authorize", "route_not_allowed"))
         );
         request["account"] = json!("personal");
         assert_eq!(
-            execute(&db, "family", Some("U1"), &request).await,
+            execute(&db, "family", Some("U1"), ("C1", "1"), &request).await,
             Err(("arguments", "invalid_arguments"))
         );
     }
@@ -773,6 +832,61 @@ mod tests {
             jar.get_request_values(&Url::parse("https://other.example/").unwrap())
                 .count(),
             0
+        );
+    }
+
+    #[tokio::test]
+    async fn websocket_requires_a_managed_bearer_and_the_bound_agent() {
+        let mut db = rusqlite::Connection::open_in_memory().unwrap();
+        crate::init(&db).unwrap();
+        let mut config = fixtures();
+        let catalog = &mut config["catalog"];
+        catalog["authentication"] = json!({"kind":"bearer"});
+        catalog["websocket"] = json!({"path":"/socket","auth":{
+            "challenge":{"type":"challenge"},"message":{"type":"authenticate"},
+            "token_field":"token","accept":{"type":"accepted"}
+        }});
+        assert!(parse(config.clone()).is_ok());
+        db.execute(
+            "INSERT INTO agent_settings VALUES (gateway_agent(),'http_connections', ?1)",
+            [config.to_string()],
+        )
+        .unwrap();
+        crate::auth::save_account(
+            &mut db,
+            "http-account:catalog",
+            "https://catalog.example",
+            &crate::auth::AccountAccess {
+                account: "reader".into(),
+                label: None,
+                all_agents: false,
+                agents: vec!["family".into()],
+                defaults: vec![],
+            },
+            Some(&AccountSecret::Bearer {
+                token: "fixture-token".into(),
+            }),
+        )
+        .unwrap();
+        let db = Arc::new(Mutex::new(db));
+        let request = json!({"action":"request","connection":"catalog","websocket":{"action":"connect","duration_ms":0}});
+        assert_eq!(
+            execute(&db, "adrian", Some("U1"), ("C1", "1"), &request).await,
+            Err(("credential", "credential_unavailable"))
+        );
+        db.lock().unwrap().execute(
+            "INSERT INTO integration_account_grants VALUES ('http-account:catalog','https://catalog.example','reader','adrian')",
+            [],
+        ).unwrap();
+        assert_eq!(
+            execute(&db, "adrian", Some("U1"), ("C1", "1"), &request).await,
+            Err(("arguments", "invalid_websocket_lease"))
+        );
+        let mut request = request;
+        request["path"] = json!("/products");
+        assert_eq!(
+            execute(&db, "adrian", Some("U1"), ("C1", "1"), &request).await,
+            Err(("arguments", "websocket_with_http_arguments"))
         );
     }
 
