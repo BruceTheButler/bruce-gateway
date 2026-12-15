@@ -18,11 +18,39 @@ async function request(options) {
   return data;
 }
 
+const actions = document.getElementById('credential-actions');
+function showStatus(connected, message) {
+  actions.hidden = !connected;
+  form.hidden = connected;
+  notice.textContent = message;
+}
+
 request().then(data => {
   document.getElementById('account').textContent = data.email;
-  notice.textContent = data.connected ? 'A credential is saved. You can replace it below.' : '';
+  showStatus(data.connected, data.connected ? 'Access token saved.' : 'No saved access token.');
   document.getElementById('credential').hidden = false;
 }).catch(error => { notice.textContent = error.message; });
+
+document.getElementById('change-token').addEventListener('click', () => {
+  form.hidden = !form.hidden;
+  if (form.hidden) form.reset();
+  else token.focus();
+});
+
+document.getElementById('delete-token').addEventListener('click', async event => {
+  if (!confirm('Delete this saved access token?')) return;
+  const button = event.currentTarget;
+  button.disabled = true;
+  try {
+    await request({method: 'DELETE'});
+    form.reset();
+    showStatus(false, 'Credential deleted.');
+  } catch (error) {
+    notice.textContent = error.message;
+  } finally {
+    button.disabled = false;
+  }
+});
 
 form.addEventListener('submit', async event => {
   event.preventDefault();
@@ -36,7 +64,7 @@ form.addEventListener('submit', async event => {
       body: JSON.stringify({token: token.value}),
     });
     form.reset();
-    notice.textContent = 'Credential saved.';
+    showStatus(true, 'Access token saved.');
   } catch (error) {
     notice.textContent = error.message;
   } finally {

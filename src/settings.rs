@@ -177,7 +177,9 @@ impl Web {
             .route("/settings/connection.js", get(connection_script))
             .route(
                 "/settings/api/connections/{connector}",
-                get(connection_status).post(connection_save),
+                get(connection_status)
+                    .post(connection_save)
+                    .delete(connection_delete),
             )
             .route("/settings/api/identities", get(list).post(save))
             .layer(DefaultBodyLimit::max(4096))
@@ -725,6 +727,39 @@ async fn connection_save(
                 return Err(LINK_REQUIRED);
             }
             Ok(Json(json!({"connected":true})).into_response())
+        }
+        .await,
+    )
+}
+
+async fn connection_delete(
+    State(web): State<Web>,
+    Path(connector): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    reply(
+        async {
+            let (config, claims) = web.authenticate(&headers).await?;
+            if headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) != Some(&config.origin) {
+                return Err((StatusCode::FORBIDDEN, "invalid_origin"));
+            }
+            let mut db = web.app.db.lock().expect("db lock");
+            let (slack_id, endpoint) =
+                connection_account(&mut db, &web.app.workspace, &claims, &connector)?;
+            db.execute(
+                "DELETE FROM integration_accounts WHERE provider=?1 AND endpoint=?2
+             AND account=json_array(?3,?4,?5,?6)",
+                [
+                    &connector,
+                    &endpoint,
+                    &claims.iss,
+                    &claims.sub,
+                    &web.app.workspace,
+                    &slack_id,
+                ],
+            )
+            .map_err(|_| DATABASE)?;
+            Ok(Json(json!({"connected":false})).into_response())
         }
         .await,
     )

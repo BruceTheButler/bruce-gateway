@@ -33,11 +33,14 @@ struct Input {
 fn admin(db: &Connection, sender: &str) -> ResultWeb<()> {
     let config = stored_config(db).ok_or(CONNECTION_UNAVAILABLE)?;
     let issuer = format!("https://{}", config.team_hostname);
+    let team = std::env::var("SLACK_TEAM_ID").map_err(|_| CONNECTION_UNAVAILABLE)?;
     let mut query = db.prepare(
-        "SELECT google_email FROM settings_people WHERE issuer=?1 AND slack_id=?2 AND google_subject IS NOT NULL",
+        "SELECT google_email FROM settings_people WHERE issuer=?1 AND slack_id=?2 AND slack_team=?3 AND google_subject IS NOT NULL",
     ).map_err(|_| DATABASE)?;
     let emails = query
-        .query_map([&issuer, sender], |row| row.get::<_, String>(0))
+        .query_map([issuer.as_str(), sender, team.as_str()], |row| {
+            row.get::<_, String>(0)
+        })
         .map_err(|_| DATABASE)?
         .collect::<rusqlite::Result<Vec<_>>>()
         .map_err(|_| DATABASE)?;

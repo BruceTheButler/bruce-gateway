@@ -16,6 +16,10 @@
   <h1 id="heading">Connect integration</h1>
   <p id="notice" role="status" aria-live="polite">Checking your account…</p>
   <section id="credential" class="card" hidden>
+    <div id="credential-actions" class="account-actions" hidden>
+      <button type="button" class="secondary" id="change-token">Change access token</button>
+      <button type="button" class="danger" id="delete-token">Delete credential</button>
+    </div>
     <form id="token-form" method="post" autocomplete="off">
       <label>Access token
         <input id="token" type="password" required maxlength="2048" autocomplete="off">
