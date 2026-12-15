@@ -114,8 +114,18 @@ pub fn for_agent(db: &Connection, agent: &str) -> rusqlite::Result<Services> {
     .map(Option::unwrap_or_default)
 }
 
+pub fn runtime_services(db: &Connection, agent: &str) -> rusqlite::Result<Services> {
+    for_agent(db, agent).inspect_err(|error| {
+        let reason = match error {
+            rusqlite::Error::FromSqlConversionFailure(..) => "invalid_service_settings",
+            _ => "service_settings_read_failed",
+        };
+        crate::diagnostics::event("credentials", "load_service_settings", reason);
+    })
+}
+
 pub fn get(db: &Connection, agent: &str, name: &str) -> Option<Service> {
-    for_agent(db, agent).ok()?.remove(name)
+    runtime_services(db, agent).ok()?.remove(name)
 }
 
 pub fn ensure(db: &Connection, agent: &str, name: &str, service: &Service) -> rusqlite::Result<()> {
@@ -168,5 +178,29 @@ mod tests {
         assert_eq!(service.kind, Kind::OAuth);
         assert!(service.endpoint.is_empty());
         assert!(service.oauth.is_some());
+    }
+}
+
+#[cfg(test)]
+mod runtime_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn runtime_reports_malformed_service_settings() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE agent_settings(agent_id TEXT, key TEXT, value TEXT);
+             INSERT INTO agent_settings VALUES ('primary', 'credential_services', 'fixture-private-payload');",
+        )
+        .unwrap();
+
+        crate::diagnostics::TURN
+            .scope(721, async {
+                assert!(matches!(
+                    runtime_services(&db, "primary"),
+                    Err(rusqlite::Error::FromSqlConversionFailure(..))
+                ));
+            })
+            .await;
     }
 }

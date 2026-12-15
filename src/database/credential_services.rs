@@ -5,6 +5,12 @@ use std::collections::{BTreeMap, BTreeSet};
 
 const HTTP_PREFIX: &str = "http-account:";
 
+fn http_service_name(original: &str, suffix: &str) -> String {
+    let limit = 64 - "http-".len() - suffix.len();
+    let end = original.floor_char_boundary(original.len().min(limit));
+    format!("http-{}{suffix}", &original[..end])
+}
+
 pub(super) fn migrate(db: &Connection) -> rusqlite::Result<()> {
     let mut settings = read_settings(db)?;
     let mut names = BTreeMap::new();
@@ -36,10 +42,10 @@ pub(super) fn migrate(db: &Connection) -> rusqlite::Result<()> {
         let original = old.split_once(':').expect("known prefix").1;
         let mut name = original.to_owned();
         if !reserved.insert(name.clone()) {
-            name = format!("http-{original}");
+            name = http_service_name(original, "");
             let mut suffix = 2;
             while !reserved.insert(name.clone()) {
-                name = format!("http-{original}-{suffix}");
+                name = http_service_name(original, &format!("-{suffix}"));
                 suffix += 1;
             }
         }
@@ -86,9 +92,12 @@ pub(super) fn migrate(db: &Connection) -> rusqlite::Result<()> {
                 let options = value.as_object_mut().ok_or(rusqlite::Error::InvalidQuery)?;
                 let alias = options.remove("oauth_account");
                 options.remove("oauth");
-                if let Some(alias) = alias {
+                if let Some(alias) = alias.filter(|alias| !alias.is_null()) {
                     let owner = alias.as_str().ok_or(rusqlite::Error::InvalidQuery)?;
                     if !known.contains_key(owner) {
+                        if options.get("enabled").and_then(Value::as_bool) == Some(false) {
+                            continue;
+                        }
                         return Err(rusqlite::Error::InvalidQuery);
                     }
                     options.insert("credential_service".into(), json!(owner));

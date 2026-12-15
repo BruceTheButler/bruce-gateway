@@ -123,18 +123,22 @@ mod tests {
         let db = Connection::open_in_memory().unwrap();
         configure(&db, "primary").unwrap();
         run_migrations(&db, &migrations::ALL[..7]).unwrap();
+        let long_name = "a".repeat(63);
         let mcp = json!({
+            (long_name.clone()): {"url":"https://collision.example/mcp"},
+            "disabled": {"enabled":false,"oauth_account":"missing"},
             "archive": {"url":"https://archive.example/mcp","oauth_account":"reports"},
             "reports": {"url":"https://reports.example/mcp","oauth":{
                 "authorization_url":"https://login.example/authorize","token_url":"https://login.example/token",
                 "client_id":"fixture","scopes":["fixture"]
             }},
-            "internal": {"url":"https://internal.example/mcp","bearer":{}}
+            "internal": {"url":"https://internal.example/mcp","bearer":{},"oauth_account":null}
         });
-        let http = json!({"shop":{
+        let connection = json!({
             "origin":"https://shop.example","routes":[{"method":"GET","path":"/orders"}],
             "account":"fixture","authentication":{"kind":"bearer"}
-        }});
+        });
+        let http = json!({"shop":connection.clone(), (long_name.clone()):connection});
         for (key, value) in [("mcp_servers", mcp), ("http_connections", http)] {
             db.execute(
                 "INSERT INTO agent_settings VALUES ('primary',?1,?2)",
@@ -171,6 +175,11 @@ mod tests {
             .unwrap();
         let http: Value = serde_json::from_str(&raw).unwrap();
         assert_eq!(http["shop"]["credential_service"], "shop");
+        let migrated_name = http[&long_name]["credential_service"].as_str().unwrap();
+        assert!(crate::credential_services::valid_name(migrated_name));
+        assert_eq!(services[migrated_name].endpoint, "https://shop.example");
+        assert_eq!(mcp["disabled"]["enabled"], false);
+        assert!(mcp["disabled"].get("credential_service").is_none());
         let accounts = crate::auth::account_access(&db, "shop", "https://shop.example").unwrap();
         assert_eq!(accounts[0].label.as_deref(), Some("Shop"));
         assert_eq!(accounts[0].defaults, ["primary"]);
