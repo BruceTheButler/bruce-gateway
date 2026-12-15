@@ -1062,12 +1062,14 @@ struct Connection {
 }
 
 enum Transport {
-    Stdio {
-        child: Child,
-        input: ChildStdin,
-        output: BufReader<ChildStdout>,
-    },
+    Stdio(Box<StdioSession>),
     Http(Box<http::Session>),
+}
+
+struct StdioSession {
+    child: Child,
+    input: ChildStdin,
+    output: BufReader<ChildStdout>,
 }
 
 impl Connection {
@@ -1175,16 +1177,18 @@ impl Connection {
                 monitor.await;
             }
         });
-        Ok(Transport::Stdio {
+        Ok(Transport::Stdio(Box::new(StdioSession {
             input: child.stdin.take().expect("piped stdin"),
             output: BufReader::new(child.stdout.take().expect("piped stdout")),
             child,
-        })
+        })))
     }
 
     async fn notify(&mut self, frame: Value) -> Option<()> {
         match &mut self.transport {
-            Transport::Stdio { input, .. } => write_frame(input, &self.server, &frame).await,
+            Transport::Stdio(session) => {
+                write_frame(&mut session.input, &self.server, &frame).await
+            }
             Transport::Http(session) => session.notify(&self.server, frame).await,
         }
     }
@@ -1203,16 +1207,23 @@ impl Connection {
             MAX_FRAME
         };
         let mut http_response = match &mut self.transport {
-            Transport::Stdio { input, .. } => {
-                write_frame(input, &self.server, &request).await?;
+            Transport::Stdio(session) => {
+                write_frame(&mut session.input, &self.server, &request).await?;
                 None
             }
             Transport::Http(session) => Some(session.request(&self.server, method, request).await?),
         };
         for _ in 0..32 {
             let frame: Value = match &mut self.transport {
-                Transport::Stdio { child, output, .. } => {
-                    read_stdio(child, output, &self.server, method, frame_limit).await?
+                Transport::Stdio(session) => {
+                    read_stdio(
+                        &mut session.child,
+                        &mut session.output,
+                        &self.server,
+                        method,
+                        frame_limit,
+                    )
+                    .await?
                 }
                 Transport::Http(_) => {
                     http_response
