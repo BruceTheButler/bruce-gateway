@@ -92,11 +92,7 @@ pub fn encode(value: Value, _: &[String]) -> Result<String, &'static str> {
             return Err("credential_service_endpoint_required");
         }
     }
-    let raw = value.to_string();
-    if raw.len() > 4_000 {
-        return Err("credential_services_too_large");
-    }
-    Ok(raw)
+    Ok(value.to_string())
 }
 
 pub fn for_agent(db: &Connection, agent: &str) -> rusqlite::Result<Services> {

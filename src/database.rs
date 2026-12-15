@@ -147,6 +147,13 @@ mod tests {
             "account":"fixture","authentication":{"kind":"bearer"}
         });
         let http = json!({"shop":connection.clone(), (long_name.clone()):connection});
+        let mut mcp = mcp;
+        for index in 0..70 {
+            mcp[format!("extra-{index}")] = json!({
+                "url": format!("https://connector-{index}.example/mcp"),
+                "bearer": {}
+            });
+        }
         for (key, value) in [("mcp_servers", mcp), ("http_connections", http)] {
             db.execute(
                 "INSERT INTO agent_settings VALUES ('primary',?1,?2)",
@@ -207,7 +214,12 @@ mod tests {
         let imported = mcp["github"]["credential_service"].as_str().unwrap();
         assert_eq!(services[imported].endpoint, "https://other.example/mcp");
         assert!(!services.contains_key("github"));
-        assert!(crate::credential_services::encode(json!(services), &[]).is_ok());
+        assert!(
+            crate::credential_services::encode(json!(services), &[])
+                .unwrap()
+                .len()
+                > 4_000
+        );
         assert_eq!(
             crate::auth::account_access(&db, imported, "https://other.example/mcp").unwrap()[0]
                 .account,
