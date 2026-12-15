@@ -11,6 +11,7 @@ pub fn configure(db: &Connection, agent: &str) -> rusqlite::Result<()> {
     )
 }
 
+mod credential_services;
 mod migrations;
 
 type Migration = fn(&Connection) -> rusqlite::Result<()>;
@@ -113,6 +114,79 @@ mod tests {
         assert!(
             db.prepare("SELECT * FROM integration_bearer_credentials")
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn v8_migrates_named_services_and_preserves_credentials() {
+        use serde_json::{Value, json};
+        let db = Connection::open_in_memory().unwrap();
+        configure(&db, "primary").unwrap();
+        run_migrations(&db, &migrations::ALL[..7]).unwrap();
+        let mcp = json!({
+            "archive": {"url":"https://archive.example/mcp","oauth_account":"reports"},
+            "reports": {"url":"https://reports.example/mcp","oauth":{
+                "authorization_url":"https://login.example/authorize","token_url":"https://login.example/token",
+                "client_id":"fixture","scopes":["fixture"]
+            }},
+            "internal": {"url":"https://internal.example/mcp","bearer":{}}
+        });
+        let http = json!({"shop":{
+            "origin":"https://shop.example","routes":[{"method":"GET","path":"/orders"}],
+            "account":"fixture","authentication":{"kind":"bearer"}
+        }});
+        for (key, value) in [("mcp_servers", mcp), ("http_connections", http)] {
+            db.execute(
+                "INSERT INTO agent_settings VALUES ('primary',?1,?2)",
+                rusqlite::params![key, value.to_string()],
+            )
+            .unwrap();
+        }
+        db.execute_batch(
+            r#"INSERT INTO integration_accounts VALUES
+               ('http-account:shop','https://shop.example','fixture','{"kind":"bearer","token":"fixture-token"}',0,'Shop');
+             INSERT INTO integration_account_grants VALUES ('http-account:shop','https://shop.example','fixture','primary');
+             INSERT INTO integration_account_defaults VALUES ('http-account:shop','https://shop.example','primary','fixture');"#
+        ).unwrap();
+        migrate(&db).unwrap();
+        migrate(&db).unwrap();
+        let services = crate::credential_services::for_agent(&db, "primary").unwrap();
+        assert_eq!(services["reports"].kind.name(), "oauth");
+        assert!(!services.contains_key("archive"));
+        assert_eq!(services["shop"].endpoint, "https://shop.example");
+        assert_eq!(
+            services["internal"].endpoint,
+            "https://internal.example/mcp"
+        );
+        let mcp = crate::model::mcp_options_for_agent(&db, "primary").unwrap();
+        assert_eq!(mcp["archive"]["credential_service"], "reports");
+        assert!(mcp["archive"].get("oauth_account").is_none());
+        assert!(mcp["reports"].get("oauth").is_none());
+        let raw: String = db
+            .query_row(
+                "SELECT value FROM agent_settings WHERE key='http_connections'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let http: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(http["shop"]["credential_service"], "shop");
+        let accounts = crate::auth::account_access(&db, "shop", "https://shop.example").unwrap();
+        assert_eq!(accounts[0].label.as_deref(), Some("Shop"));
+        assert_eq!(accounts[0].defaults, ["primary"]);
+        assert!(matches!(
+            crate::auth::account_secret(&db, "shop", "https://shop.example", "primary", "fixture").unwrap(),
+            Some(crate::auth::AccountSecret::Bearer { token }) if token == "fixture-token"
+        ));
+        assert!(
+            crate::auth::account_secret(&db, "shop", "https://shop.example", "other", "fixture")
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            crate::auth::account_access(&db, "http-account:shop", "https://shop.example")
+                .unwrap()
+                .is_empty()
         );
     }
 
