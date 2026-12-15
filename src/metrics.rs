@@ -1,3 +1,6 @@
+mod websocket;
+pub(crate) use websocket::{websocket_closed, websocket_lease, websocket_operation};
+
 use std::{sync::LazyLock, time::Instant};
 
 use axum::{
@@ -163,12 +166,13 @@ pub(crate) async fn scrape(State(db): State<Db>) -> Response {
     LazyLock::force(&SOCKET_ATTEMPTS);
     LazyLock::force(&SOCKET_ERRORS);
 
-    let (registry, queue_up) = match tokio::task::spawn_blocking(move || {
-        queue_metrics(&db.lock().expect("db lock"))
+    let (registry, websocket, queue_up) = match tokio::task::spawn_blocking(move || {
+        let db = db.lock().expect("db lock");
+        Ok::<_, rusqlite::Error>((queue_metrics(&db)?, websocket::gather(&db)?))
     })
     .await
     {
-        Ok(Ok(registry)) => (registry, 1),
+        Ok(Ok((registry, websocket))) => (registry, websocket, 1),
         Ok(Err(error)) => {
             diagnostics::detail(
                 "metrics",
@@ -176,11 +180,11 @@ pub(crate) async fn scrape(State(db): State<Db>) -> Response {
                 "sqlite_error",
                 format_args!("sqlite_code={:?}", error.sqlite_error_code()),
             );
-            (Registry::new(), 0)
+            (Registry::new(), Vec::new(), 0)
         }
         Err(_) => {
             diagnostics::event("metrics", "read_queues", "task_failed");
-            (Registry::new(), 0)
+            (Registry::new(), Vec::new(), 0)
         }
     };
     let gauge = IntGauge::new(
@@ -192,6 +196,7 @@ pub(crate) async fn scrape(State(db): State<Db>) -> Response {
     registry.register(Box::new(gauge)).unwrap();
     let mut families = prometheus::gather();
     families.extend(registry.gather());
+    families.extend(websocket);
 
     let encoder = TextEncoder::new();
     match encoder.encode_to_string(&families) {
