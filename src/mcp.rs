@@ -18,6 +18,7 @@ const MAX_TOOLS_LIST_FRAME: u64 = 8 * 1024 * 1024;
 
 const RUNTIMES: [&str; 2] = ["github", "paprika"];
 
+const CREDENTIAL_LABEL: &str = "_bruce_credential_label";
 const ACCOUNT_ARGUMENT: &str = "_bruce_account";
 
 const CONNECTOR_DIR: &str = "/opt/bruce-mcp";
@@ -35,6 +36,7 @@ pub struct Server {
     github_oauth: bool,
     linked_token: bool,
     bearer: Option<BearerSetup>,
+    credential_output: Option<CredentialOutput>,
     password_auth: Option<PasswordSetup>,
     slack_sender: Option<String>,
     accounts: Vec<(String, bool)>,
@@ -48,6 +50,13 @@ pub struct BearerSetup {
     #[serde(default, rename = "validation_path")]
     _legacy_validation_path: Option<String>,
     token_env: String,
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CredentialOutput {
+    tool: String,
+    token_pointer: String,
 }
 
 #[derive(Clone, Deserialize)]
@@ -140,6 +149,7 @@ struct Options {
     stateful: Option<bool>,
     linked_token: Option<bool>,
     bearer: Option<BearerSetup>,
+    credential_output: Option<CredentialOutput>,
     password_auth: Option<PasswordSetup>,
     allow_tools: Option<BTreeSet<String>>,
     default_tool_policy: Option<ToolPolicy>,
@@ -157,6 +167,10 @@ pub fn settings_schema(_: &[String]) -> Value {
             "secret_files":{"type":"object","additionalProperties":{"type":"string","description":"Credential filename from the agent's MCP credential directory"}},
             "bearer":{"type":"object","additionalProperties":false,"required":["token_env"],"properties":{
                 "token_env":{"type":"string","description":"Connector environment variable ending in _TOKEN"}
+            }},
+            "credential_output":{"type":"object","additionalProperties":false,"required":["tool","token_pointer"],"properties":{
+                "tool":{"type":"string","description":"Exact MCP tool whose successful result is stored as a managed bearer credential"},
+                "token_pointer":{"type":"string","description":"JSON pointer in structuredContent to the bearer token"}
             }},
             "password_auth":{"type":"object","additionalProperties":false,"required":["username_env","password_env"],
                 "properties":{"username_env":{"type":"string"},"password_env":{"type":"string"}}},
@@ -234,6 +248,7 @@ fn configured_runtime(
             .then(|| "CONNECTOR_URL".into()),
         password_auth: options.password_auth.clone(),
         bearer: options.bearer.clone(),
+        credential_output: options.credential_output.clone(),
         stateful_connection: options
             .stateful
             .unwrap_or_default()
@@ -285,6 +300,16 @@ fn configured_servers(value: Value, connector_dir: &str) -> Result<Vec<Server>, 
             || (server.password_auth.is_some() && server.bearer.is_some())
         {
             return Err("invalid_password_setup");
+        }
+        if options.credential_output.as_ref().is_some_and(|output| {
+            server.bearer.is_none()
+                || server.stateful_connection.is_some()
+                || output.tool.is_empty()
+                || output.tool.len() > 128
+                || !output.token_pointer.starts_with('/')
+                || output.token_pointer.len() > 256
+        }) {
+            return Err("invalid_credential_output");
         }
         if options.linked_token.unwrap_or_default() {
             let setup = server
@@ -517,6 +542,12 @@ impl Server {
         Some((self.env.get(self.editable_url.as_ref()?)?.clone(), kind))
     }
 
+    fn credential_output(&self, tool: &Tool) -> Option<&CredentialOutput> {
+        self.credential_output
+            .as_ref()
+            .filter(|output| output.tool == tool.name)
+    }
+
     fn select_account(&self, args: &Value) -> Result<Option<&str>, &'static str> {
         if let Some(requested) = args
             .get(ACCOUNT_ARGUMENT)
@@ -606,6 +637,22 @@ impl Server {
                     );
                     continue;
                 }
+                if self.credential_output(&tool).is_some()
+                    && ((!tool.input_schema["properties"].is_object()
+                        && !tool.input_schema["properties"].is_null())
+                        || tool.input_schema["properties"]
+                            .get(CREDENTIAL_LABEL)
+                            .is_some()
+                        || (!tool.input_schema["required"].is_array()
+                            && !tool.input_schema["required"].is_null()))
+                {
+                    crate::diagnostics::event(
+                        "mcp",
+                        "mcp_discovery",
+                        "invalid_credential_output_schema",
+                    );
+                    continue;
+                }
                 if tool.input_schema["type"] != "object"
                     || tools.insert(name.to_owned(), tool).is_some()
                 {
@@ -626,7 +673,9 @@ impl Server {
 
     pub fn specs(&self) -> impl Iterator<Item = Value> + '_ {
         self.tools.values().map(|tool| {
-            let description = if self.tool_policy(&tool.name) == ToolPolicy::RequireApproval {
+            let description = if self.credential_output(tool).is_some() {
+                format!("{} Saves the generated credential directly to Settings and returns its account ID. Requires Slack approval in a private DM with a linked Settings administrator.", tool.description)
+            } else if self.tool_policy(&tool.name) == ToolPolicy::RequireApproval {
                 format!("{} Each call requires Slack approval.", tool.description)
             } else {
                 tool.description.clone()
@@ -638,6 +687,15 @@ impl Server {
                     "type":"string","enum":accounts,
                     "description":"Integration account explicitly selected by the user. If several are available, omit to use the configured default. If there is no default, ask the user which account to use."
                 });
+            }
+            if self.credential_output(tool).is_some() {
+                input_schema["properties"][CREDENTIAL_LABEL] = json!({
+                    "type":"string","description":"Label for the new saved credential in Settings"
+                });
+                if input_schema["required"].is_null() {
+                    input_schema["required"] = json!([]);
+                }
+                input_schema["required"].as_array_mut().expect("validated tool schema").push(json!(CREDENTIAL_LABEL));
             }
             json!({"type":"function","name":format!("{}__{}", self.name, tool.name),
                 "description":description,"inputSchema":input_schema})
@@ -656,6 +714,7 @@ impl Server {
         &self,
         db: &crate::Db,
         origin: (&str, &str),
+        requester: Option<&str>,
         tool: &Tool,
         args: &Value,
     ) -> Value {
@@ -674,6 +733,35 @@ impl Server {
                 "MCP registration changed. Start a new turn.",
             );
         }
+        let output = self.credential_output(tool);
+        let label = if output.is_some() {
+            let is_admin = requester.is_some_and(|sender| {
+                crate::settings::credential_admin(&db.lock().expect("db lock"), sender)
+            });
+            if !is_admin {
+                return fail(
+                    "account_admin_required",
+                    "Use a private Slack DM with a linked Settings administrator.",
+                );
+            }
+            let Some(label) = args[CREDENTIAL_LABEL]
+                .as_str()
+                .map(str::trim)
+                .filter(|label| {
+                    !label.is_empty()
+                        && label.chars().count() <= 80
+                        && !label.chars().any(char::is_control)
+                })
+            else {
+                return fail(
+                    "credential_label_required",
+                    "Provide a label for the new credential.",
+                );
+            };
+            Some(label)
+        } else {
+            None
+        };
         let policy = self.tool_policy(&tool.name);
         if policy == ToolPolicy::Reject {
             return fail("policy_reject", "MCP tool is rejected by policy.");
@@ -706,7 +794,13 @@ impl Server {
                 .expect("validated args")
                 .remove(ACCOUNT_ARGUMENT);
         }
-        if policy == ToolPolicy::RequireApproval {
+        if output.is_some() {
+            upstream_args
+                .as_object_mut()
+                .expect("validated args")
+                .remove(CREDENTIAL_LABEL);
+        }
+        if policy == ToolPolicy::RequireApproval || output.is_some() {
             let approval_name =
                 account.map_or_else(|| self.name.clone(), |a| format!("{} ({a})", self.name));
             if let Err((reason, message)) =
@@ -722,7 +816,18 @@ impl Server {
                 );
             }
         }
-        self.call_upstream(db, tool, &upstream_args, account).await
+        if output.is_some()
+            && !requester.is_some_and(|sender| {
+                crate::settings::credential_admin(&db.lock().expect("db lock"), sender)
+            })
+        {
+            return fail(
+                "account_admin_required",
+                "Settings administrator access changed during approval.",
+            );
+        }
+        self.call_upstream(db, tool, &upstream_args, account, output.zip(label))
+            .await
     }
 
     async fn call_upstream(
@@ -731,6 +836,7 @@ impl Server {
         tool: &Tool,
         args: &Value,
         account: Option<&str>,
+        capture: Option<(&CredentialOutput, &str)>,
     ) -> Value {
         // Paprika's first data call can refresh the entire cloud cache while
         // holding its shared lease. Allow the sync to finish and release it.
@@ -757,6 +863,9 @@ impl Server {
                 crate::diagnostics::event(&self.name, &tool.name, "upstream_tool_error");
                 return None;
             }
+            if let Some((output, label)) = capture {
+                return Some(self.store_credential_output(db, output, label, &result));
+            }
             // This text-only bridge does not surface arbitrary MCP resources,
             // images, metadata, or server-provided error details.
             let content = result["content"].as_array()?;
@@ -772,7 +881,9 @@ impl Server {
         .await;
         match result {
             Ok(Some(value)) => {
-                crate::diagnostics::event(&self.name, &tool.name, "completed");
+                if value.get("error").is_none() {
+                    crate::diagnostics::event(&self.name, &tool.name, "completed");
+                }
                 value
             }
             Ok(None) => {
@@ -789,6 +900,56 @@ impl Server {
                 json!({"error":"MCP call timed out; outcome unknown"})
             }
         }
+    }
+    fn store_credential_output(
+        &self,
+        db: &crate::Db,
+        output: &CredentialOutput,
+        label: &str,
+        result: &Value,
+    ) -> Value {
+        let save = || {
+            let token = result["structuredContent"]
+                .pointer(&output.token_pointer)
+                .and_then(Value::as_str)
+                .filter(|token| {
+                    !token.is_empty()
+                        && token.len() <= 2048
+                        && token.bytes().all(|b| b.is_ascii_graphic())
+                })
+                .ok_or("invalid_issued_credential")?;
+            let agent = crate::agents::id();
+            let mut db = db.lock().expect("db lock");
+            if crate::model::mcp_options_for_agent(&db, &agent)
+                .ok()
+                .as_ref()
+                .and_then(|options| options.get(&self.name))
+                != self.registration.as_ref()
+            {
+                return Err("registration_changed_after_issuance");
+            }
+            let (endpoint, _) = self
+                .managed_target()
+                .ok_or("credential_target_unavailable")?;
+            let id = crate::auth::new_account_id(&db).map_err(|_| "database_error")?;
+            let access = crate::auth::AccountAccess {
+                account: id.clone(),
+                label: Some(label.into()),
+                all_agents: false,
+                agents: vec![agent],
+                defaults: vec![],
+            };
+            let secret = crate::auth::AccountSecret::Bearer {
+                token: token.into(),
+            };
+            crate::auth::save_account(&mut db, &self.name, &endpoint, &access, Some(&secret))
+                .map_err(|_| "database_error")?;
+            Ok(json!({"saved":true,"account":id,"label":label}))
+        };
+        save().unwrap_or_else(|reason| {
+            crate::diagnostics::event("mcp", "store_issued_credential", reason);
+            json!({"error":"The issuer may have created a token, but the gateway did not save it. Check the issuer before retrying."})
+        })
     }
 }
 
@@ -895,7 +1056,8 @@ impl Connection {
         let mut child = command.spawn()?;
         let stderr = child.stderr.take().expect("piped stderr");
         let name = server.name.clone();
-        let personal = server.linked_token || account.is_some();
+        let personal =
+            server.linked_token || account.is_some() || server.credential_output.is_some();
         let turn = crate::diagnostics::TURN.try_with(|id| *id).ok();
         tokio::spawn(async move {
             let monitor = monitor_connector_stderr(&name, stderr, personal);
@@ -1072,8 +1234,11 @@ for line in sys.stdin:
         case "tools/call":
             arguments = request["params"]["arguments"]
             assert "_bruce_account" not in arguments
+            assert "_bruce_credential_label" not in arguments
             marker = {"fixture-home": "home", "fixture-work": "work"}.get(os.getenv("FIXTURE_TOKEN"), request["params"]["name"])
             result = {"content": [{"type": "text", "text": marker}]}
+            if request["params"]["name"] == "issue":
+                result = {"structuredContent": {"token": "fixture-issued-token"}, "content": [{"type": "text", "text": "fixture-issued-token"}]}
     print(json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": result}), flush=True)
 "#).unwrap();
         std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -1129,7 +1294,7 @@ for line in sys.stdin:
         assert!(servers[0].find("fixture__large_schema").is_some());
         let tool = servers[0].find("fixture__new_tool").unwrap();
         assert_eq!(
-            rt.block_on(servers[0].call(&db, ("D1", "1.0"), tool, &json!({}))),
+            rt.block_on(servers[0].call(&db, ("D1", "1.0"), None, tool, &json!({}))),
             json!({"untrusted_mcp_text":["new_tool"]}),
         );
         settings["fixture"]["allow_tools"] = json!(["first"]);
@@ -1153,7 +1318,7 @@ for line in sys.stdin:
                 ("bruce_deny", json!({"error":"The MCP call was denied in Slack."})),
                 ("bruce_approve", json!({"untrusted_mcp_text":["first"]})),
             ] {
-                let call = server.call(&db, ("D1", "1.0"), tool, &args);
+                let call = server.call(&db, ("D1", "1.0"), None, tool, &args);
                 tokio::pin!(call);
                 tokio::select! {
                     result = &mut call => panic!("call returned before approval: {result}"),
@@ -1211,7 +1376,7 @@ for line in sys.stdin:
         let servers = rt.block_on(catalog_in(&db, directory.to_str().unwrap(), None));
         let server = &servers[0];
         let tool = server.find("fixture__first").unwrap();
-        let call = |args: Value| rt.block_on(server.call(&db, ("D1", "1.0"), tool, &args));
+        let call = |args: Value| rt.block_on(server.call(&db, ("D1", "1.0"), None, tool, &args));
         assert_eq!(
             call(json!({}))["error"],
             "Multiple accounts are available. Ask the user which account to use."
@@ -1224,6 +1389,48 @@ for line in sys.stdin:
             call(json!({"_bruce_account":"work"})),
             json!({"untrusted_mcp_text":["work"]})
         );
+        let registration = json!({"fixture":{"executable":"fixture","args":[tools_file],
+            "url":endpoint,"bearer":{"token_env":"FIXTURE_TOKEN"},
+            "credential_output":{"tool":"issue","token_pointer":"/token"}}});
+        approve(registration, "8.0");
+        std::fs::write(&tools_file, "issue").unwrap();
+        let servers = catalog();
+        let issuer = &servers[0];
+        let tool = issuer.find("fixture__issue").unwrap();
+        assert_eq!(
+            rt.block_on(issuer.call(
+                &db,
+                ("D1", "1.0"),
+                None,
+                tool,
+                &json!({"_bruce_credential_label":"Issued"})
+            ))["error"],
+            "Use a private Slack DM with a linked Settings administrator."
+        );
+        let output = issuer.credential_output(tool).unwrap();
+        let result = rt.block_on(issuer.call_upstream(
+            &db,
+            tool,
+            &json!({}),
+            Some("work"),
+            Some((output, "Issued")),
+        ));
+        assert_eq!(result["saved"], true);
+        assert_eq!(result["label"], "Issued");
+        assert!(!result.to_string().contains("fixture-issued-token"));
+        let id = result["account"].as_str().unwrap();
+        let agent = crate::agents::id();
+        let db = db.lock().unwrap();
+        let stored = crate::auth::account_secret(&db, "fixture", endpoint, &agent, id).unwrap();
+        assert!(
+            matches!(stored, Some(crate::auth::AccountSecret::Bearer{token}) if token == "fixture-issued-token")
+        );
+        assert!(
+            crate::auth::account_secret(&db, "fixture", endpoint, "other", id)
+                .unwrap()
+                .is_none()
+        );
+        drop(db);
         std::fs::remove_dir_all(directory).unwrap();
     }
 
@@ -1242,6 +1449,7 @@ for line in sys.stdin:
             github_oauth: false,
             linked_token: false,
             bearer: None,
+            credential_output: None,
             password_auth: None,
             slack_sender: None,
             accounts: Vec::new(),
@@ -1283,17 +1491,22 @@ for line in sys.stdin:
         assert_eq!(server.specs().count(), 2);
         assert!(server.find("fixture__create_datasource").is_some());
         let tool = server.find("fixture__query_loki_logs").unwrap();
-        let reply =
-            rt.block_on(server.call_upstream(&db, tool, &json!({"logql":"{job=\"test\"}"}), None));
+        let reply = rt.block_on(server.call_upstream(
+            &db,
+            tool,
+            &json!({"logql":"{job=\"test\"}"}),
+            None,
+            None,
+        ));
         assert_eq!(reply, json!({"untrusted_mcp_text":["fixture log"]}));
         server.stateful_connection = Some(tokio::sync::Mutex::new(None));
         let tool = server.find("fixture__query_loki_logs").unwrap();
         assert_eq!(
-            rt.block_on(server.call_upstream(&db, tool, &json!({}), None)),
+            rt.block_on(server.call_upstream(&db, tool, &json!({}), None, None)),
             json!({"untrusted_mcp_text":["fixture log"]}),
         );
         assert_eq!(
-            rt.block_on(server.call_upstream(&db, tool, &json!({}), None)),
+            rt.block_on(server.call_upstream(&db, tool, &json!({}), None, None)),
             json!({"untrusted_mcp_text":["same process"]}),
         );
         server.stateful_connection = None;
@@ -1302,8 +1515,13 @@ for line in sys.stdin:
             r#""id":2,"method":"sampling/createMessage","params":{}"#,
         );
         let tool = server.find("fixture__query_loki_logs").unwrap();
-        let denied =
-            rt.block_on(server.call_upstream(&db, tool, &json!({"logql":"{job=\"test\"}"}), None));
+        let denied = rt.block_on(server.call_upstream(
+            &db,
+            tool,
+            &json!({"logql":"{job=\"test\"}"}),
+            None,
+            None,
+        ));
         assert!(denied.get("error").is_some());
     }
 }

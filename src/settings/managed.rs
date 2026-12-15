@@ -182,9 +182,7 @@ pub(super) async fn save(
                 if access.label.is_none() || input.secret.is_none() {
                     return Err(invalid);
                 }
-                access.account = db
-                    .query_row("SELECT lower(hex(randomblob(16)))", [], |row| row.get(0))
-                    .map_err(|_| DATABASE)?;
+                access.account = crate::auth::new_account_id(&db).map_err(|_| DATABASE)?;
             } else if !crate::auth::account_access(&db, &connector, &endpoint)
                 .map_err(|_| DATABASE)?
                 .iter()
@@ -282,4 +280,6 @@ fn delete_account(
 }
 
 mod credential_tool;
-pub use credential_tool::{call as credential_call, spec as credential_spec};
+pub use credential_tool::{
+    authorized as credential_admin, call as credential_call, spec as credential_spec,
+};

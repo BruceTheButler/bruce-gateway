@@ -30,6 +30,10 @@ struct Input {
     defaults: Option<Vec<String>>,
 }
 
+pub fn authorized(db: &Connection, sender: &str) -> bool {
+    admin(db, sender).is_ok()
+}
+
 fn admin(db: &Connection, sender: &str) -> ResultWeb<()> {
     let config = stored_config(db).ok_or(CONNECTION_UNAVAILABLE)?;
     let issuer = format!("https://{}", config.team_hostname);

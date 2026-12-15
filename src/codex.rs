@@ -638,21 +638,18 @@ async fn run(
                 return Err("blocked unexpected or repeated Codex tool call".into());
             }
             let args = &p["arguments"];
+            let private_requester = slack
+                .requester
+                .filter(|_| slack.tagged.is_none() && origin.0.starts_with('D'));
             let execute_tool = async {
                 if let Some((server, entry)) = connector {
-                    server.call(&db, origin, entry, args).await
+                    server
+                        .call(&db, origin, private_requester, entry, args)
+                        .await
                 } else if tool == Some("github_sign_in") {
                     crate::github::sign_in_tool(&db, sender, origin, args)
                 } else if tool == Some("integration_credentials") {
-                    crate::settings::credential_call(
-                        &db,
-                        slack
-                            .requester
-                            .filter(|_| slack.tagged.is_none() && origin.0.starts_with('D')),
-                        origin,
-                        args,
-                    )
-                    .await
+                    crate::settings::credential_call(&db, private_requester, origin, args).await
                 } else if tool == Some("connect_integration") {
                     crate::settings::connect_integration(&db, args["connector"].as_str())
                 } else if let Some(api) = slack.api.filter(|_| tool == Some("slack_api")) {

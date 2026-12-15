@@ -107,6 +107,10 @@ pub fn valid_account(name: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
+pub fn new_account_id(db: &rusqlite::Connection) -> rusqlite::Result<String> {
+    db.query_row("SELECT lower(hex(randomblob(16)))", [], |row| row.get(0))
+}
+
 pub fn save_account(
     db: &mut rusqlite::Connection,
     provider: &str,
