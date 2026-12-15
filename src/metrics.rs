@@ -293,7 +293,7 @@ mod credential_metric_tests {
         let db = rusqlite::Connection::open_in_memory().unwrap();
         crate::diagnostics::TURN
             .scope(725, async {
-                super::credential_service_read_failed(&db, "invalid_service_settings");
+                assert!(crate::credential_services::runtime_services(&db, "primary").is_err());
             })
             .await;
     }

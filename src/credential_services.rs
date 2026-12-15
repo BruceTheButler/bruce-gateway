@@ -134,7 +134,12 @@ pub fn runtime_services(db: &Connection, agent: &str) -> rusqlite::Result<Servic
                 rusqlite::Error::FromSqlConversionFailure(..) => "invalid_service_settings",
                 _ => "service_settings_read_failed",
             };
-            crate::diagnostics::event("credentials", "load_service_settings", reason);
+            crate::diagnostics::detail(
+                "credentials",
+                "load_service_settings",
+                reason,
+                format_args!("sqlite_code={:?}", error.sqlite_error_code()),
+            );
             crate::metrics::credential_service_read_failed(db, reason);
         })
 }

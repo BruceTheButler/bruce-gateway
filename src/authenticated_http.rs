@@ -221,9 +221,10 @@ fn account_for_agent<'a>(
     agent: &str,
 ) -> Result<Option<&'a str>, Failure> {
     let account = connection.account.as_str();
-    let service =
-        crate::credential_services::get(db, &crate::agents::id(), &connection.credential_service);
-    let reason = match &service {
+    let services = crate::credential_services::runtime_services(db, &crate::agents::id())
+        .map_err(|_| ("credential", "service_settings_lookup_failed"))?;
+    let service = services.get(&connection.credential_service);
+    let reason = match service {
         None => Some("credential_service_missing"),
         Some(service) if service.endpoint != connection.origin => {
             Some("credential_service_endpoint_mismatch")
