@@ -91,6 +91,32 @@ mod tests {
     }
 
     #[test]
+    fn migrates_stored_mcp_bearer_to_a_shared_account() {
+        let db = Connection::open_in_memory().unwrap();
+        configure(&db, "primary").unwrap();
+        run_migrations(&db, &migrations::ALL[..2]).unwrap();
+        db.execute_batch(
+            "INSERT INTO integration_bearer_credentials VALUES
+             ('fixture','https://example.test','issuer','subject','team','sender','fixture-token');",
+        )
+        .unwrap();
+        migrate(&db).unwrap();
+        migrate(&db).unwrap();
+
+        let endpoint = "https://example.test";
+        let accounts = crate::auth::eligible_accounts(&db, "fixture", endpoint, "primary").unwrap();
+        assert_eq!(accounts.len(), 1);
+        assert!(matches!(
+            crate::auth::account_secret(&db, "fixture", endpoint, "primary", &accounts[0].0).unwrap(),
+            Some(crate::auth::AccountSecret::Bearer { token }) if token == "fixture-token"
+        ));
+        assert!(
+            db.prepare("SELECT * FROM integration_bearer_credentials")
+                .is_err()
+        );
+    }
+
+    #[test]
     fn adopts_the_previous_unversioned_agent_schema() {
         let db = Connection::open_in_memory().unwrap();
         configure(&db, "primary").unwrap();
@@ -105,7 +131,7 @@ mod tests {
         assert_eq!(
             db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
                 .unwrap(),
-            2
+            3
         );
         assert_eq!(
             db.query_row("SELECT request FROM updates", [], |row| row

@@ -30,11 +30,12 @@ pub fn save_linked_bearer(
     token: &str,
 ) -> rusqlite::Result<bool> {
     let count = db.execute(
-        "INSERT INTO integration_bearer_credentials
-         SELECT ?1, ?2, issuer, google_subject, slack_team, slack_id, ?7
+        "INSERT INTO integration_accounts (provider, endpoint, account, secret, all_agents)
+         SELECT ?1, ?2, json_array(issuer, google_subject, slack_team, slack_id),
+                json_object('kind', 'bearer', 'token', ?7), 0
          FROM settings_people
          WHERE issuer=?3 AND google_subject=?4 AND slack_team=?5 AND slack_id=?6
-         ON CONFLICT DO UPDATE SET token=excluded.token",
+         ON CONFLICT DO UPDATE SET secret=excluded.secret",
         rusqlite::params![
             provider,
             endpoint,
@@ -58,10 +59,9 @@ pub fn linked_bearer(
 ) -> rusqlite::Result<Option<String>> {
     use rusqlite::OptionalExtension;
     db.query_row(
-        "SELECT c.token FROM integration_bearer_credentials c
-         JOIN settings_people p ON p.issuer=c.issuer AND p.google_subject=c.subject
-            AND p.slack_team=c.slack_team AND p.slack_id=c.slack_id
-         WHERE c.provider=?1 AND c.endpoint=?2 AND c.issuer=?3 AND c.slack_team=?4 AND c.slack_id=?5",
+        "SELECT json_extract(c.secret, '$.token') FROM integration_accounts c
+         JOIN settings_people p ON c.account=json_array(p.issuer,p.google_subject,p.slack_team,p.slack_id)
+         WHERE c.provider=?1 AND c.endpoint=?2 AND p.issuer=?3 AND p.slack_team=?4 AND p.slack_id=?5",
         [provider, endpoint, issuer, team, sender],
         |row| row.get(0),
     ).optional()

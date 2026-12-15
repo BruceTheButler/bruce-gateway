@@ -580,18 +580,31 @@ pub fn connect_integration(db: &crate::Db, connector: Option<&str>) -> Value {
             })
     });
     if let (Some(config), Some(name)) = (stored_config(&db), requested) {
+        if crate::mcp::managed_connection(&db, name, &agent).is_some() {
+            let url = format!(
+                "{}/settings/accounts/{}?agent={}",
+                config.origin, name, agent
+            );
+            return json!({ "url": url, "accounts_url": url });
+        }
         return json!({
             "url": format!("{}/settings/connections/{}", config.origin, name),
-            "accounts_url": crate::mcp::managed_connection(&db, name, &agent)
-                .map(|_| format!("{}/settings/accounts/{}?agent={}", config.origin, name, agent)),
-            "message": "Open Settings to enter your personal token, or use the accounts link to manage credentials for agents."
+            "message": "Open Settings to manage your connection."
         });
     }
     crate::diagnostics::event("settings", "connect_integration", "setup_unavailable");
     json!({"error":"Connection setup is unavailable for the requested integration.","available": available})
 }
 
-async fn connection_page(State(web): State<Web>, headers: HeaderMap) -> Response {
+async fn connection_page(
+    State(web): State<Web>,
+    Path(connector): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    if !connector.starts_with("http:") && crate::auth::valid_account(&connector) {
+        return axum::response::Redirect::to(&format!("/settings/accounts/{connector}"))
+            .into_response();
+    }
     asset(
         web,
         headers,
@@ -836,7 +849,7 @@ mod tests {
         );
         assert_eq!(
             connect_integration(&web.app.db, Some("Fixture"))["url"],
-            "https://settings.example.com/settings/connections/fixture"
+            "https://settings.example.com/settings/accounts/fixture?agent=bruce"
         );
         assert!(
             connect_integration(&web.app.db, Some("unknown"))

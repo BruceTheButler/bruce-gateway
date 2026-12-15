@@ -38,7 +38,7 @@ the unversioned agent-scoping migration.
 | Authenticated HTTP registrations | Always agent-specific in this migration | Each agent retains its configuration and existing account mapping checks. |
 | Git repository registrations and GitHub login name | Always agent-specific | Repository and sign-in policies remain with the agent that uses them. |
 | Verified browser identities and Slack identity links | Always global | These describe people and Slack workspace memberships. A link does not confer access to an agent. |
-| Existing Settings integration tokens | Person and connector specific today | Retain existing issuer, subject, Slack workspace/user and connector endpoint checks. Existing personal tokens remain available when the agent has no eligible managed account. |
+| Existing Settings integration tokens | Managed account store | Migration 003 imports MCP bearer tokens as shared accounts for the original connector and endpoint. Linked HTTP bearer tokens retain their existing identity checks in the same store. |
 
 | Managed integration accounts | User-selected agent grants | Each account belongs to a connector name and endpoint. Agents can share it, use separate accounts, or have several eligible accounts with a per-agent default. |
 
