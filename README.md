@@ -77,11 +77,11 @@ credential directory. Supply credentials through those files. Set
 `stateful: true` for connectors that need to reuse their tool-call process
 within a turn. A fresh turn discovers the tools the connector currently offers.
 
-Use \`env\` for non-secret stdio environment variables, such as cache directories
+Use `env` for non-secret stdio environment variables, such as cache directories
 or logging settings. Use managed auth or credential files for secrets.
 
-Register a Streamable HTTP server with its \`url\` and no \`executable\`. Add
-\`"bearer": {}\` to require a managed Bearer credential over HTTPS. Save the raw
+Register a Streamable HTTP server with its `url` and no `executable`. Add
+`"bearer": {}` to require a managed Bearer credential over HTTPS. Save the raw
 token in the connector's Settings account. Remote and stdio connectors use
 the same tool policies and approval workflow.
 
