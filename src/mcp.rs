@@ -535,12 +535,16 @@ async fn catalog_in(db: &crate::Db, connector_dir: &str, sender: Option<&str>) -
             return Vec::new();
         }
     };
-    let services =
-        crate::credential_services::for_agent(&db.lock().expect("db lock"), &crate::agents::id())
-            .unwrap_or_default();
+    let services = crate::credential_services::runtime_services(
+        &db.lock().expect("db lock"),
+        &crate::agents::id(),
+    );
     let mut available = Vec::new();
     for mut server in servers {
         if let Some(name) = &server.credential_service {
+            let Ok(services) = &services else {
+                continue;
+            };
             let Some(service) = services
                 .get(name)
                 .filter(|service| server.accepts_service(service))
