@@ -607,7 +607,9 @@ pub fn configured_issuer(db: &Connection) -> Option<String> {
 pub fn connect_integration(db: &crate::Db, connector: Option<&str>) -> Value {
     let db = db.lock().expect("db lock");
     let agent = crate::agents::id();
-    let available = managed::connections_for_settings(&db, &agent);
+    let Ok(available) = managed::connections_for_settings(&db, &agent) else {
+        return json!({"error": "Could not read credential service settings."});
+    };
     let requested = connector.and_then(|name| {
         available
             .iter()
@@ -676,7 +678,8 @@ fn connection_account(
     let slack_id = crate::auth::linked_slack_id(db, &claims.iss, &claims.sub, workspace)
         .map_err(|_| DATABASE)?
         .ok_or(LINK_REQUIRED)?;
-    let endpoint = crate::credential_services::get(db, &crate::agents::id(), connector)
+    let endpoint = crate::credential_services::lookup(db, &crate::agents::id(), connector)
+        .map_err(|_| DATABASE)?
         .filter(|service| {
             service.kind == crate::credential_services::Kind::Bearer && !service.endpoint.is_empty()
         })

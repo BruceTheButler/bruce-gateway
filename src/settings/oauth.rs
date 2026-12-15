@@ -73,7 +73,7 @@ pub(super) async fn start(
             let (endpoint, profile, secret) = {
                 let db = web.app.db.lock().expect("db lock");
                 let (endpoint, profile) =
-                    oauth_connection(&db, &connector, &agent).ok_or(CONNECTION_UNAVAILABLE)?;
+                    oauth_connection(&db, &connector, &agent)?.ok_or(CONNECTION_UNAVAILABLE)?;
                 check_account(&db, &connector, &endpoint, &input.access.account)?;
                 let secret = if input.client_secret.is_empty() {
                     auth::oauth_client_secret(
@@ -231,7 +231,7 @@ pub(super) async fn callback(
 }
 
 fn check_flow(db: &Connection, flow: &Flow) -> ResultWeb<()> {
-    if !oauth_connection(db, &flow.connector, &flow.agent)
+    if !oauth_connection(db, &flow.connector, &flow.agent)?
         .is_some_and(|(endpoint, profile)| endpoint == flow.endpoint && profile == flow.profile)
     {
         return Err(CONNECTION_UNAVAILABLE);
@@ -243,7 +243,8 @@ fn oauth_connection(
     db: &Connection,
     name: &str,
     agent: &str,
-) -> Option<(String, crate::oauth::Profile)> {
-    let service = crate::credential_services::get(db, agent, name)?;
-    Some((service.endpoint, service.oauth?))
+) -> ResultWeb<Option<(String, crate::oauth::Profile)>> {
+    Ok(crate::credential_services::lookup(db, agent, name)
+        .map_err(|_| DATABASE)?
+        .and_then(|service| service.oauth.map(|profile| (service.endpoint, profile))))
 }
