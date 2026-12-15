@@ -16,7 +16,7 @@ const MAX_FRAME: u64 = 512 * 1024;
 // Some MCP servers return several megabytes of tool schemas in one response.
 const MAX_TOOLS_LIST_FRAME: u64 = 8 * 1024 * 1024;
 
-const RUNTIMES: [&str; 2] = ["github", "paprika"];
+const RUNTIMES: [&str; 1] = ["github"];
 
 const CREDENTIAL_LABEL: &str = "_bruce_credential_label";
 const ACCOUNT_ARGUMENT: &str = "_bruce_account";
@@ -29,6 +29,7 @@ pub struct Server {
     args: Vec<String>,
     env: BTreeMap<String, String>,
     secret_files: BTreeMap<String, String>,
+    timeout_seconds: Option<u64>,
     default_tool_policy: ToolPolicy,
     tool_policies: BTreeMap<String, ToolPolicy>,
     registration: Option<Value>,
@@ -99,22 +100,6 @@ fn builtin_runtime(name: &str) -> Result<Server, &'static str> {
             server.github_oauth = true;
             server.env.insert("GITHUB_TOOLSETS".into(), "all".into());
         }
-        "paprika" => {
-            server.command = "/app/bruce-paprika/paprika.mjs".into();
-            server.secret_files.insert(
-                "PAPRIKA_ACCOUNT_FILE".into(),
-                "/run/bruce-mcp/paprika-account.json".into(),
-            );
-            server.env = [
-                ("PATH", "/usr/local/bin:/usr/bin:/bin"),
-                ("HOME", "/state"),
-                ("TZ", "Australia/Brisbane"),
-                ("PAPRIKA_STATE_ROOT", "/state/paprika"),
-            ]
-            .into_iter()
-            .map(|(key, value)| (key.into(), value.into()))
-            .collect();
-        }
         _ => return Err("unknown MCP runtime"),
     }
 
@@ -147,6 +132,7 @@ struct Options {
     args: Option<Vec<String>>,
     secret_files: Option<BTreeMap<String, String>>,
     stateful: Option<bool>,
+    timeout_seconds: Option<u64>,
     linked_token: Option<bool>,
     bearer: Option<BearerSetup>,
     credential_output: Option<CredentialOutput>,
@@ -175,6 +161,7 @@ pub fn settings_schema(_: &[String]) -> Value {
             "password_auth":{"type":"object","additionalProperties":false,"required":["username_env","password_env"],
                 "properties":{"username_env":{"type":"string"},"password_env":{"type":"string"}}},
             "linked_token":{"type":"boolean","description":"Use the requesting Slack user’s saved bearer credential"},
+            "timeout_seconds":{"type":"integer","minimum":1,"maximum":300,"description":"Tool call timeout in seconds (default 60)"},
             "stateful":{"type":"boolean","description":"Reuse the tool-call connection within a turn"},
             "allow_tools":{"type":"array","items":{"type":"string"},"description":"Legacy shorthand for default reject and explicit allow entries. Use by itself."},
             "default_tool_policy":policy,
@@ -265,12 +252,6 @@ fn scope_credentials(server: &mut Server) -> Result<(), &'static str> {
             let filename = path.rsplit('/').next().expect("credential filename");
             *path = format!("{state}/mcp/{filename}");
         }
-        if server.name == "paprika" {
-            server.env.insert("HOME".into(), state.clone());
-            server
-                .env
-                .insert("PAPRIKA_STATE_ROOT".into(), format!("{state}/paprika"));
-        }
     }
     Ok(())
 }
@@ -290,6 +271,13 @@ fn configured_servers(value: Value, connector_dir: &str) -> Result<Vec<Server>, 
             return Err("invalid_mcp_runtime_name");
         }
         let mut server = configured_runtime(&name, &options, connector_dir)?;
+        if options
+            .timeout_seconds
+            .is_some_and(|seconds| !(1..=300).contains(&seconds))
+        {
+            return Err("invalid_connector_timeout");
+        }
+        server.timeout_seconds = options.timeout_seconds;
         if server.bearer.as_ref().is_some_and(|setup| !setup.valid()) {
             return Err("invalid_bearer_setup");
         }
@@ -358,10 +346,11 @@ fn configured_servers(value: Value, connector_dir: &str) -> Result<Vec<Server>, 
             server.tool_policies = options.tool_policies.unwrap_or_default();
         }
         if options.enabled.unwrap_or(true) {
-            if server
-                .editable_url
-                .as_ref()
-                .is_some_and(|key| !server.env.contains_key(key))
+            if server.password_auth.is_none()
+                && server
+                    .editable_url
+                    .as_ref()
+                    .is_some_and(|key| !server.env.contains_key(key))
             {
                 return Err("provide the connector URL to register this connector");
             }
@@ -539,7 +528,13 @@ impl Server {
         } else {
             return None;
         };
-        Some((self.env.get(self.editable_url.as_ref()?)?.clone(), kind))
+        let endpoint = self.editable_url.as_ref().and_then(|key| self.env.get(key));
+        // A password connector with a fixed upstream has one scope per registration.
+        match endpoint {
+            Some(endpoint) => Some((endpoint.clone(), kind)),
+            None if self.password_auth.is_some() => Some((String::new(), kind)),
+            None => None,
+        }
     }
 
     fn credential_output(&self, tool: &Tool) -> Option<&CredentialOutput> {
@@ -838,9 +833,7 @@ impl Server {
         account: Option<&str>,
         capture: Option<(&CredentialOutput, &str)>,
     ) -> Value {
-        // Paprika's first data call can refresh the entire cloud cache while
-        // holding its shared lease. Allow the sync to finish and release it.
-        let timeout_seconds = if self.name == "paprika" { 240 } else { 60 };
+        let timeout_seconds = self.timeout_seconds.unwrap_or(60);
         let result = tokio::time::timeout(Duration::from_secs(timeout_seconds), async {
             let params = json!({"name":tool.name,"arguments":args});
             let result = if let Some(connection) = &self.stateful_connection {
@@ -1196,17 +1189,25 @@ mod tests {
         assert!(configured(json!({})).unwrap().is_empty());
         assert!(configured(json!({"unknown":{}})).is_err());
         let servers = configured(json!({
-            "paprika": {},
+            "fixture": {
+                "executable": "fixture",
+                "password_auth": {"username_env": "FIXTURE_EMAIL", "password_env": "FIXTURE_PASSWORD"},
+                "timeout_seconds": 240
+            },
             "github": {"allow_tools": ["get_me"]}
         }))
         .unwrap();
         assert_eq!(servers.len(), 2);
-        assert_eq!(servers[0].name, "github");
-        assert_eq!(servers[0].tool_policy("get_me"), ToolPolicy::Allow);
-        assert_eq!(servers[1].name, "paprika");
+        assert_eq!(servers[0].name, "fixture");
         assert_eq!(
-            servers[1].secret_files["PAPRIKA_ACCOUNT_FILE"],
-            "/run/bruce-mcp/paprika-account.json"
+            servers[0].managed_target(),
+            Some((String::new(), "password"))
+        );
+        assert_eq!(servers[0].timeout_seconds, Some(240));
+        assert_eq!(servers[1].name, "github");
+        assert_eq!(servers[1].tool_policy("get_me"), ToolPolicy::Allow);
+        assert!(
+            configured(json!({"fixture":{"executable":"fixture","timeout_seconds":0}})).is_err()
         );
     }
 
@@ -1442,6 +1443,7 @@ for line in sys.stdin:
             args: Vec::new(),
             env: BTreeMap::new(),
             secret_files: BTreeMap::new(),
+            timeout_seconds: None,
             default_tool_policy: ToolPolicy::Reject,
             tool_policies: BTreeMap::from([("query_loki_logs".into(), ToolPolicy::Allow)]),
             registration: None,
