@@ -457,13 +457,25 @@ impl Pending {
                 config.username
             );
         }
-        let message = format!("GitHub connected as {login}.");
-        if crate::auth::save_github_token(&mut db.lock().expect("db lock"), &login, access).is_err()
-        {
-            crate::diagnostics::event("github", "credential_save", "account_store_write_failed");
-            return "Bruce could not save the GitHub connection.".into();
+        match crate::auth::save_github_token(&mut db.lock().expect("db lock"), &login, access) {
+            Ok(true) => format!("GitHub connected as {login}."),
+            Ok(false) => {
+                crate::diagnostics::event(
+                    "github",
+                    "credential_save",
+                    "credential_service_conflict",
+                );
+                "The github credential service is configured for a different endpoint or authentication type.".into()
+            }
+            Err(_) => {
+                crate::diagnostics::event(
+                    "github",
+                    "credential_save",
+                    "account_store_write_failed",
+                );
+                "Bruce could not save the GitHub connection.".into()
+            }
         }
-        message
     }
 }
 

@@ -279,14 +279,14 @@ pub fn save_github_token(
     db: &mut rusqlite::Connection,
     login: &str,
     token: String,
-) -> rusqlite::Result<()> {
+) -> rusqlite::Result<bool> {
     if !crate::model::github_username(db)
         .is_some_and(|username| username.eq_ignore_ascii_case(login))
     {
         return Err(rusqlite::Error::QueryReturnedNoRows);
     }
     let agent = crate::agents::id();
-    crate::credential_services::ensure(
+    if !crate::credential_services::ensure(
         db,
         &agent,
         GITHUB_CREDENTIAL_SERVICE,
@@ -295,7 +295,9 @@ pub fn save_github_token(
             endpoint: GITHUB_ENDPOINT.into(),
             oauth: None,
         },
-    )?;
+    )? {
+        return Ok(false);
+    }
     save_account(
         db,
         GITHUB_CREDENTIAL_SERVICE,
@@ -308,7 +310,8 @@ pub fn save_github_token(
             defaults: vec![],
         },
         Some(&AccountSecret::Bearer { token }),
-    )
+    )?;
+    Ok(true)
 }
 
 pub fn github_token(db: &crate::Db, expected_login: Option<&str>) -> Option<String> {
@@ -392,7 +395,20 @@ mod tests {
         )
         .unwrap();
         assert!(save_github_token(&mut conn, "other", "wrong".into()).is_err());
-        save_github_token(&mut conn, "Octocat", "fixture".into()).unwrap();
+        let agent = crate::agents::id();
+        crate::credential_services::seed(
+            &conn,
+            &agent,
+            serde_json::json!({"github":{"kind":"bearer","endpoint":"https://other.example/"}}),
+        );
+        assert!(!save_github_token(&mut conn, "Octocat", "conflicting".into()).unwrap());
+        assert!(
+            account_access(&conn, GITHUB_CREDENTIAL_SERVICE, GITHUB_ENDPOINT)
+                .unwrap()
+                .is_empty()
+        );
+        crate::credential_services::seed(&conn, &agent, serde_json::json!({}));
+        assert!(save_github_token(&mut conn, "Octocat", "fixture".into()).unwrap());
         let db = crate::Db::new(std::sync::Mutex::new(conn));
         assert_eq!(
             github_token(&db, Some("octocat")).as_deref(),

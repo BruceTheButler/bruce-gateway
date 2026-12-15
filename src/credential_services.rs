@@ -128,10 +128,15 @@ pub fn get(db: &Connection, agent: &str, name: &str) -> Option<Service> {
     runtime_services(db, agent).ok()?.remove(name)
 }
 
-pub fn ensure(db: &Connection, agent: &str, name: &str, service: &Service) -> rusqlite::Result<()> {
+pub fn ensure(
+    db: &Connection,
+    agent: &str,
+    name: &str,
+    service: &Service,
+) -> rusqlite::Result<bool> {
     let mut services = for_agent(db, agent)?;
-    if services.contains_key(name) {
-        return Ok(());
+    if let Some(existing) = services.get(name) {
+        return Ok(existing == service);
     }
     services.insert(name.into(), service.clone());
     let raw = serde_json::to_string(&services)
@@ -141,7 +146,7 @@ pub fn ensure(db: &Connection, agent: &str, name: &str, service: &Service) -> ru
          ON CONFLICT(agent_id,key) DO UPDATE SET value=excluded.value",
         rusqlite::params![agent, KEY, raw],
     )?;
-    Ok(())
+    Ok(true)
 }
 
 #[cfg(test)]
