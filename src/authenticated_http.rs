@@ -100,7 +100,12 @@ impl Route {
                     .strip_prefix(prefix)
                     .and_then(|rest| rest.strip_prefix('/'))
                     .is_some_and(|id| !id.is_empty() && id.bytes().all(|c| c.is_ascii_digit())),
-                None => self.path == path,
+                None => match self.path.strip_suffix('*') {
+                    Some(prefix) => path
+                        .strip_prefix(prefix)
+                        .is_some_and(|segment| !segment.is_empty() && !segment.contains('/')),
+                    None => self.path == path,
+                },
             }
     }
 }
@@ -128,7 +133,12 @@ fn parse(value: Value) -> Result<Connections, &'static str> {
                 .any(|(agent, account)| !identifier(agent) || !identifier(account))
             || connection.routes.iter().any(|r| {
                 !method_valid(&r.method)
-                    || !path_valid(r.path.strip_suffix("/{id}").unwrap_or(&r.path))
+                    || !path_valid(
+                        r.path
+                            .strip_suffix("/{id}")
+                            .or_else(|| r.path.strip_suffix("/*"))
+                            .unwrap_or(&r.path),
+                    )
             })
         {
             return Err("invalid HTTP connection, origin, routes or account binding");
@@ -176,7 +186,7 @@ pub fn schema(_: &[String]) -> Value {
             "origin":{"type":"string","description":"Canonical HTTPS origin, without a trailing slash"},
             "routes":{"type":"array","items":{"type":"object","required":["method","path"],"properties":{
                 "method":{"enum":["GET","HEAD","POST","PUT","PATCH","DELETE"]},
-                "path":{"type":"string","description":"Exact path or a path ending in /{id} for one numeric segment"}
+                "path":{"type":"string","description":"Exact path, or a path ending in /* for one nonempty segment or /{id} for one numeric segment"}
             },"additionalProperties":false}},
             "accounts":{"type":"object","description":"Runtime agent IDs mapped to credential names or the expected GitHub login (lowercase)","additionalProperties":{"type":"string"}},
             "websocket":websocket::config_schema(),
@@ -691,6 +701,23 @@ mod tests {
                 "authentication": {"kind":"header","name":"Authorization"}
             }
         })
+    }
+
+    #[test]
+    fn wildcard_route_matches_one_segment_for_the_configured_method() {
+        let mut config = fixtures();
+        config["shop"]["routes"][0]["path"] = json!("/products/*");
+        let connections = parse(config.clone()).unwrap();
+        let route = &connections["shop"].routes[0];
+        assert!(route.permits("GET", "/products/item.name"));
+        assert!(!route.permits("POST", "/products/item.name"));
+        for path in ["/products/", "/products/item/details", "/products-old/item"] {
+            assert!(!route.permits("GET", path));
+        }
+        for pattern in ["/products*", "/products/**", "/products/*/details"] {
+            config["shop"]["routes"][0]["path"] = json!(pattern);
+            assert!(parse(config.clone()).is_err(), "{pattern}");
+        }
     }
 
     #[tokio::test]

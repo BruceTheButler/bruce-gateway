@@ -324,6 +324,11 @@ Requests take a connection name, method, relative path, optional string query
 parameters and optional JSON body. API skills can supply schemas and workflows
 through the existing global workspace skill catalogue.
 
+A route ending in `/*` matches one nonempty path segment, such as
+`/products/widget-blue` for `/products/*`. Each rule applies to its configured
+HTTP method. Use `/{id}` for a numeric segment or an exact path for a single
+endpoint.
+
 Configure connections with the existing `configuration` tool and Slack
 approval. The setting is stored in the current gateway worker's SQLite DB.
 Apply the same definition in another worker DB when that agent needs access.
