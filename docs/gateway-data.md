@@ -77,6 +77,10 @@ again.
 
 ### Named credential services
 
+The counter `bruce_gateway_credential_service_read_failures_total` records
+failed live reads of credential service settings. Its `reason` label distinguishes
+invalid settings from database read failures. Metrics scrapes read the counter.
+
 Define named services with the approved `credential_services` setting and
 manage the account secrets on their Settings pages. Set `credential_service`
 on an MCP or authenticated HTTP connection to select the service. Each
@@ -131,7 +135,3 @@ credentials, labels, destination scope, grants and defaults. It retires
 inline OAuth profiles and connector-to-connector OAuth aliases. If old
 protocol-specific credential names collide, the HTTP name receives a
 distinct suffix or prefix so the migration keeps the credentials separate.
-
-The `bruce_gateway_credential_service_definitions` gauge counts configured
-service definitions across all agent workers on the primary gateway's
-`/metrics` scrape.

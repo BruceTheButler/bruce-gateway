@@ -135,6 +135,7 @@ pub fn runtime_services(db: &Connection, agent: &str) -> rusqlite::Result<Servic
                 _ => "service_settings_read_failed",
             };
             crate::diagnostics::event("credentials", "load_service_settings", reason);
+            crate::metrics::credential_service_read_failed(reason);
         })
 }
 
@@ -186,9 +187,9 @@ mod runtime_tests {
     #[tokio::test]
     async fn runtime_reports_malformed_service_settings() {
         let db = Connection::open_in_memory().unwrap();
+        crate::init(&db).unwrap();
         db.execute_batch(
-            "CREATE TABLE agent_settings(agent_id TEXT, key TEXT, value TEXT);
-             INSERT INTO agent_settings VALUES ('primary', 'credential_services', 'fixture-private-payload');",
+            "INSERT INTO agent_settings VALUES ('primary', 'credential_services', 'fixture-private-payload');",
         )
         .unwrap();
 
@@ -200,5 +201,14 @@ mod runtime_tests {
                 ));
             })
             .await;
+        let response = crate::metrics::scrape(axum::extract::State(crate::Db::new(
+            std::sync::Mutex::new(db),
+        )))
+        .await;
+        let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let body = std::str::from_utf8(&body).unwrap();
+        assert!(body.contains("bruce_gateway_credential_service_read_failures_total{reason=\"invalid_service_settings\"} 1"));
     }
 }
