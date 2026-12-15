@@ -436,6 +436,11 @@ fn configured_servers(value: Value, connector_dir: &str) -> Result<Vec<Server>, 
         }
         server.timeout_seconds = options.timeout_seconds;
         server.credential_service = options.credential_service.clone();
+        if server.credential_service.is_none()
+            && (server.bearer.is_some() || server.password_auth.is_some())
+        {
+            return Err("managed_auth_requires_credential_service");
+        }
         if server.remote_url.is_none() && server.bearer.as_ref().is_some_and(|setup| !setup.valid())
         {
             return Err("invalid_bearer_setup");
@@ -1509,6 +1514,13 @@ mod tests {
         let legacy =
             configured(json!({"reports":{"url":"https://reports.example/mcp","oauth":{}}}));
         assert!(legacy.is_err());
+        assert_eq!(
+            encode_options(
+                json!({"reports":{"url":"https://reports.example/mcp","bearer":{}}}),
+                &[]
+            ),
+            Err("managed_auth_requires_credential_service")
+        );
     }
 
     #[test]
@@ -1518,6 +1530,7 @@ mod tests {
         let servers = configured(json!({
             "fixture": {
                 "executable": "fixture",
+                "credential_service": "fixture",
                 "password_auth": {"username_env": "FIXTURE_EMAIL", "password_env": "FIXTURE_PASSWORD"},
                 "timeout_seconds": 86_400
             },
@@ -1542,6 +1555,7 @@ mod tests {
                 "executable": "fixture",
                 "url": "https://example.com",
                 "url_env": "FIXTURE_URL",
+                "credential_service": "fixture",
                 "bearer": {"token_env": "FIXTURE_TOKEN"}
             }
         });
