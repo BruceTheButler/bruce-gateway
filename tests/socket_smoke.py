@@ -355,7 +355,7 @@ time.sleep(30)
                 send(frame("g", "D1", "im", "1.0", "private owner context", user="U1"))
                 seen = result("D1", "1.0", "private owner context")
                 calls = [json.loads(line) for line in codex_log.read_text().splitlines()]
-                assert all("Workspace skill catalog" in call["instructions"] for call in calls)
+                assert all("Workspace skill catalog" in call["instructions"] for call in calls), gateway_log.read_text().splitlines()[-40:]
                 instructions = calls[-1]["instructions"]
                 catalog = json.loads(instructions.split("Workspace skill catalog (JSON): ")[1])
                 assert catalog == {"skills": {
@@ -567,6 +567,18 @@ time.sleep(30)
                                  if "stage=workspace_source outcome=path_outside_thread" in line)
                 assert "turn=-" not in rejection and "outside.png" not in rejection, rejection
 
+                send(frame("subagent", "C1", "channel", "6.9", "Exercise project subagent", user="U2"))
+                seen = result("C1", "6.9", "Exercise project subagent", model=NEXT_MODEL,
+                       answer="Project reviewer completed and child tool was blocked.")
+                with sqlite3.connect(db) as conn:
+                    assert dict(conn.execute("SELECT outcome, count FROM codex_subagent_metrics")) == {
+                        "success": 1, "failure": 1,
+                    }
+                assert "component=codex_subagent stage=turn outcome=unexpected_server_request turn=" in gateway_log.read_text()
+                with http.open(f"http://127.0.0.1:{port}/metrics", timeout=2) as response:
+                    metrics = response.read().decode()
+                for outcome in ("success", "failure"):
+                    assert f'bruce_gateway_codex_subagent_runs_total{{outcome="{outcome}"}} 1' in metrics
                 send(frame("i", "C1", "channel", "7.0", TOOL_TURN, user="U2"))
                 seen = result("C1", "7.0", TOOL_TURN, model=NEXT_MODEL)
                 logs = gateway_log.read_text()
@@ -665,13 +677,13 @@ time.sleep(30)
     bot_file.write_text("secondary-bot\n")
     primary_instructions = gateway_cwd / "AGENTS.md"
     primary_instructions.write_text("Primary fixture persona")
-    secondary_instructions = agent_state / "AGENTS.md"
+    secondary_instructions = gateway_cwd / "data/workspaces/secondary/AGENTS.md"
+    secondary_instructions.parent.mkdir(parents=True, exist_ok=True)
     secondary_instructions.write_text("Secondary fixture persona")
     config = state / "agents.json"
     agent = {
         "id": "secondary",
         "state_dir": str(agent_state),
-        "instructions_file": str(secondary_instructions),
         "slack": {
             "team_id": "T2", "user_id": "U2",
             "app_token_file": str(app_file), "bot_token_file": str(bot_file),

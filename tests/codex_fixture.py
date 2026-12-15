@@ -79,6 +79,12 @@ def serve():
         elif method == "thread/start":
             assert initialized
             guidance = params["developerInstructions"]
+            delegated = not worker and params["ephemeral"]
+            if delegated:
+                for expected in ("Fixture repository instructions", "Fixture scoped instructions",
+                                 "Fixture reviewer instructions"):
+                    assert expected in guidance, guidance
+                assert params["dynamicTools"] == [], params
             if worker:
                 assert params["ephemeral"] is True and params["dynamicTools"] == [], params
             else:
@@ -88,7 +94,7 @@ def serve():
                 assert "not files, tool arguments, or other artifacts" in guidance, params
             thread_id = f"fixture-thread-{uuid.uuid4()}"
             threads[thread_id] = params
-            assert params["environments"] == [] and params["ephemeral"] is worker, params
+            assert params["environments"] == [] and params["ephemeral"] is (worker or delegated), params
             assert params["sandbox"] == "read-only" and params["approvalPolicy"] == "never", params
             reply(request, thread={"id": thread_id, "environments": []}, model=params["model"],
                   modelProvider="openai", approvalPolicy="never",
@@ -115,7 +121,7 @@ def serve():
             model = params.get("model") or thread.get("model")
             assert model in (DEFAULT_MODEL, NEXT_MODEL), (params, thread)
             prompt = "\n".join(item["text"] for item in params["input"] if item["type"] == "text")
-            if not worker:
+            if not thread.get("ephemeral", False):
                 with Path(os.environ["FIXTURE_CODEX_LOG"]).open("a") as log:
                     log.write(json.dumps({"model": model, "prompt": prompt,
                                           "instructions": thread["developerInstructions"],
@@ -241,6 +247,20 @@ def serve():
                 else:
                     assert result["ok"] and result["path"].startswith("/workspace/bruce-image-"), result
                     answer = "Image saved in workspace"
+            elif prompt == "Exercise project subagent":
+                args = {"task": "Review fixture diff", "workdir": "/workspace/fixture-review",
+                        "agent": "guidelines-reviewer", "scopes": ["src"]}
+                result = call("run_subagent", args)
+                assert result == {"ok": True, "answer": "echo: Review fixture diff"}, result
+                result = call("run_subagent", dict(args, task="Attempt child tool"))
+                assert result == {"ok": False, "stage": "turn", "error": "unexpected_server_request"}, result
+                answer = "Project reviewer completed and child tool was blocked."
+            elif prompt == "Attempt child tool":
+                message(id=987, method="item/tool/call",
+                        params={"threadId": thread_id, "turnId": turn_id, "tool": "sandbox_exec",
+                                "arguments": {"command": "fixture-child-must-not-execute"}})
+                assert json.loads(next(requests)).get("error"), "child tool request was not rejected"
+                continue
             elif TOOL_TURN in prompt:
                 for event, kind in (("item/started", "collabAgentToolCall"),
                                     ("item/completed", "collabAgentToolCall"),

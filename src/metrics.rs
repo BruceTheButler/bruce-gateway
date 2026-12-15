@@ -159,6 +159,38 @@ fn queue_metrics(db: &Connection) -> rusqlite::Result<Registry> {
     Ok(registry)
 }
 
+pub(crate) fn record_subagent(db: &Db, outcome: &str) {
+    let result = db.lock().expect("db lock").execute(
+        "INSERT INTO codex_subagent_metrics VALUES (?1, 1)
+         ON CONFLICT(outcome) DO UPDATE SET count=count+1",
+        [outcome],
+    );
+    if result.is_err() {
+        diagnostics::event("metrics", "record_subagent", "sqlite_error");
+    }
+}
+
+fn subagent_metrics(db: &Connection, registry: &Registry) -> rusqlite::Result<()> {
+    let counter = prometheus::IntCounterVec::new(
+        Opts::new(
+            "bruce_gateway_codex_subagent_runs_total",
+            "Delegated Codex runs across agent workers",
+        ),
+        &["outcome"],
+    )
+    .unwrap();
+    for outcome in ["success", "failure", "timeout"] {
+        let count = db.query_row(
+            "SELECT COALESCE((SELECT count FROM codex_subagent_metrics WHERE outcome=?1), 0)",
+            [outcome],
+            |row| row.get::<_, i64>(0),
+        )?;
+        counter.with_label_values(&[outcome]).inc_by(count as u64);
+    }
+    registry.register(Box::new(counter)).unwrap();
+    Ok(())
+}
+
 pub(crate) async fn scrape(State(db): State<Db>) -> Response {
     LazyLock::force(&BUILD);
     LazyLock::force(&HTTP_ACTIVE);
@@ -168,7 +200,9 @@ pub(crate) async fn scrape(State(db): State<Db>) -> Response {
 
     let (registry, websocket, queue_up) = match tokio::task::spawn_blocking(move || {
         let db = db.lock().expect("db lock");
-        Ok::<_, rusqlite::Error>((queue_metrics(&db)?, websocket::gather(&db)?))
+        let registry = queue_metrics(&db)?;
+        subagent_metrics(&db, &registry)?;
+        Ok::<_, rusqlite::Error>((registry, websocket::gather(&db)?))
     })
     .await
     {

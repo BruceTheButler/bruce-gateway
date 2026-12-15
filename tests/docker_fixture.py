@@ -121,11 +121,22 @@ if verb == "start":
     sys.exit(0)
 assert json.loads(sandbox_state.read_text())["State"]["Running"], args
 if args[-1] == "if [ -f AGENTS.md ]; then cat -- AGENTS.md; fi":
-    workspace = Path.cwd()
+    workspace = Path.cwd() / "data/workspaces" / agent if agent == "secondary" else Path.cwd()
     instructions = workspace / "AGENTS.md"
-    if agent == "bruce" and instructions.is_file():
+    if instructions.is_file():
         print(instructions.read_text(), end="")
     sys.exit(0)
+if args[args.index("--workdir") + 1] == "/workspace/fixture-review":
+    files = {
+        "AGENTS.md": "Fixture repository instructions",
+        "src/AGENTS.md": "Fixture scoped instructions",
+        ".codex/agents/guidelines-reviewer.toml":
+            'name = "guidelines-reviewer"\\ndeveloper_instructions = "Fixture reviewer instructions"',
+    }
+    for filename, content in files.items():
+        if args[-1] == f"if [ -f '{filename}' ]; then cat -- '{filename}'; fi":
+            print(content)
+            sys.exit(0)
 if args[-1].startswith("/usr/bin/python3 -I - <<'BRUCE_SKILL_CATALOG'"):
     script = Path(os.environ["FIXTURE_SKILL_SCRIPT"]).read_text()
     assert args[-1].splitlines()[1:-1] == script.splitlines(), args

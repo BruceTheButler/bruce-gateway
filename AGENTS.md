@@ -1,5 +1,21 @@
 # Bruce gateway repository instructions
 
+## Required review before landing on main
+
+Run the [`guidelines-reviewer`](.codex/agents/guidelines-reviewer.toml) Codex agent
+on every proposed change before merging a pull request or pushing directly to
+`main`. In the gateway, call `run_subagent` with `agent: guidelines-reviewer`
+and the repository as the working directory. Supply the complete diff against
+`main`, the revision, applicable guidelines and verification evidence, including
+any surrounding code or tests needed to review the change. Codex sessions
+opened directly in the repository can also run the same project agent.
+
+Resolve blocking findings and obtain a PASS for the final diff before landing
+it. Rerun the reviewer if the diff changes after review. Record the verdict
+and reviewed revision in the pull request or, for a direct push, in the
+change handoff. If the reviewer cannot run or returns INCOMPLETE, leave the
+change off `main` until the review can be completed.
+
 ## Bruce 2.0 design guidelines
 
 Follow the [Bruce 2.0 design guidelines](docs/design-guidelines.md) for every

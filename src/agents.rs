@@ -18,7 +18,6 @@ struct Agent {
     id: String,
     slack: Slack,
     state_dir: PathBuf,
-    instructions_file: Option<PathBuf>,
 }
 
 #[derive(Deserialize)]
@@ -124,7 +123,7 @@ pub fn start(
                 "invalid or duplicate agent ID at index {index}"
             )));
         }
-        let prepare = || -> io::Result<Command> {
+        let mut prepare = || -> io::Result<Command> {
             let state = directory(&agent.state_dir)?;
             let app = token(&agent.slack.app_token_file)?;
             let bot = token(&agent.slack.bot_token_file)?;
@@ -158,16 +157,6 @@ pub fn start(
                 .env("BRUCE_GITHUB_STATE_DIR", state)
                 .env_remove("BRUCE_AGENTS_CONFIG")
                 .env_remove("SLACK_SIGNING_SECRET");
-            let key = "BRUCE_CODEX_INSTRUCTIONS_FILE";
-            if let Some(path) = agent.instructions_file {
-                let path = path.canonicalize()?;
-                if !path.is_file() {
-                    return Err(io::Error::other(format!("{key} must name a file")));
-                }
-                command.env(key, path);
-            } else {
-                command.env_remove(key);
-            }
             Ok(command)
         };
         let command =
