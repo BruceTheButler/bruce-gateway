@@ -65,11 +65,6 @@ pub(super) async fn index(State(web): State<Web>, headers: HeaderMap) -> Respons
                     }
                 }
             }
-            for connector in crate::authenticated_http::bearer_connections(&db) {
-                connections.push(
-                    json!({"name":connector.trim_start_matches("http:"),"personal":connector}),
-                );
-            }
             Ok(Json(json!({"email":claims.email,"connections":connections})).into_response())
         }
         .await,
