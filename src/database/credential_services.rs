@@ -12,6 +12,12 @@ fn http_service_name(original: &str, suffix: &str) -> String {
 }
 
 pub(super) fn migrate(db: &Connection) -> rusqlite::Result<()> {
+    db.execute_batch(
+        "CREATE TABLE credential_service_read_metrics (
+            reason TEXT PRIMARY KEY,
+            count INTEGER NOT NULL
+        )",
+    )?;
     let mut settings = read_settings(db)?;
     let mut names = BTreeMap::new();
     let mut reserved = BTreeSet::from(["github".to_owned()]);

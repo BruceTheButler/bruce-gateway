@@ -135,7 +135,7 @@ pub fn runtime_services(db: &Connection, agent: &str) -> rusqlite::Result<Servic
                 _ => "service_settings_read_failed",
             };
             crate::diagnostics::event("credentials", "load_service_settings", reason);
-            crate::metrics::credential_service_read_failed(reason);
+            crate::metrics::credential_service_read_failed(db, reason);
         })
 }
 
@@ -186,7 +186,8 @@ mod runtime_tests {
 
     #[tokio::test]
     async fn runtime_reports_malformed_service_settings() {
-        let db = Connection::open_in_memory().unwrap();
+        let database = "file:credential-metrics-test?mode=memory&cache=shared";
+        let db = Connection::open(database).unwrap();
         crate::init(&db).unwrap();
         db.execute_batch(
             "INSERT INTO agent_settings VALUES ('primary', 'credential_services', 'fixture-private-payload');",
@@ -201,6 +202,9 @@ mod runtime_tests {
                 ));
             })
             .await;
+        let worker = db;
+        let db = Connection::open(database).unwrap();
+        drop(worker);
         let response = crate::metrics::scrape(axum::extract::State(crate::Db::new(
             std::sync::Mutex::new(db),
         )))

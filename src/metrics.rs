@@ -191,24 +191,45 @@ fn subagent_metrics(db: &Connection, registry: &Registry) -> rusqlite::Result<()
     Ok(())
 }
 
-static CREDENTIAL_SERVICE_READ_FAILURES: LazyLock<prometheus::IntCounterVec> =
-    LazyLock::new(|| {
-        register_int_counter_vec!(
+pub(crate) fn credential_service_read_failed(db: &Connection, reason: &str) {
+    if db
+        .execute(
+            "INSERT INTO credential_service_read_metrics VALUES (?1,1)
+         ON CONFLICT(reason) DO UPDATE SET count=count+1",
+            [reason],
+        )
+        .is_err()
+    {
+        diagnostics::event(
+            "metrics",
+            "record_credential_service_read_failure",
+            "sqlite_error",
+        );
+    }
+}
+
+fn credential_service_read_metrics(db: &Connection, registry: &Registry) -> rusqlite::Result<()> {
+    let counter = prometheus::IntCounterVec::new(
+        Opts::new(
             "bruce_gateway_credential_service_read_failures_total",
             "Failed live reads of credential service settings.",
-            &["reason"]
-        )
-        .unwrap()
-    });
-
-pub(crate) fn credential_service_read_failed(reason: &str) {
-    CREDENTIAL_SERVICE_READ_FAILURES
-        .with_label_values(&[reason])
-        .inc();
+        ),
+        &["reason"],
+    )
+    .unwrap();
+    for reason in ["invalid_service_settings", "service_settings_read_failed"] {
+        let count = db.query_row(
+            "SELECT COALESCE((SELECT count FROM credential_service_read_metrics WHERE reason=?1), 0)",
+            [reason],
+            |row| row.get::<_, i64>(0),
+        )?;
+        counter.with_label_values(&[reason]).inc_by(count as u64);
+    }
+    registry.register(Box::new(counter)).unwrap();
+    Ok(())
 }
 
 pub(crate) async fn scrape(State(db): State<Db>) -> Response {
-    LazyLock::force(&CREDENTIAL_SERVICE_READ_FAILURES);
     LazyLock::force(&BUILD);
     LazyLock::force(&HTTP_ACTIVE);
     LazyLock::force(&SOCKET_CONNECTED);
@@ -219,6 +240,13 @@ pub(crate) async fn scrape(State(db): State<Db>) -> Response {
         let db = db.lock().expect("db lock");
         let registry = queue_metrics(&db)?;
         subagent_metrics(&db, &registry)?;
+        if credential_service_read_metrics(&db, &registry).is_err() {
+            diagnostics::event(
+                "metrics",
+                "read_credential_service_failures",
+                "sqlite_error",
+            );
+        }
         Ok::<_, rusqlite::Error>((registry, websocket::gather(&db)?))
     })
     .await
