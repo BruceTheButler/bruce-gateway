@@ -51,17 +51,20 @@ pub fn enqueue_approval(
     thread: &str,
     sender: &str,
     result: &str,
+    automation_run: Option<i64>,
 ) -> rusqlite::Result<()> {
     c.execute(
-        "INSERT INTO updates(agent_id,channel,thread,request,state) VALUES (gateway_agent(),?1,?2,?3,'queued')",
-        params![channel, thread, result],
+        "INSERT INTO updates(agent_id,channel,thread,request,state,automation_run) VALUES (gateway_agent(),?1,?2,?3,'queued',?4)",
+        params![channel, thread, result, automation_run],
     )?;
     let id = c.last_insert_rowid();
     c.execute("INSERT INTO approval_updates VALUES (?1)", [id])?;
-    c.execute(
-        "INSERT INTO update_senders VALUES (?1,?2)",
-        params![id, sender],
-    )?;
+    if automation_run.is_none() {
+        c.execute(
+            "INSERT INTO update_senders VALUES (?1,?2)",
+            params![id, sender],
+        )?;
+    }
     Ok(())
 }
 
@@ -73,12 +76,13 @@ pub fn claim_steer(db: &super::Db, turn: i64) -> rusqlite::Result<Option<(i64, S
     let row = tx.query_row(
         "SELECT q.id,q.request
          FROM updates a JOIN updates q USING(agent_id,channel,thread)
-         JOIN update_senders s ON s.id=a.id
-         JOIN update_senders qs ON qs.id=q.id AND qs.sender=s.sender
+         LEFT JOIN update_senders s ON s.id=a.id
+         JOIN update_senders qs ON qs.id=q.id
+         AND (qs.sender=s.sender OR a.automation_run IS NOT NULL)
          WHERE a.agent_id=gateway_agent() AND a.id=?1 AND a.state='running'
          AND NOT EXISTS (SELECT 1 FROM approval_updates WHERE id=q.id)
          AND q.id=(
-             SELECT min(id) FROM updates WHERE agent_id=a.agent_id AND channel=a.channel AND thread=a.thread AND state='queued'
+             SELECT min(id) FROM updates WHERE agent_id=a.agent_id AND channel=a.channel AND thread=a.thread AND state='queued' AND automation_run IS NULL
          )",
         [turn],
         |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
@@ -108,21 +112,39 @@ pub fn queue_progress(
     progress_post: Option<i64>,
     text: &str,
 ) -> rusqlite::Result<Option<i64>> {
-    let inserted = c.execute(
-        "INSERT INTO outbox(agent_id,channel,thread,text,progress_post)
-         SELECT gateway_agent(),channel,thread,?3,?2 FROM updates WHERE agent_id=gateway_agent() AND id=?1 AND state='running'",
-        params![turn, progress_post, text],
-    )?;
-    Ok((inserted == 1).then(|| c.last_insert_rowid()))
+    let origin = c.query_row(
+        "SELECT channel,thread FROM updates WHERE agent_id=gateway_agent() AND id=?1 AND state='running'",
+        [turn], |row| Ok((row.get::<_, String>(0)?,row.get::<_, String>(1)?)),
+    ).optional()?;
+    origin
+        .map(|(channel, thread)| {
+            crate::automations::queue_message(
+                c,
+                Some(turn),
+                (&channel, &thread),
+                text,
+                progress_post,
+                None,
+            )
+        })
+        .transpose()
 }
 
-type Job = (i64, String, String, String, Option<String>, Option<bool>);
+type Job = (
+    i64,
+    String,
+    String,
+    String,
+    Option<String>,
+    Option<bool>,
+    bool,
+);
 
 fn claim(c: &mut Connection) -> rusqlite::Result<Option<Job>> {
     let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let row = tx.query_row(
-                "SELECT id,channel,thread,request,(SELECT sender FROM update_senders WHERE id=queued.id),(SELECT tagged FROM shared_updates WHERE id=queued.id) FROM updates AS queued WHERE queued.agent_id=gateway_agent() AND state='queued' AND NOT EXISTS (SELECT 1 FROM updates AS active WHERE active.agent_id=queued.agent_id AND active.channel=queued.channel AND active.thread=queued.thread AND active.state IN ('running','cancelling')) ORDER BY id LIMIT 1",
-                [], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?, r.get::<_, Option<String>>(4)?, r.get::<_, Option<bool>>(5)?)),
+                "SELECT id,channel,thread,request,(SELECT sender FROM update_senders WHERE id=queued.id),(SELECT tagged FROM shared_updates WHERE id=queued.id),automation_run IS NOT NULL FROM updates AS queued WHERE queued.agent_id=gateway_agent() AND state='queued' AND NOT EXISTS (SELECT 1 FROM updates AS active WHERE active.agent_id=queued.agent_id AND active.channel=queued.channel AND active.thread=queued.thread AND active.state IN ('running','cancelling')) AND NOT EXISTS (SELECT 1 FROM automation_runs current JOIN automation_runs older USING(job_id) JOIN updates prior ON prior.automation_run=older.id WHERE current.id=queued.automation_run AND older.id<current.id AND prior.state IN ('queued','running','cancelling')) ORDER BY id LIMIT 1",
+                [], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?, r.get::<_, Option<String>>(4)?, r.get::<_, Option<bool>>(5)?,r.get::<_, bool>(6)?)),
             ).optional()?;
     if let Some((id, ..)) = &row {
         tx.execute("UPDATE updates SET state='running' WHERE id=?1", [id])?;
@@ -154,7 +176,7 @@ async fn worker(
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     loop {
         let job = claim(&mut db.lock().expect("db lock"))?;
-        if let Some((id, channel, thread, task, sender, tagged)) = job {
+        if let Some((id, channel, thread, task, sender, tagged, scheduled)) = job {
             let (history, model_name, recovered_steers) = {
                 let c = db.lock().expect("db lock");
                 let mut statement = c.prepare("SELECT request,answer,(SELECT json_group_array(request) FROM (SELECT q.request FROM turn_steers s JOIN updates q ON q.id=s.id WHERE s.turn_id=h.id AND q.state='steered' ORDER BY q.id)),(SELECT evidence FROM codex_checkpoints WHERE id=h.id) FROM (SELECT u.id,u.request,COALESCE(t.answer, CASE u.state WHEN 'silent' THEN NULL WHEN 'interrupted' THEN 'Turn interrupted; workspace changes may be partial. Inspect existing work before retrying.' ELSE 'Turn failed; workspace changes may be partial. Inspect existing work before retrying.' END) AS answer FROM updates u LEFT JOIN turn_replies t USING(id) WHERE u.agent_id=gateway_agent() AND u.channel=?1 AND u.thread=?2 AND u.id<?3 AND (t.answer IS NOT NULL OR u.state IN ('failed','interrupted','silent')) ORDER BY u.id DESC LIMIT 6) h ORDER BY id")?;
@@ -232,7 +254,7 @@ async fn worker(
                     db.clone(),
                     sender.as_deref().unwrap_or(bootstrap_user),
                     (&channel, &thread),
-                    crate::behavior::SlackTurn { identity, tagged, api: Some(slack_api), requester: sender.as_deref() },
+                    crate::behavior::SlackTurn { identity, tagged, scheduled, api: Some(slack_api), requester: sender.as_deref() },
                 )) => Some(reply),
             };
             let mut c = db.lock().expect("db lock");
@@ -285,14 +307,13 @@ async fn worker(
             } else {
                 body.to_owned()
             };
-            tx.execute(
-                "INSERT INTO outbox(agent_id,channel,thread,text,text_format) VALUES (gateway_agent(),?1,?2,?3,?4)",
-                params![
-                    channel,
-                    thread,
-                    body,
-                    (state == "answered").then_some("markdown")
-                ],
+            crate::automations::queue_message(
+                &tx,
+                Some(id),
+                (&channel, &thread),
+                &body,
+                None,
+                (state == "answered").then_some("markdown"),
             )?;
             tx.commit()?;
         } else {

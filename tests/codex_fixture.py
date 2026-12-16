@@ -203,6 +203,19 @@ def serve():
                 result = call("configuration", {"action": "get", "key": "mcp_servers"})
                 assert result["value"] == {}, result
                 answer = "echo: " + prompt
+            elif prompt == "Schedule the automation fixture":
+                job = call("automation", {"action": "create", "definition": {
+                    "name": "Smoke automation", "prompt": "Run the automation fixture",
+                    "schedule": {"kind": "once", "at": "2090-01-01T00:00:00Z"},
+                    "delivery": {"kind": "new_message", "channel": "C3"},
+                }})
+                assert job["id"] and job["definition"]["delivery"]["channel"] == "C3", job
+                answer = "Automation saved."
+            elif prompt == "Run the automation fixture":
+                post = call("slack_api", {"method": "chat.postMessage",
+                                           "params": {"text": "Scheduled check started."}})
+                assert post["ok"] and post["channel"] == "C3", post
+                answer = "Scheduled check complete."
             elif prompt == "Set Slack allowed users":
                 result = call("configuration", {"action": "get", "key": "slack_allowed_users"})
                 assert result["value"] is None, result

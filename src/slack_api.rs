@@ -1,3 +1,4 @@
+use rusqlite::OptionalExtension;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use std::time::Duration;
@@ -28,7 +29,7 @@ pub fn tool() -> Value {
     json!({
         "type": "function",
         "name": "slack_api",
-        "description": "Use files.uploadWorkspace with params.path (a workspace file) and optional channel_id and thread_ts to upload a file. Call a Slack Web API method as this agent's installed Slack bot. Slack scopes and membership determine access. Use conversations.replies for live thread replies, conversations.history for channel history, conversations.open with a user ID to open a DM, and chat.postMessage or reactions.add for authorized Slack writes. Omitting channel defaults to the current channel for those reads and chat.postMessage. In that case, replies and chat.postMessage default to the current thread. For a top-level post, pass channel explicitly.",
+        "description": "Use files.uploadWorkspace with params.path (a workspace file) and optional channel_id and thread_ts to upload a file. Call a Slack Web API method as this agent's installed Slack bot. Slack scopes and membership determine access. Use conversations.replies for live thread replies, conversations.history for channel history, conversations.open with a user ID to open a DM, and chat.postMessage or reactions.add for authorized Slack writes. Omitting channel defaults to the current channel for those reads and chat.postMessage. In that case, replies and chat.postMessage default to the current thread. For a top-level post, pass channel explicitly. For an implicit scheduled post, the response is the Slack receipt (channel and ts), or an outbox ID if delivery is still queued.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -89,6 +90,86 @@ fn apply_origin(call: &mut Call, (channel, thread): (&str, &str)) {
     }
 }
 
+fn queue_scheduled_post(
+    db: &crate::Db,
+    turn: i64,
+    origin: (&str, &str),
+    params: &Map<String, Value>,
+) -> rusqlite::Result<Option<i64>> {
+    let mut c = db.lock().expect("db lock");
+    let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let scheduled = tx.query_row(
+        "SELECT automation_run IS NOT NULL FROM updates WHERE agent_id=gateway_agent() AND id=?1",
+        [turn], |row| row.get::<_,bool>(0),
+    ).optional()?.unwrap_or(false);
+    if !scheduled {
+        return Ok(None);
+    }
+    let id = crate::automations::queue_message(
+        &tx,
+        Some(turn),
+        origin,
+        params
+            .get("text")
+            .and_then(Value::as_str)
+            .unwrap_or_default(),
+        None,
+        None,
+    )?;
+    tx.execute(
+        "UPDATE outbox SET slack_post_params=?2 WHERE id=?1",
+        rusqlite::params![id, json!(params).to_string()],
+    )?;
+    tx.commit()?;
+    Ok(Some(id))
+}
+
+fn scheduled_upload_root(db: &crate::Db, turn: i64) -> rusqlite::Result<Option<i64>> {
+    db.lock().expect("db lock").query_row(
+        "SELECT min(o.id) FROM updates u
+         JOIN automation_runs r ON r.id=u.automation_run AND r.destination IS NOT NULL
+         JOIN outbox o ON o.automation_run=r.id AND o.progress_post IS NULL
+         WHERE u.agent_id=gateway_agent() AND u.id=?1",
+        [turn],
+        |row| row.get(0),
+    )
+}
+
+async fn wait_for_scheduled_post(db: &crate::Db, id: i64) -> Value {
+    let result = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        loop {
+            let result = db.lock().expect("db lock").query_row(
+                "SELECT state,channel,receipt FROM outbox WHERE agent_id=gateway_agent() AND id=?1",
+                [id],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, Option<String>>(2)?,
+                    ))
+                },
+            );
+            match result {
+                Ok((state, channel, Some(ts))) if state == "sent" => {
+                    return json!({"ok":true,"channel":channel,"ts":ts});
+                }
+                Ok((state, _, _)) if matches!(state.as_str(), "pending" | "sending") => {}
+                Ok((state, _, _)) if state == "failed" => {
+                    return failure("scheduled_slack_post_failed");
+                }
+                Ok(_) => return failure("scheduled_slack_post_unknown"),
+                Err(_) => return failure("scheduled_slack_post_lookup_failed"),
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    })
+    .await;
+    result.unwrap_or_else(|_| json!({
+        "ok":false, "error":"scheduled_slack_post_still_queued", "outbox_id":id,
+        "message":"The outbox still owns this delivery. Use automation get to check its status and do not repost it.",
+    }))
+}
+
 impl SlackApi {
     pub fn new(endpoint: String, token: String) -> Result<Self, reqwest::Error> {
         Ok(Self {
@@ -123,12 +204,42 @@ impl SlackApi {
         {
             return failure("token_parameter_denied");
         }
+        if call.method == "chat.postMessage"
+            && call.get != Some(true)
+            && !call.params.contains_key("channel")
+            && !call.params.contains_key("thread_ts")
+            && let Ok(turn) = crate::diagnostics::TURN.try_with(|id| *id)
+        {
+            match queue_scheduled_post(db, turn, origin, &call.params) {
+                Ok(Some(id)) => return wait_for_scheduled_post(db, id).await,
+                Ok(None) => {}
+                Err(_) => return failure("scheduled_slack_post_queue_failed"),
+            }
+        }
         if call.method == UPLOAD {
             if [ALLOCATE_UPLOAD, COMPLETE_UPLOAD]
                 .iter()
                 .any(|method| blocked(method, &denied))
             {
                 return failure("method_denied");
+            }
+            if !call.params.contains_key("channel_id")
+                && !call.params.contains_key("thread_ts")
+                && let Ok(turn) = crate::diagnostics::TURN.try_with(|id| *id)
+            {
+                match scheduled_upload_root(db, turn) {
+                    Ok(Some(root)) => {
+                        let delivery = wait_for_scheduled_post(db, root).await;
+                        return match (delivery["channel"].as_str(), delivery["ts"].as_str()) {
+                            (Some(channel), Some(thread)) => {
+                                self.upload((channel, thread), call.params).await
+                            }
+                            _ => delivery,
+                        };
+                    }
+                    Ok(None) => {}
+                    Err(_) => return failure("scheduled_slack_upload_origin_failed"),
+                }
             }
             return self.upload(origin, call.params).await;
         }

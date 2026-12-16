@@ -20,6 +20,7 @@ mod agents;
 mod approvals;
 mod auth;
 mod authenticated_http;
+mod automations;
 mod behavior;
 mod codex;
 mod credential_services;
@@ -295,6 +296,8 @@ type OutboxMessage = (
     Option<String>,
     Option<String>,
     Option<String>,
+    Option<i64>,
+    Option<String>,
 );
 
 fn claim(conn: &mut Connection) -> rusqlite::Result<Option<OutboxMessage>> {
@@ -307,22 +310,41 @@ fn claim(conn: &mut Connection) -> rusqlite::Result<Option<OutboxMessage>> {
          )",
         [],
     )?;
+    let failed = tx.execute(
+        "UPDATE outbox AS message SET state='failed'
+         WHERE message.agent_id=gateway_agent() AND message.state='pending' AND message.thread=''
+           AND message.id > (SELECT min(id) FROM outbox WHERE automation_run=message.automation_run AND progress_post IS NULL)
+           AND EXISTS (SELECT 1 FROM outbox root
+                       WHERE root.id=(SELECT min(id) FROM outbox WHERE automation_run=message.automation_run AND progress_post IS NULL)
+                       AND root.state IN ('failed','unknown') AND root.receipt IS NULL)",
+        [],
+    )?;
+    if failed > 0 {
+        diagnostics::detail(
+            "outbox",
+            "claim",
+            "automation_root_unavailable",
+            format_args!("count={failed}"),
+        );
+    }
     let row = tx
         .query_row(
-            "SELECT message.id,message.channel,message.thread,message.text,
-                    COALESCE(message.update_ts, original.receipt),message.blocks,message.text_format
+            "SELECT message.id,message.channel,COALESCE(NULLIF(message.thread,''), CASE WHEN root.id != message.id THEN root.receipt END,''),message.text,
+                    COALESCE(message.update_ts, original.receipt),message.blocks,message.text_format,message.automation_run,message.slack_post_params
              FROM outbox AS message LEFT JOIN outbox AS original ON original.id=message.progress_post
+             LEFT JOIN outbox AS root ON root.id=(SELECT min(id) FROM outbox WHERE automation_run=message.automation_run AND progress_post IS NULL)
              WHERE message.agent_id=gateway_agent() AND message.state='pending'
                  AND (message.progress_post IS NULL OR original.receipt IS NOT NULL)
+                 AND (message.thread<>'' OR root.id IS NULL OR root.id=message.id OR root.receipt IS NOT NULL)
              ORDER BY message.id LIMIT 1",
             [],
-            |r| Ok((r.get::<_, i64>(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)),
+            |r| Ok((r.get::<_, i64>(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?)),
         )
         .optional()?;
-    if let Some((id, _, _, _, update_ts, _, _)) = row.as_ref() {
+    if let Some((id, _, thread, _, update_ts, _, _, _, _)) = row.as_ref() {
         tx.execute(
-            "UPDATE outbox SET state='sending',update_ts=?2 WHERE id=?1",
-            params![id, update_ts],
+            "UPDATE outbox SET state='sending',update_ts=?2,thread=?3 WHERE id=?1",
+            params![id, update_ts, thread],
         )?;
     }
     tx.commit()?;
@@ -382,8 +404,31 @@ async fn worker(
             claim(&mut c)
         })
         .await??;
-        if let Some((id, channel, thread, text, update_ts, blocks, text_format)) = next {
+        if let Some((
+            id,
+            channel,
+            thread,
+            text,
+            update_ts,
+            blocks,
+            text_format,
+            automation_run,
+            slack_post_params,
+        )) = next
+        {
             let mut body = json!({"channel":channel,"thread_ts":thread,"text":text,"mrkdwn":false,"unfurl_links":false,"unfurl_media":false});
+            if let Some(slack_post_params) = slack_post_params {
+                body = serde_json::from_str(&slack_post_params)?;
+                body["channel"] = json!(channel);
+                if !thread.is_empty() {
+                    body["thread_ts"] = json!(thread);
+                }
+            }
+            if thread.is_empty() {
+                body.as_object_mut()
+                    .expect("Slack message object")
+                    .remove("thread_ts");
+            }
             let is_update = update_ts.is_some();
             let method = if let Some(ts) = update_ts {
                 body = json!({"channel":channel,"ts":ts,"text":text,"blocks":[],"mrkdwn":false});
@@ -432,7 +477,7 @@ async fn worker(
             };
             if state != "sent" {
                 eprintln!(
-                    "component=outbox operation={method} id={id} outcome={state} reason={reason} http_status={status:?}"
+                    "component=outbox operation={method} id={id} turn={automation_run:?} outcome={state} reason={reason} http_status={status:?}"
                 );
             }
             let d = db.clone();
@@ -589,6 +634,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             r=working::run(db.clone(),token)=>diagnostics::check("gateway","working",r)?,
             r=async { match socket_token { Some(token)=>socket::run(app,token).await, None=>std::future::pending().await } }=>diagnostics::check("gateway","socket",r)?,
             r=github::run(db.clone())=>diagnostics::check("gateway","github",r)?,
+            _=automations::run(db.clone())=>{},
             r=turns::run(db.clone(),user,&identity,&slack_api)=>diagnostics::check("gateway","turns",r)?,
             r=async { if secondary { std::future::pending().await } else { approvals::run_pushes(db.clone()).await } }=>diagnostics::check("gateway","pushes",r)?,
             r=tokio::signal::ctrl_c()=>r?,

@@ -7,11 +7,18 @@ const METHOD: &str = "agents.sessions.setStatus";
 
 fn changes(conn: &Connection) -> rusqlite::Result<Vec<(String, String, bool)>> {
     let mut statement = conn.prepare(
-        "WITH active AS (
+        "WITH scheduled_threads AS (
+            SELECT r.id,o.channel,CASE WHEN r.destination IS NULL THEN o.thread ELSE o.receipt END AS thread
+            FROM automation_runs r JOIN outbox o ON o.id=(
+                SELECT min(id) FROM outbox WHERE automation_run=r.id AND progress_post IS NULL
+            ) WHERE o.agent_id=gateway_agent() AND o.receipt IS NOT NULL
+        ), active AS (
             SELECT channel,thread FROM inbox WHERE agent_id=gateway_agent() AND done=0 AND NOT EXISTS (SELECT 1 FROM inbox_shared WHERE agent_id=inbox.agent_id AND id=inbox.id AND tagged=0)
-            UNION SELECT channel,thread FROM updates WHERE agent_id=gateway_agent() AND state IN ('queued','running','cancelling') AND NOT EXISTS (SELECT 1 FROM shared_updates WHERE id=updates.id AND tagged=0)
-            UNION SELECT channel,thread FROM outbox WHERE agent_id=gateway_agent() AND state IN ('pending','sending')
-            UNION SELECT channel,thread FROM config_approvals WHERE outbox_id IN (SELECT id FROM outbox WHERE agent_id=gateway_agent()) AND status IN ('authorized','pushing')
+            UNION SELECT channel,thread FROM updates WHERE agent_id=gateway_agent() AND state IN ('queued','running','cancelling') AND automation_run IS NULL AND NOT EXISTS (SELECT 1 FROM shared_updates WHERE id=updates.id AND tagged=0)
+            UNION SELECT channel,thread FROM outbox WHERE agent_id=gateway_agent() AND state IN ('pending','sending') AND automation_run IS NULL AND thread<>''
+            UNION SELECT s.channel,s.thread FROM scheduled_threads s JOIN updates u ON u.automation_run=s.id WHERE u.state IN ('running','cancelling')
+            UNION SELECT s.channel,s.thread FROM scheduled_threads s JOIN outbox o ON o.automation_run=s.id WHERE o.state IN ('pending','sending')
+            UNION SELECT channel,thread FROM config_approvals WHERE outbox_id IN (SELECT id FROM outbox WHERE agent_id=gateway_agent() AND automation_run IS NULL) AND status IN ('authorized','pushing')
         )
         SELECT channel,thread,1 FROM active
         EXCEPT SELECT channel,thread,1 FROM working_sessions WHERE agent_id=gateway_agent() AND confirmed=1
@@ -51,7 +58,14 @@ pub fn stop(
         )?;
         let turns = tx.execute(
             "UPDATE updates SET state=CASE state WHEN 'running' THEN 'cancelling' ELSE 'cancelled' END
-             WHERE agent_id=gateway_agent() AND channel=?1 AND thread=?2 AND state IN ('queued','running','steering')",
+             WHERE agent_id=gateway_agent() AND state IN ('queued','running','steering')
+               AND ((automation_run IS NULL AND channel=?1 AND thread=?2)
+                 OR automation_run IN (
+                   SELECT r.id FROM automation_runs r JOIN outbox o ON o.id=(
+                     SELECT min(id) FROM outbox WHERE automation_run=r.id AND progress_post IS NULL
+                   ) WHERE o.agent_id=gateway_agent() AND o.channel=?1
+                     AND CASE WHEN r.destination IS NULL THEN o.thread ELSE o.receipt END=?2
+                 ))",
             params![channel, thread],
         )?;
         if inbox + turns > 0 {

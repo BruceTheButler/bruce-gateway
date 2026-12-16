@@ -431,6 +431,10 @@ async fn run(
     tools
         .as_array_mut()
         .expect("tool array")
+        .push(crate::automations::tool());
+    tools
+        .as_array_mut()
+        .expect("tool array")
         .push(crate::authenticated_http::tool());
     if slack.api.is_some() {
         tools

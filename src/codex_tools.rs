@@ -72,6 +72,7 @@ impl ToolDispatcher<'_> {
                     )
                     .await
                 }
+                "automation" => crate::automations::call(self.db, self.origin, args),
                 "configuration" => {
                     crate::model::config_call(self.db, args, self.models, self.origin)
                 }

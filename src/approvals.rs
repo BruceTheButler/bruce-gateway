@@ -55,19 +55,19 @@ pub fn queue_config(
     if previous == proposed {
         return Ok(json!({"key":key,"value":previous,"status":"unchanged"}));
     }
-    tx.execute(
-        "INSERT INTO outbox(agent_id,channel,thread,text) VALUES (gateway_agent(),?1,?2,?3)",
-        params![
-            channel,
-            thread,
-            if key == GIT_PUSH {
-                format!("Approval requested: push commit {proposed} to {label}")
-            } else {
-                format!("Approval requested: change {label} from {previous} to {proposed}.")
-            }
-        ],
+    let text = if key == GIT_PUSH {
+        format!("Approval requested: push commit {proposed} to {label}")
+    } else {
+        format!("Approval requested: change {label} from {previous} to {proposed}.")
+    };
+    let outbox = crate::automations::queue_message(
+        tx,
+        crate::diagnostics::TURN.try_with(|id| *id).ok(),
+        origin,
+        &text,
+        None,
+        None,
     )?;
-    let outbox = tx.last_insert_rowid();
     tx.execute("INSERT INTO config_approvals(outbox_id,channel,thread,previous,proposed,setting_key,label) VALUES (?1,?2,?3,?4,?5,?6,?7)",
         params![outbox,channel,thread,previous,proposed,key,label])?;
     let id = tx.last_insert_rowid();
@@ -136,10 +136,22 @@ pub fn handle(app: &crate::App, payload: Value) -> rusqlite::Result<()> {
     }
     let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let row = tx.query_row(
-        "SELECT a.channel,a.thread,a.previous,a.proposed,o.receipt,a.setting_key,a.label FROM config_approvals a JOIN outbox o ON o.id=a.outbox_id WHERE o.agent_id=gateway_agent() AND a.id=?1 AND a.status='pending'",
-        [id], |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,Option<String>>(4)?,r.get::<_,String>(5)?,r.get::<_,String>(6)?))
+        "SELECT a.channel,a.thread,a.previous,a.proposed,o.receipt,a.setting_key,a.label,o.channel,o.thread,o.automation_run FROM config_approvals a JOIN outbox o ON o.id=a.outbox_id WHERE o.agent_id=gateway_agent() AND a.id=?1 AND a.status='pending'",
+        [id], |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,Option<String>>(4)?,r.get::<_,String>(5)?,r.get::<_,String>(6)?,r.get::<_,String>(7)?,r.get::<_,String>(8)?,r.get::<_,Option<i64>>(9)?))
     ).optional()?;
-    let Some((channel, thread, previous, proposed, receipt, key, label)) = row else {
+    let Some((
+        channel,
+        thread,
+        previous,
+        proposed,
+        receipt,
+        key,
+        label,
+        delivery_channel,
+        delivery_thread,
+        automation_run,
+    )) = row
+    else {
         return Ok(());
     };
     let Some(receipt) = receipt else {
@@ -155,8 +167,15 @@ pub fn handle(app: &crate::App, payload: Value) -> rusqlite::Result<()> {
         .or(message["thread_ts"].as_str());
     let action_message = container["message_ts"].as_str().or(message["ts"].as_str());
     // The original post receipt uniquely identifies the card within this channel.
-    if action_channel != Some(channel.as_str())
-        || action_thread.is_some_and(|value| value != thread)
+    if action_channel != Some(delivery_channel.as_str())
+        || action_thread.is_some_and(|value| {
+            value
+                != if delivery_thread.is_empty() {
+                    &receipt
+                } else {
+                    &delivery_thread
+                }
+        })
         || action_message != Some(receipt.as_str())
     {
         return Ok(());
@@ -202,15 +221,22 @@ pub fn handle(app: &crate::App, payload: Value) -> rusqlite::Result<()> {
         }
     };
     resolve(&tx, id, status, &text)?;
+    if automation_run.is_some() {
+        tx.execute(
+            "UPDATE config_approvals SET automation_approver=?2 WHERE id=?1",
+            params![id, user],
+        )?;
+    }
     // Other approval types inherit the same in-place Slack update.
     crate::github::finish_username_approval(&tx, id, status == "approved")?;
     let result = format!(
         "Gateway approval result for {key} (approval {id}): Slack decision={}, state={status}. {text} Use this result as context for any remaining work in this thread. The decision applies only to the original operation.",
         if approve { "approved" } else { "denied" },
     );
-    crate::turns::enqueue_approval(&tx, &channel, &thread, user, &result).inspect_err(|_| {
-        crate::diagnostics::event("slack", "approval_followup_enqueue", "database_error");
-    })?;
+    crate::turns::enqueue_approval(&tx, &channel, &thread, user, &result, automation_run)
+        .inspect_err(|_| {
+            crate::diagnostics::event("slack", "approval_followup_enqueue", "database_error");
+        })?;
     tx.commit()
 }
 
@@ -225,7 +251,7 @@ pub fn resolve(
         params![status, id],
     )?;
     let (channel, thread, original, outbox_id): (String, String, String, i64) = tx.query_row(
-        "SELECT a.channel,a.thread,o.text,a.outbox_id
+        "SELECT o.channel,o.thread,o.text,a.outbox_id
          FROM config_approvals a JOIN outbox o ON o.id=a.outbox_id WHERE a.id=?1",
         [id],
         |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
@@ -303,11 +329,14 @@ pub async fn approve_mcp_call(
     let queue = || {
         let mut db = db.lock().expect("db lock");
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        tx.execute(
-            "INSERT INTO outbox(agent_id,channel,thread,text) VALUES (gateway_agent(),?1,?2,?3)",
-            params![channel, thread, text],
+        let outbox = crate::automations::queue_message(
+            &tx,
+            crate::diagnostics::TURN.try_with(|id| *id).ok(),
+            (channel, thread),
+            &text,
+            None,
+            None,
         )?;
-        let outbox = tx.last_insert_rowid();
         tx.execute(
             "INSERT INTO config_approvals(outbox_id,channel,thread,previous,proposed,setting_key,label)
              VALUES (?1,?2,?3,'','',?4,?5)",
@@ -368,8 +397,8 @@ pub async fn run_pushes(db: crate::Db) -> Result<(), Box<dyn std::error::Error +
             let mut c = db.lock().expect("db lock");
             let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             let row = tx.query_row(
-                "SELECT id,channel,thread,proposed,previous FROM config_approvals WHERE outbox_id IN (SELECT id FROM outbox WHERE agent_id=gateway_agent()) AND setting_key=?1 AND status='authorized' ORDER BY id LIMIT 1",
-                [GIT_PUSH], |r| Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?))
+                "SELECT a.id,a.channel,a.thread,a.proposed,a.previous,o.automation_run FROM config_approvals a JOIN outbox o ON o.id=a.outbox_id WHERE o.agent_id=gateway_agent() AND a.setting_key=?1 AND a.status='authorized' ORDER BY a.id LIMIT 1",
+                [GIT_PUSH], |r| Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?,r.get::<_,Option<i64>>(5)?))
             ).optional()?;
             if let Some((id, ..)) = &row {
                 tx.execute(
@@ -380,7 +409,7 @@ pub async fn run_pushes(db: crate::Db) -> Result<(), Box<dyn std::error::Error +
             tx.commit()?;
             row
         };
-        if let Some((id, channel, thread, commit, saved_plan)) = job {
+        if let Some((id, channel, thread, commit, saved_plan, automation_run)) = job {
             let result = match serde_json::from_str::<crate::repository::Push>(&saved_plan) {
                 Ok(plan) => {
                     let operation = run_push(&db, &plan, &commit);
@@ -404,9 +433,13 @@ pub async fn run_pushes(db: crate::Db) -> Result<(), Box<dyn std::error::Error +
                 "UPDATE config_approvals SET status=?1 WHERE id=?2",
                 params![status, id],
             )?;
-            tx.execute(
-                "INSERT INTO outbox(agent_id,channel,thread,text) VALUES (gateway_agent(),?1,?2,?3)",
-                params![channel, thread, text],
+            crate::automations::queue_message(
+                &tx,
+                automation_run,
+                (&channel, &thread),
+                &text,
+                None,
+                None,
             )?;
             tx.commit()?;
         } else {

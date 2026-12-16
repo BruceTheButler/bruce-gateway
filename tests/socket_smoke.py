@@ -522,6 +522,20 @@ time.sleep(30)
                 with sqlite3.connect(db) as conn:
                     states = conn.execute("SELECT state FROM updates WHERE channel='D1' AND thread='14.0'").fetchall()
                     assert states and all(state == "cancelled" for (state,) in states), states
+                send(frame("automation", "D1", "im", "48.0", "Schedule the automation fixture", user="U1"))
+                seen = result("D1", "48.0", "Schedule the automation fixture", model=NEXT_MODEL,
+                              answer="Automation saved.")
+                with sqlite3.connect(db) as conn:
+                    conn.execute("UPDATE automation_jobs SET next_due=0 WHERE agent_id='bruce'")
+                root = sent.get(timeout=8)
+                assert root["channel"] == "C3" and "thread_ts" not in root, root
+                assert root["text"] == "Scheduled check started.", root
+                final = sent.get(timeout=8)
+                assert (final["channel"], final["thread_ts"], final["text"]) == (
+                    "C3", "10.1", "Scheduled check complete."), final
+                calls = [json.loads(line) for line in codex_log.read_text().splitlines()]
+                assert len(calls) == seen + 1 and calls[-1]["prompt"] == "Run the automation fixture", calls[-1]
+                seen = len(calls)
                 send(frame("learn-checkout", "D1", "im", "50.0", "Learn a checkout path", user="U1"))
                 seen = result("D1", "50.0", "Learn a checkout path", model=NEXT_MODEL,
                               answer="I found the checkout.")

@@ -11,7 +11,12 @@ pub(super) const ALL: &[super::Migration] = &[
     version_007,
     super::credential_services::migrate,
     version_009,
+    version_010,
 ];
+
+fn version_010(db: &Connection) -> rusqlite::Result<()> {
+    db.execute_batch(include_str!("010-automations.sql"))
+}
 
 fn version_009(db: &Connection) -> rusqlite::Result<()> {
     db.execute_batch(include_str!("009-retire-sender-credentials.sql"))

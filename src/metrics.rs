@@ -191,6 +191,30 @@ fn subagent_metrics(db: &Connection, registry: &Registry) -> rusqlite::Result<()
     Ok(())
 }
 
+fn automation_metrics(db: &Connection, registry: &Registry) -> rusqlite::Result<()> {
+    let counter = prometheus::IntCounterVec::new(
+        Opts::new(
+            "bruce_gateway_automation_dispatch_total",
+            "Scheduled turn dispatch outcomes across agents.",
+        ),
+        &["outcome"],
+    )
+    .unwrap();
+    let (enqueued, failed) = db.query_row(
+        "SELECT COALESCE(sum(enqueued),0),COALESCE(sum(failures),0) FROM automation_metrics",
+        [],
+        |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+    )?;
+    counter
+        .with_label_values(&["enqueued"])
+        .inc_by(enqueued as u64);
+    counter
+        .with_label_values(&["failure"])
+        .inc_by(failed as u64);
+    registry.register(Box::new(counter)).unwrap();
+    Ok(())
+}
+
 pub(crate) fn credential_service_read_failed(db: &Connection, reason: &str) {
     if let Err(error) = db.execute(
         "INSERT INTO credential_service_read_metrics VALUES (?1,1)
@@ -238,6 +262,7 @@ pub(crate) async fn scrape(State(db): State<Db>) -> Response {
         let db = db.lock().expect("db lock");
         let registry = queue_metrics(&db)?;
         subagent_metrics(&db, &registry)?;
+        automation_metrics(&db, &registry)?;
         if let Err(error) = credential_service_read_metrics(&db, &registry) {
             diagnostics::detail(
                 "metrics",

@@ -82,6 +82,8 @@ with tempfile.TemporaryDirectory() as tmp:
             assert 'bruce_gateway_queue_metrics_up 1' in metrics
             for outcome in ("success", "failure", "timeout"):
                 assert f'bruce_gateway_codex_subagent_runs_total{{outcome="{outcome}"}} 0' in metrics
+            for outcome in ("enqueued", "failure"):
+                assert f'bruce_gateway_automation_dispatch_total{{outcome="{outcome}"}} 0' in metrics
             assert 'bruce_gateway_turns{state="queued"} 0' in metrics
             state = "unknown" if restart else "sending"
             assert f'bruce_gateway_outbox_messages{{state="{state}"}} 1' in metrics
@@ -89,6 +91,19 @@ with tempfile.TemporaryDirectory() as tmp:
             assert 'bruce_gateway_websocket_operations_total{operation="connect",outcome="failure"} 0' in metrics
             assert 'bruce_gateway_websocket_operation_duration_seconds_count{operation="receive",outcome="success"} 0' in metrics
             assert 'process_start_time_seconds ' in metrics
+            if restart:
+                with sqlite3.connect(db) as conn:
+                    conn.execute("INSERT INTO automation_jobs"
+                                 "(agent_id,definition,channel,thread,enabled,next_due) "
+                                 "VALUES ('bruce','invalid definition','D1','1.0',1,0)")
+                deadline = time.monotonic() + 5
+                while True:
+                    with opener.open(base + "/metrics", timeout=2) as response:
+                        metrics = response.read().decode()
+                    if 'bruce_gateway_automation_dispatch_total{outcome="failure"} 1' in metrics:
+                        break
+                    assert time.monotonic() < deadline, metrics
+                    time.sleep(.05)
         finally:
             proc.kill()
             proc.wait(timeout=5)

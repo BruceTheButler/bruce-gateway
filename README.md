@@ -37,6 +37,20 @@ The first meaningful Codex commentary update starts a Slack message in the
 thread. Later updates append to that message in order up to Slack's message
 length limit. The completed reply is posted separately.
 
+## Scheduled automations
+
+Ask Bruce to create, list, edit, pause, resume or remove a scheduled job.
+Jobs accept a one-off time or a recurring five-field cron schedule with an IANA
+timezone. The gateway starts an ordinary turn with the owning agent’s
+permissions. It queues one catch-up per overdue job on startup and resumes
+interrupted turns through the normal turn recovery path.
+
+Output defaults to the saved Slack thread. You can choose a new message in a
+Slack channel or DM, and its progress, approvals and results share the new
+thread. Editing the saved conversation or destination applies to future runs.
+Pausing or removing a job stops future dispatch. A queued or running turn
+keeps the schedule and delivery context captured at dispatch.
+
 ## Prometheus metrics
 
 Scrape `GET /metrics` on the primary gateway's `BRUCE_BIND` listener, which
@@ -61,6 +75,8 @@ the proxy if the listener is published.
   scrape omits the queue series while still serving other metrics.
 - `bruce_gateway_codex_subagent_runs_total` counts delegated Codex runs across
   workers by outcome (`success`, `failure`, or `timeout`).
+- `bruce_gateway_automation_dispatch_total` reports scheduled enqueue and
+  scheduler failure totals across agent workers.
 - Standard Linux `process_*` metrics describe the primary gateway process.
 
 ## Runtime configuration

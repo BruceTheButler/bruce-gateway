@@ -1,0 +1,758 @@
+use chrono::{DateTime, Utc};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::{str::FromStr, time::Duration};
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+enum Schedule {
+    Once {
+        at: String,
+    },
+    Cron {
+        expression: String,
+        timezone: String,
+    },
+}
+
+impl Schedule {
+    fn next(&self, cutoff: i64) -> Result<i64, &'static str> {
+        match self {
+            Self::Once { at } => DateTime::parse_from_rfc3339(at)
+                .map(|time| time.timestamp())
+                .map_err(|_| "Use an RFC 3339 timestamp with a timezone offset."),
+            Self::Cron {
+                expression,
+                timezone,
+            } => {
+                if expression.split_whitespace().count() != 5 || expression.len() > 200 {
+                    return Err("Use a five-field cron expression.");
+                }
+                let schedule =
+                    croner::Cron::from_str(expression).map_err(|_| "Invalid cron expression.")?;
+                let timezone = timezone
+                    .parse::<chrono_tz::Tz>()
+                    .map_err(|_| "Use an IANA timezone such as Australia/Brisbane.")?;
+                let after = DateTime::<Utc>::from_timestamp(cutoff, 0)
+                    .ok_or("Invalid scheduler timestamp.")?
+                    .with_timezone(&timezone);
+                schedule
+                    .find_next_occurrence(&after, false)
+                    .map(|time| time.timestamp())
+                    .map_err(|_| "This schedule has no future occurrence.")
+            }
+        }
+    }
+}
+
+#[derive(Clone, Default, Deserialize, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+enum Delivery {
+    #[default]
+    Thread,
+    NewMessage {
+        channel: String,
+    },
+}
+
+impl Delivery {
+    fn channel(&self) -> Option<&str> {
+        match self {
+            Self::Thread => None,
+            Self::NewMessage { channel } => Some(channel),
+        }
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Definition {
+    name: String,
+    prompt: String,
+    schedule: Schedule,
+    #[serde(default)]
+    delivery: Delivery,
+}
+
+impl Definition {
+    fn validate(&self) -> Result<(), &'static str> {
+        if self.name.trim().is_empty() || self.name.len() > 120 {
+            return Err("Use a name of 1 to 120 bytes.");
+        }
+        if self.prompt.trim().is_empty() || self.prompt.len() > 4000 {
+            return Err("Use a prompt of 1 to 4,000 bytes.");
+        }
+        if let Some(channel) = self.delivery.channel()
+            && (!matches!(channel.as_bytes().first(), Some(b'C' | b'G' | b'D'))
+                || !(2..=32).contains(&channel.len())
+                || !channel
+                    .bytes()
+                    .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit()))
+        {
+            return Err("Use a Slack channel or DM conversation ID.");
+        }
+        Ok(())
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+enum Action {
+    List,
+    Get {
+        id: i64,
+        outbox_id: Option<i64>,
+    },
+    Create {
+        definition: Definition,
+    },
+    Update {
+        id: i64,
+        name: Option<String>,
+        prompt: Option<String>,
+        schedule: Option<Schedule>,
+        delivery: Option<Delivery>,
+        #[serde(default)]
+        use_current_thread: bool,
+    },
+    Pause {
+        id: i64,
+    },
+    Resume {
+        id: i64,
+    },
+    Remove {
+        id: i64,
+    },
+}
+
+pub fn tool() -> Value {
+    let schedule = json!({"oneOf":[
+        {"type":"object","required":["kind","at"],"additionalProperties":false,"properties":{"kind":{"const":"once"},"at":{"type":"string","description":"RFC 3339 timestamp with an offset"}}},
+        {"type":"object","required":["kind","expression","timezone"],"additionalProperties":false,"properties":{"kind":{"const":"cron"},"expression":{"type":"string","description":"Five-field cron expression"},"timezone":{"type":"string","description":"IANA timezone"}}}
+    ]});
+    let delivery = json!({"oneOf":[
+        {"type":"object","required":["kind"],"additionalProperties":false,"properties":{"kind":{"const":"thread"}}},
+        {"type":"object","required":["kind","channel"],"additionalProperties":false,"properties":{"kind":{"const":"new_message"},"channel":{"type":"string","description":"Slack channel or DM conversation ID"}}}
+    ]});
+    json!({"type":"function","name":"automation",
+        "description":"Manage this agent's scheduled turns. Interpret natural-language requests. For a new destination or saved thread, proceed only when the user authorised that audience to receive the content. Use Slack to resolve a requested DM to its conversation ID. Delivery defaults to the saved thread.",
+        "inputSchema":{"type":"object","required":["action"],"additionalProperties":false,
+        "properties":{"action":{"enum":["list","get","create","update","pause","resume","remove"]},
+        "id":{"type":"integer"},"outbox_id":{"type":"integer","description":"For get, look up a specific delivery from this job"},"name":{"type":"string"},"prompt":{"type":"string"},
+        "schedule":schedule,"delivery":delivery,"use_current_thread":{"type":"boolean"},
+        "definition":{"type":"object","additionalProperties":false,"required":["name","prompt","schedule"],
+        "properties":{"name":{"type":"string"},"prompt":{"type":"string"},"schedule":schedule,"delivery":delivery}}}}})
+}
+
+struct Job {
+    id: i64,
+    definition: Option<Definition>,
+    channel: String,
+    thread: String,
+    enabled: bool,
+    next_due: Option<i64>,
+    last_turn: Option<i64>,
+    last_state: Option<String>,
+    schedule_error: Option<String>,
+}
+
+const JOBS: &str =
+    "SELECT a.id,a.definition,a.channel,a.thread,a.enabled,a.next_due,a.last_turn,
+        (SELECT state FROM updates WHERE automation_run=a.last_turn ORDER BY id DESC LIMIT 1),a.schedule_error
+ FROM automation_jobs a WHERE a.agent_id=gateway_agent()";
+
+fn row_job(row: &rusqlite::Row<'_>) -> rusqlite::Result<Job> {
+    let definition = serde_json::from_str(&row.get::<_, String>(1)?).ok();
+    Ok(Job {
+        id: row.get(0)?,
+        definition,
+        channel: row.get(2)?,
+        thread: row.get(3)?,
+        enabled: row.get(4)?,
+        next_due: row.get(5)?,
+        last_turn: row.get(6)?,
+        last_state: row.get(7)?,
+        schedule_error: row.get(8)?,
+    })
+}
+
+fn job(c: &Connection, id: i64) -> rusqlite::Result<Option<Job>> {
+    c.query_row(&format!("{JOBS} AND a.id=?1"), [id], row_job)
+        .optional()
+}
+
+fn view(c: &Connection, job: Job) -> rusqlite::Result<Value> {
+    let delivery = c.query_row(
+        "SELECT CASE WHEN EXISTS(SELECT 1 FROM outbox WHERE automation_run=?1 AND state='unknown') THEN 'unknown'
+                     WHEN EXISTS(SELECT 1 FROM outbox WHERE automation_run=?1 AND state='failed') THEN 'failed'
+                     WHEN EXISTS(SELECT 1 FROM outbox WHERE automation_run=?1 AND state IN ('pending','sending')) THEN 'pending'
+                     WHEN EXISTS(SELECT 1 FROM outbox WHERE automation_run=?1 AND state='sent') THEN 'sent' END",
+        [job.last_turn], |row| row.get::<_, Option<String>>(0))?;
+    Ok(
+        json!({"id":job.id,"definition":job.definition,"channel":job.channel,"thread":job.thread,
+        "enabled":job.enabled,"next_run_at":job.next_due.and_then(|ts|DateTime::<Utc>::from_timestamp(ts,0)).map(|at|at.to_rfc3339()),
+        "last_turn":job.last_turn,"last_state":job.last_state,"delivery_state":delivery,"schedule_error":job.schedule_error}),
+    )
+}
+
+pub fn call(db: &crate::Db, origin: (&str, &str), args: &Value) -> Value {
+    let Ok(action) = serde_json::from_value(args.clone()) else {
+        return json!({"error":"Invalid automation arguments."});
+    };
+    let mut c = db.lock().expect("db lock");
+    match apply(&mut c, origin, action, crate::unix() as i64) {
+        Ok(value) => value,
+        Err(_) => {
+            crate::diagnostics::event("automation", "manage", "database_error");
+            json!({"error":"Automation could not be read or saved."})
+        }
+    }
+}
+
+fn apply(
+    c: &mut Connection,
+    origin: (&str, &str),
+    action: Action,
+    now: i64,
+) -> rusqlite::Result<Value> {
+    let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let response = match action {
+        Action::List => {
+            let rows = tx
+                .prepare(&format!("{JOBS} ORDER BY a.id"))?
+                .query_map([], row_job)?
+                .map(|row| row.and_then(|job| view(&tx, job)))
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            json!({"automations":rows})
+        }
+        Action::Get { id, outbox_id } => match job(&tx, id)? {
+            Some(job) => {
+                let turn = job.last_turn;
+                let mut result = view(&tx, job)?;
+                let messages = tx.prepare(
+                    "SELECT o.id,o.state,o.receipt FROM outbox o JOIN automation_runs r ON r.id=o.automation_run
+                     WHERE r.job_id=?1 AND o.agent_id=gateway_agent()
+                       AND ((?3 IS NULL AND r.id=?2) OR o.id=?3) ORDER BY o.id DESC LIMIT 20"
+                )?
+                    .query_map(params![id,turn,outbox_id], |row| Ok(json!({"outbox_id":row.get::<_,i64>(0)?,
+                        "state":row.get::<_,String>(1)?,"ts":row.get::<_,Option<String>>(2)?})))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                result["recent_delivery"] = json!(messages);
+                result
+            }
+            None => json!({"error":"Automation not found."}),
+        },
+        Action::Create { definition } => {
+            let due = match definition
+                .validate()
+                .and_then(|()| definition.schedule.next(now))
+            {
+                Ok(due) => due,
+                Err(error) => return Ok(json!({"error":error})),
+            };
+            tx.execute("INSERT INTO automation_jobs(agent_id,definition,channel,thread,enabled,next_due) VALUES (gateway_agent(),?1,?2,?3,1,?4)",
+                params![json!(definition).to_string(),origin.0,origin.1,due])?;
+            view(
+                &tx,
+                job(&tx, tx.last_insert_rowid())?.expect("inserted job"),
+            )?
+        }
+        Action::Update {
+            id,
+            name,
+            prompt,
+            schedule,
+            delivery,
+            use_current_thread,
+        } => {
+            let Some(mut job) = job(&tx, id)? else {
+                return Ok(json!({"error":"Automation not found."}));
+            };
+            let Some(definition) = job.definition.as_mut() else {
+                return Ok(
+                    json!({"error":"This job has an invalid saved definition. Remove it and create it again."}),
+                );
+            };
+            if let Some(name) = name {
+                definition.name = name;
+            }
+            if let Some(prompt) = prompt {
+                definition.prompt = prompt;
+            }
+            if let Some(delivery) = delivery {
+                definition.delivery = delivery;
+            }
+            if let Some(schedule) = schedule {
+                match schedule.next(now) {
+                    Ok(due) => {
+                        job.next_due = Some(due);
+                        definition.schedule = schedule;
+                        job.schedule_error = None;
+                    }
+                    Err(error) => return Ok(json!({"error":error})),
+                }
+            }
+            if let Err(error) = definition.validate() {
+                return Ok(json!({"error":error}));
+            }
+            if use_current_thread {
+                job.channel = origin.0.into();
+                job.thread = origin.1.into();
+            }
+            tx.execute("UPDATE automation_jobs SET definition=?2,next_due=?3,channel=?4,thread=?5,schedule_error=?6 WHERE agent_id=gateway_agent() AND id=?1",
+                params![id,json!(job.definition).to_string(),job.next_due,job.channel,job.thread,job.schedule_error])?;
+            view(&tx, job)?
+        }
+        Action::Pause { id } | Action::Resume { id } => {
+            let Some(mut job) = job(&tx, id)? else {
+                return Ok(json!({"error":"Automation not found."}));
+            };
+            let enabled = matches!(action, Action::Resume { .. });
+            if enabled && !job.enabled {
+                let Some(definition) = &job.definition else {
+                    return Ok(json!({"error":"This job has an invalid saved definition."}));
+                };
+                if matches!(definition.schedule, Schedule::Cron { .. }) {
+                    match definition.schedule.next(now) {
+                        Ok(due) => job.next_due = Some(due),
+                        Err(error) => return Ok(json!({"error":error})),
+                    }
+                }
+                job.schedule_error = None;
+            }
+            job.enabled = enabled;
+            tx.execute("UPDATE automation_jobs SET enabled=?2,next_due=?3,schedule_error=?4 WHERE agent_id=gateway_agent() AND id=?1",params![id,job.enabled,job.next_due,job.schedule_error])?;
+            view(&tx, job)?
+        }
+        Action::Remove { id } => {
+            let removed = tx.execute(
+                "DELETE FROM automation_jobs WHERE agent_id=gateway_agent() AND id=?1",
+                [id],
+            )?;
+            if removed == 0 {
+                json!({"error":"Automation not found."})
+            } else {
+                json!({"removed":id})
+            }
+        }
+    };
+    tx.commit()?;
+    Ok(response)
+}
+
+fn enqueue_due(c: &mut Connection, cutoff: i64) -> rusqlite::Result<()> {
+    let due = c
+        .prepare(
+            "SELECT id FROM automation_jobs WHERE agent_id=gateway_agent()
+         AND enabled=1 AND next_due<=?1 ORDER BY next_due,id",
+        )?
+        .query_map([cutoff], |row| row.get(0))?
+        .collect::<rusqlite::Result<Vec<i64>>>()?;
+    for id in due {
+        if let Err(error) = enqueue_job(c, id, cutoff) {
+            let invalid = matches!(
+                error,
+                rusqlite::Error::FromSqlConversionFailure(..) | rusqlite::Error::InvalidQuery
+            );
+            let reason = if invalid {
+                "invalid_job"
+            } else {
+                "dispatch_database_error"
+            };
+            crate::diagnostics::detail(
+                "automation",
+                "enqueue_job",
+                reason,
+                format_args!("job={id} sqlite_code={:?}", error.sqlite_error_code()),
+            );
+            if c.execute(
+                "UPDATE automation_jobs SET schedule_error=?2,enabled=CASE WHEN ?3 THEN 0 ELSE enabled END
+                 WHERE agent_id=gateway_agent() AND id=?1", params![id,reason,invalid],
+            ).is_err() {
+                crate::diagnostics::event("automation","record_job_failure","database_error");
+            }
+            record_failure(c);
+        }
+    }
+    Ok(())
+}
+
+fn enqueue_job(c: &mut Connection, id: i64, cutoff: i64) -> rusqlite::Result<()> {
+    let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let Some(job) = tx
+        .query_row(
+            &format!("{JOBS} AND a.id=?1 AND a.enabled=1 AND a.next_due<=?2"),
+            params![id, cutoff],
+            row_job,
+        )
+        .optional()?
+    else {
+        return Ok(());
+    };
+    let definition = job.definition.ok_or(rusqlite::Error::InvalidQuery)?;
+    let (next, error) = match definition.schedule {
+        Schedule::Once { .. } => (None, None),
+        Schedule::Cron { .. } => match definition.schedule.next(cutoff) {
+            Ok(next) => (Some(next), None),
+            Err(_) => {
+                crate::diagnostics::detail(
+                    "automation",
+                    "advance_schedule",
+                    "no_future_occurrence",
+                    format_args!("job={id}"),
+                );
+                (None, Some("no_future_occurrence"))
+            }
+        },
+    };
+    if crate::turns::enqueue(
+        &tx,
+        &job.channel,
+        &job.thread,
+        &definition.prompt,
+        None,
+        None,
+    )?
+    .is_some()
+    {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+    let turn = tx.last_insert_rowid();
+    tx.execute(
+        "INSERT INTO automation_runs(id,job_id,destination) VALUES (?1,?2,?3)",
+        params![turn, job.id, definition.delivery.channel()],
+    )?;
+    tx.execute("UPDATE updates SET automation_run=?1 WHERE id=?1", [turn])?;
+    tx.execute(
+        "UPDATE automation_jobs SET next_due=?2,last_turn=?3,schedule_error=?4,enabled=?5 WHERE id=?1",
+        params![job.id,next,turn,error,error.is_none()],
+    )?;
+    tx.execute(
+        "INSERT INTO automation_metrics(agent_id,enqueued,failures) VALUES (gateway_agent(),1,?1)
+         ON CONFLICT(agent_id) DO UPDATE SET enqueued=enqueued+1,failures=failures+excluded.failures",
+        [i64::from(error.is_some())],
+    )?;
+    tx.commit()
+}
+
+fn record_failure(c: &Connection) {
+    if c.execute(
+        "INSERT INTO automation_metrics(agent_id,failures) VALUES (gateway_agent(),1)
+         ON CONFLICT(agent_id) DO UPDATE SET failures=failures+1",
+        [],
+    )
+    .is_err()
+    {
+        crate::diagnostics::event("automation", "record_failure", "database_error");
+    }
+}
+
+pub async fn run(db: crate::Db) {
+    loop {
+        {
+            let mut c = db.lock().expect("db lock");
+            if enqueue_due(&mut c, crate::unix() as i64).is_err() {
+                crate::diagnostics::event("automation", "enqueue_due", "database_error");
+                record_failure(&c);
+            }
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+}
+
+/// Queue standard turn output, inheriting the durable delivery context when
+/// this belongs to an automation. New-message threads resolve in the outbox.
+pub fn queue_message(
+    db: &Connection,
+    turn: Option<i64>,
+    (channel, thread): (&str, &str),
+    text: &str,
+    progress_post: Option<i64>,
+    format: Option<&str>,
+) -> rusqlite::Result<i64> {
+    db.execute(
+        "INSERT INTO outbox(agent_id,channel,thread,text,progress_post,text_format,automation_run)
+         SELECT gateway_agent(),COALESCE(run.destination,?2),
+                CASE WHEN run.destination IS NULL THEN ?3 ELSE '' END,?4,?5,?6,run.id
+         FROM (SELECT 1) LEFT JOIN updates u ON u.agent_id=gateway_agent() AND u.id=?1
+         LEFT JOIN automation_runs run ON run.id=u.automation_run",
+        params![turn, channel, thread, text, progress_post, format],
+    )?;
+    Ok(db.last_insert_rowid())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn create(c: &mut Connection, schedule: Schedule, delivery: Delivery) -> i64 {
+        let result = apply(
+            c,
+            ("D1", "1.0"),
+            Action::Create {
+                definition: Definition {
+                    name: "Example".into(),
+                    prompt: "Check the build.".into(),
+                    schedule,
+                    delivery,
+                },
+            },
+            0,
+        )
+        .unwrap();
+        result["id"].as_i64().unwrap()
+    }
+
+    #[test]
+    fn missed_runs_coalesce_and_running_turn_recovers_in_place() {
+        let mut c = Connection::open_in_memory().unwrap();
+        crate::init(&c).unwrap();
+        let id = create(
+            &mut c,
+            Schedule::Cron {
+                expression: "* * * * *".into(),
+                timezone: "UTC".into(),
+            },
+            Delivery::Thread,
+        );
+        enqueue_due(&mut c, 181).unwrap();
+        enqueue_due(&mut c, 181).unwrap();
+        let first = job(&c, id).unwrap().unwrap();
+        assert_eq!(first.next_due, Some(240));
+        let turn = first.last_turn.unwrap();
+        c.execute("UPDATE updates SET state='running' WHERE id=?1", [turn])
+            .unwrap();
+        crate::turns::recover(&c).unwrap();
+        assert_eq!(
+            job(&c, id).unwrap().unwrap().last_state.as_deref(),
+            Some("queued")
+        );
+        assert_eq!(
+            c.query_row("SELECT id FROM resumed_updates", [], |row| row
+                .get::<_, i64>(0))
+                .unwrap(),
+            turn
+        );
+        enqueue_due(&mut c, 360).unwrap();
+        assert_eq!(
+            c.query_row("SELECT count(*) FROM updates", [], |row| row
+                .get::<_, i64>(0))
+                .unwrap(),
+            2
+        );
+        assert_eq!(job(&c, id).unwrap().unwrap().next_due, Some(420));
+    }
+
+    #[test]
+    fn edits_keep_context_until_explicitly_moved_and_paused_once_stays_due() {
+        let mut c = Connection::open_in_memory().unwrap();
+        crate::init(&c).unwrap();
+        let id = create(
+            &mut c,
+            Schedule::Once {
+                at: "1970-01-01T00:00:05Z".into(),
+            },
+            Delivery::Thread,
+        );
+        let change = |c: &mut Connection, move_thread| {
+            apply(
+                c,
+                ("D2", "2.0"),
+                Action::Update {
+                    id,
+                    name: None,
+                    prompt: Some("Check again.".into()),
+                    schedule: None,
+                    delivery: None,
+                    use_current_thread: move_thread,
+                },
+                0,
+            )
+            .unwrap();
+        };
+        change(&mut c, false);
+        assert_eq!(job(&c, id).unwrap().unwrap().channel, "D1");
+        change(&mut c, true);
+        assert_eq!(job(&c, id).unwrap().unwrap().channel, "D2");
+        apply(&mut c, ("D2", "2.0"), Action::Pause { id }, 0).unwrap();
+        enqueue_due(&mut c, 10).unwrap();
+        assert!(job(&c, id).unwrap().unwrap().last_turn.is_none());
+        apply(&mut c, ("D2", "2.0"), Action::Resume { id }, 10).unwrap();
+        enqueue_due(&mut c, 10).unwrap();
+        let queued = job(&c, id).unwrap().unwrap();
+        let turn = queued.last_turn.unwrap();
+        apply(&mut c, ("D2", "2.0"), Action::Remove { id }, 10).unwrap();
+        assert!(job(&c, id).unwrap().is_none());
+        assert_eq!(
+            c.query_row("SELECT state FROM updates WHERE id=?1", [turn], |row| {
+                row.get::<_, String>(0)
+            })
+            .unwrap(),
+            "queued"
+        );
+    }
+
+    #[test]
+    fn an_invalid_job_records_failure_without_blocking_other_due_jobs() {
+        let mut c = Connection::open_in_memory().unwrap();
+        crate::init(&c).unwrap();
+        let schedule = Schedule::Once {
+            at: "1970-01-01T00:00:05Z".into(),
+        };
+        let invalid = create(&mut c, schedule.clone(), Delivery::Thread);
+        let valid = create(&mut c, schedule, Delivery::Thread);
+        c.execute(
+            "UPDATE automation_jobs SET definition='invalid JSON' WHERE id=?1",
+            [invalid],
+        )
+        .unwrap();
+        enqueue_due(&mut c, 10).unwrap();
+        let rejected = job(&c, invalid).unwrap().unwrap();
+        assert!(!rejected.enabled);
+        assert_eq!(rejected.schedule_error.as_deref(), Some("invalid_job"));
+        assert!(job(&c, valid).unwrap().unwrap().last_turn.is_some());
+        assert_eq!(
+            c.query_row(
+                "SELECT enqueued,failures FROM automation_metrics",
+                [],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
+            )
+            .unwrap(),
+            (1, 1)
+        );
+        let listed = apply(&mut c, ("D1", "1.0"), Action::List, 10).unwrap();
+        assert_eq!(listed["automations"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn cron_uses_local_time_across_a_daylight_saving_change() {
+        let schedule = Schedule::Cron {
+            expression: "0 8 * * *".into(),
+            timezone: "Australia/Sydney".into(),
+        };
+        let ts = |raw| DateTime::parse_from_rfc3339(raw).unwrap().timestamp();
+        assert_eq!(
+            schedule.next(ts("2026-10-02T00:00:00Z")).unwrap(),
+            ts("2026-10-02T22:00:00Z")
+        );
+        assert_eq!(
+            schedule.next(ts("2026-10-02T22:00:00Z")).unwrap(),
+            ts("2026-10-03T21:00:00Z")
+        );
+    }
+
+    #[test]
+    fn a_new_message_approval_opens_the_run_thread_and_continues_there() {
+        let mut c = Connection::open_in_memory().unwrap();
+        crate::init(&c).unwrap();
+        let id = create(
+            &mut c,
+            Schedule::Once {
+                at: "1970-01-01T00:00:05Z".into(),
+            },
+            Delivery::NewMessage {
+                channel: "C2".into(),
+            },
+        );
+        enqueue_due(&mut c, 10).unwrap();
+        assert_eq!(job(&c, id).unwrap().unwrap().next_due, None);
+        let turn = job(&c, id).unwrap().unwrap().last_turn.unwrap();
+        let proposal = crate::diagnostics::TURN
+            .sync_scope(turn, || {
+                crate::approvals::propose_config(
+                    &mut c,
+                    ("D1", "1.0"),
+                    "model",
+                    "model",
+                    crate::model::DEFAULT_MODEL,
+                    "gpt-test",
+                )
+            })
+            .unwrap();
+        let root = crate::claim(&mut c).unwrap().unwrap();
+        assert_eq!((&root.1[..], &root.2[..]), ("C2", ""));
+        c.execute(
+            "UPDATE outbox SET state='sent',receipt='12.0' WHERE id=?1",
+            [root.0],
+        )
+        .unwrap();
+        let app = crate::App {
+            db: std::sync::Arc::new(std::sync::Mutex::new(c)),
+            secret: "test".into(),
+            workspace: "T1".into(),
+            user: "U1".into(),
+            identity: crate::behavior::SlackIdentity::default(),
+        };
+        crate::approvals::handle(&app,json!({
+            "team":{"id":"T1"},"user":{"id":"U1"},"channel":{"id":"C2"},
+            "message":{"ts":"12.0","thread_ts":"12.0"},
+            "actions":[{"action_id":"bruce_approve","value":proposal["approval_id"].as_i64().unwrap().to_string()}]
+        })).unwrap();
+        let mut c = app.db.lock().unwrap();
+        let (continuation,origin,run) = c.query_row(
+            "SELECT id,channel,automation_run FROM updates WHERE id IN (SELECT id FROM approval_updates)",[],
+            |row| Ok((row.get::<_,i64>(0)?,row.get::<_,String>(1)?,row.get::<_,i64>(2)?))
+        ).unwrap();
+        assert_eq!(origin, "D1");
+        assert_eq!(run, turn);
+        assert_eq!(
+            c.query_row(
+                "SELECT count(*) FROM update_senders WHERE id=?1",
+                [continuation],
+                |row| row.get::<_, i64>(0)
+            )
+            .unwrap(),
+            0
+        );
+        assert_eq!(
+            c.query_row(
+                "SELECT automation_approver FROM config_approvals",
+                [],
+                |row| row.get::<_, String>(0)
+            )
+            .unwrap(),
+            "U1"
+        );
+
+        let edit = crate::claim(&mut c).unwrap().unwrap();
+        assert_eq!(edit.4.as_deref(), Some("12.0"));
+        let result =
+            queue_message(&c, Some(continuation), ("D1", "1.0"), "Result", None, None).unwrap();
+        let delivered = crate::claim(&mut c).unwrap().unwrap();
+        assert_eq!(
+            (delivered.0, &delivered.1[..], &delivered.2[..]),
+            (result, "C2", "12.0")
+        );
+    }
+
+    #[test]
+    fn unknown_root_settles_dependants_without_reposting() {
+        let mut c = Connection::open_in_memory().unwrap();
+        crate::init(&c).unwrap();
+        let id = create(
+            &mut c,
+            Schedule::Once {
+                at: "1970-01-01T00:00:05Z".into(),
+            },
+            Delivery::NewMessage {
+                channel: "C2".into(),
+            },
+        );
+        enqueue_due(&mut c, 10).unwrap();
+        let turn = job(&c, id).unwrap().unwrap().last_turn.unwrap();
+        let root = queue_message(&c, Some(turn), ("D1", "1.0"), "Progress", None, None).unwrap();
+        let reply = queue_message(&c, Some(turn), ("D1", "1.0"), "Result", None, None).unwrap();
+        assert_eq!(crate::claim(&mut c).unwrap().unwrap().0, root);
+        crate::init(&c).unwrap();
+        assert!(crate::claim(&mut c).unwrap().is_none());
+        assert_eq!(
+            c.query_row("SELECT state FROM outbox WHERE id=?1", [reply], |row| {
+                row.get::<_, String>(0)
+            })
+            .unwrap(),
+            "failed"
+        );
+    }
+}
