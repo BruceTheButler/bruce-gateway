@@ -44,8 +44,7 @@ the unversioned agent-scoping migration.
 
 ## Persistent data outside SQLite
 
-- **Agent-specific** GitHub OAuth credentials obtained through the GitHub sign-in
-  flow, workspace files, sandbox container and mounted state, private Git
+- **Agent-specific** Workspace files, sandbox container and mounted state, private Git
   checkouts, connector caches and provider-specific session or cookie state.
   File-backed connector auth follows its existing deployment bindings.
 - **Deployment-wide** gateway configuration and Slack app bootstrap files. Each
@@ -66,14 +65,6 @@ With several eligible accounts, use an account named by the user or the
 agent's configured default. A sole eligible account is used automatically.
 If there is no default and no selection, the gateway requests a choice.
 The connector's tool and Slack approval policies still apply.
-
-### GitHub device sign-in
-
-GitHub device sign-in stores its verified bearer token in the gateway database's
-integration account store, scoped to the signing-in agent. GitHub MCP,
-authenticated HTTP and Git transport use that credential. Treat database backups
-as credential-bearing. After upgrading from file-backed GitHub sign-in, sign in
-again.
 
 ### Named credential services
 
@@ -135,3 +126,8 @@ credentials, labels, destination scope, grants and defaults. It retires
 inline OAuth profiles and connector-to-connector OAuth aliases. If old
 protocol-specific credential names collide, the HTTP name receives a
 distinct suffix or prefix so the migration keeps the credentials separate.
+
+HTTPS Git remotes can use an OAuth credential service whose endpoint is the
+remote's HTTPS origin. Git uses the sole eligible account or the agent's default
+and refreshes its grant before starting the operation. Service account grants
+apply to both Git and any MCP connector bound to the same service.

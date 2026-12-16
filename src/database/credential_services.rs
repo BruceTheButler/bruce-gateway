@@ -222,7 +222,7 @@ fn recover_unbound_services(
     while let Some(row) = rows.next()? {
         let agent: String = row.get(0)?;
         let name: String = row.get(1)?;
-        if name == crate::credential_services::GITHUB
+        if name == "github"
             || !crate::credential_services::valid_name(&name)
             || services
                 .get(&agent)

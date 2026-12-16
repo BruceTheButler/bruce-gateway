@@ -190,19 +190,6 @@ def serve():
             elif prompt.endswith("Latest user request:\nRecover the checkout path"):
                 assert "/workspace/sub dir" in prompt, prompt
                 answer = "/workspace/sub dir"
-            elif prompt == "Could you get my GitHub account connected so you can work with my repos?":
-                settings = call("configuration", {"action": "get", "key": "mcp_servers"})
-                assert settings["value"] == {}, settings
-                assert set(settings["available_runtimes"]) == {"github"}, settings
-                result = call("github_sign_in", {})
-                assert result["status"] == "queued", result
-                answer = "I'll start GitHub sign-in here."
-            elif prompt == "How does GitHub device sign-in work?":
-                assert "github_sign_in" in tools, tools
-                assert not any("__" in name for name in tools), tools
-                result = call("configuration", {"action": "get", "key": "mcp_servers"})
-                assert result["value"] == {}, result
-                answer = "echo: " + prompt
             elif prompt == "Schedule the automation fixture":
                 job = call("automation", {"action": "create", "definition": {
                     "name": "Smoke automation", "prompt": "Run the automation fixture",
@@ -218,8 +205,6 @@ def serve():
                 post = call("slack_api", {"method": "chat.postMessage",
                                            "params": {"text": "Scheduled check started."}})
                 assert post["ok"] and post["channel"] == "C3", post
-                signin = call("github_sign_in", {})
-                assert signin.get("error") == "GitHub sign-in must be requested by a person in Slack.", signin
                 release = Path(os.environ["FIXTURE_CODEX_LOG"]).with_name("automation-finish")
                 deadline = time.monotonic() + 8
                 while not release.exists():

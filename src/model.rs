@@ -68,38 +68,6 @@ const CREDENTIAL_SERVICES: Setting = Setting {
     encode: crate::credential_services::encode,
 };
 
-const GITHUB_USERNAME: Setting = Setting {
-    key: "github_username",
-    label: "GitHub username",
-    description: "GitHub account Bruce should use for device sign-in.",
-    value_schema: |_| {
-        json!({"type":["string","null"],"minLength":1,"maxLength":39,
-            "pattern":"^[A-Za-z0-9]+(-[A-Za-z0-9]+)*$"})
-    },
-    default_raw: "null",
-    decode: |raw| serde_json::from_str(&raw),
-    encode: |value, _| match value {
-        Value::Null => Ok("null".into()),
-        Value::String(login)
-            if login.len() <= 39
-                && login.split('-').all(|part| {
-                    !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_alphanumeric())
-                }) =>
-        {
-            Ok(json!(login.to_ascii_lowercase()).to_string())
-        }
-        _ => Err("provide a GitHub username, or null to clear it"),
-    },
-};
-
-pub fn encode_github_username(login: &str) -> Option<String> {
-    (GITHUB_USERNAME.encode)(json!(login), &[]).ok()
-}
-
-pub fn github_username(db: &Connection) -> Option<String> {
-    serde_json::from_str(&GITHUB_USERNAME.read(db).ok()??).ok()?
-}
-
 const SLACK_ALLOWED_USERS: Setting = Setting {
     key: "slack_allowed_users",
     label: "Slack allowed users",
@@ -247,7 +215,6 @@ const SETTINGS: &[Setting] = &[
     CREDENTIAL_SERVICES,
     HTTP_CONNECTIONS,
     GIT_REPOSITORIES,
-    GITHUB_USERNAME,
     SLACK_ALLOWED_USERS,
     SANDBOX,
 ];

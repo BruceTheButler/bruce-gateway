@@ -48,14 +48,6 @@ impl ToolDispatcher<'_> {
                     .await;
             }
             match tool {
-                "github_sign_in" => match self.slack.requester {
-                    Some(requester) => {
-                        crate::github::sign_in_tool(self.db, requester, self.origin, args)
-                    }
-                    None => {
-                        json!({"error":"GitHub sign-in must be requested by a person in Slack."})
-                    }
-                },
                 "integration_credentials" => {
                     crate::settings::credential_call(self.db, private_requester, self.origin, args)
                         .await

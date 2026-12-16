@@ -4,9 +4,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
-pub const GITHUB: &str = "github";
-pub const GITHUB_ENDPOINT: &str = "https://github.com/";
-
 pub const KEY: &str = "credential_services";
 type Services = BTreeMap<String, Service>;
 
@@ -65,9 +62,6 @@ pub fn encode(value: Value, _: &[String]) -> Result<String, &'static str> {
     let services: Services =
         serde_json::from_value(value.clone()).map_err(|_| "invalid_credential_services")?;
     for (name, service) in &services {
-        if name == GITHUB {
-            return Err("reserved_credential_service_name");
-        }
         if !valid_name(name) {
             return Err("invalid_credential_service_name");
         }
@@ -117,31 +111,19 @@ pub fn for_agent(db: &Connection, agent: &str) -> rusqlite::Result<Services> {
 }
 
 pub fn runtime_services(db: &Connection, agent: &str) -> rusqlite::Result<Services> {
-    for_agent(db, agent)
-        .map(|mut services| {
-            services.insert(
-                GITHUB.into(),
-                Service {
-                    kind: Kind::Bearer,
-                    endpoint: GITHUB_ENDPOINT.into(),
-                    oauth: None,
-                },
-            );
-            services
-        })
-        .inspect_err(|error| {
-            let reason = match error {
-                rusqlite::Error::FromSqlConversionFailure(..) => "invalid_service_settings",
-                _ => "service_settings_read_failed",
-            };
-            crate::diagnostics::detail(
-                "credentials",
-                "load_service_settings",
-                reason,
-                format_args!("sqlite_code={:?}", error.sqlite_error_code()),
-            );
-            crate::metrics::credential_service_read_failed(db, reason);
-        })
+    for_agent(db, agent).inspect_err(|error| {
+        let reason = match error {
+            rusqlite::Error::FromSqlConversionFailure(..) => "invalid_service_settings",
+            _ => "service_settings_read_failed",
+        };
+        crate::diagnostics::detail(
+            "credentials",
+            "load_service_settings",
+            reason,
+            format_args!("sqlite_code={:?}", error.sqlite_error_code()),
+        );
+        crate::metrics::credential_service_read_failed(db, reason);
+    })
 }
 
 pub fn lookup(db: &Connection, agent: &str, name: &str) -> rusqlite::Result<Option<Service>> {

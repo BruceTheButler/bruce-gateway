@@ -1,7 +1,6 @@
 FROM docker:29.10.1-cli@sha256:f65e9c50deb9606383e317aabf6ea5336a5e81721ff038de7ec988b998a6336c AS docker-cli
 
 
-FROM ghcr.io/github/github-mcp-server:v2.3.0@sha256:f8ee4dedc7d5c8cb32854ab91cc92a31c55a8a5510708cf8742e9f9427588ca6 AS github-mcp
 
 FROM rust:1.100.1-bookworm@sha256:e8e9a26557403bec5a37ba8b0c3f57ec0992f984ade7dee820071ab418a86b85 AS compile
 RUN apt-get update && apt-get install -y --no-install-recommends make curl ca-certificates python3 git && rm -rf /var/lib/apt/lists/*
@@ -60,11 +59,10 @@ USER 1000:1000
 
 FROM runtime AS gateway
 USER root
-RUN apt-get update && apt-get install -y --no-install-recommends gh git openssh-client python3 && rm -rf /var/lib/apt/lists/*
+RUN apt-get update && apt-get install -y --no-install-recommends git openssh-client python3 && rm -rf /var/lib/apt/lists/*
 USER 1000:1000
 COPY --from=codex-cli /usr/local/bin/codex /usr/local/bin/codex-code-mode-host /usr/local/bin/
 COPY --from=compile /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
 COPY --from=docker-cli /usr/local/bin/docker /usr/local/bin/docker
 COPY --from=release /source/target/release/bruce-gateway /opt/bruce-gateway
-COPY --from=github-mcp /server/github-mcp-server /usr/local/bin/github-mcp-server
 CMD ["/opt/bruce-gateway"]

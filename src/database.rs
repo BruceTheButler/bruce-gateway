@@ -126,7 +126,7 @@ mod tests {
 
     fn check_v8_credential_migration(existing_device: bool, all_agents: bool) {
         use serde_json::{Value, json};
-        let mut db = Connection::open_in_memory().unwrap();
+        let db = Connection::open_in_memory().unwrap();
         configure(&db, "primary").unwrap();
         run_migrations(&db, &migrations::ALL[..7]).unwrap();
         let long_name = "a".repeat(63);
@@ -231,18 +231,6 @@ mod tests {
                     .account,
                 current_agent
             );
-        } else {
-            assert!(!services.contains_key("github"));
-            let current_agent = crate::agents::id();
-            configure(&db, &current_agent).unwrap();
-            crate::credential_services::seed(&db, &current_agent, json!(services));
-            db.execute(
-                "INSERT INTO agent_settings VALUES (gateway_agent(), 'github_username', ?1)",
-                [r#""octocat""#],
-            )
-            .unwrap();
-            crate::auth::save_github_token(&mut db, "octocat", "fixture-device-token".into())
-                .unwrap();
         }
         assert!(mcp["archive"].get("oauth_account").is_none());
         assert!(mcp["reports"].get("oauth").is_none());
@@ -277,13 +265,6 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
-        if existing_device {
-            let db = crate::Db::new(std::sync::Mutex::new(db));
-            assert_eq!(
-                crate::auth::github_token(&db, Some("octocat")).as_deref(),
-                Some("device-token")
-            );
-        }
     }
 
     #[test]

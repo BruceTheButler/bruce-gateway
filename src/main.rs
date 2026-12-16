@@ -27,7 +27,6 @@ mod credential_services;
 mod database;
 mod diagnostics;
 mod executor;
-mod github;
 mod mcp;
 mod metrics;
 mod model;
@@ -245,7 +244,7 @@ fn enqueue(app: &App, msg: Envelope) -> rusqlite::Result<()> {
 }
 
 type Job = (String, String, String, String, Option<String>, Option<bool>);
-fn process(conn: &mut Connection, bootstrap_user: &str) -> rusqlite::Result<bool> {
+fn process(conn: &mut Connection) -> rusqlite::Result<bool> {
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let job: Option<Job> = tx
         .query_row(
@@ -257,15 +256,7 @@ fn process(conn: &mut Connection, bootstrap_user: &str) -> rusqlite::Result<bool
     let Some((id, channel, thread, text, sender, tagged)) = job else {
         return Ok(false);
     };
-    let answer = if github::command(
-        &tx,
-        sender.as_deref().unwrap_or(bootstrap_user),
-        &channel,
-        &thread,
-        text.trim(),
-    )? {
-        String::new()
-    } else if let Some(reply) = model::setting(&tx, text.trim())? {
+    let answer = if let Some(reply) = model::setting(&tx, text.trim())? {
         reply
     } else {
         match text.trim() {
@@ -391,11 +382,7 @@ fn slack_endpoint() -> Result<String, std::num::ParseIntError> {
     })
 }
 
-async fn worker(
-    db: Db,
-    token: String,
-    bootstrap_user: String,
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+async fn worker(db: Db, token: String) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(15))
         .redirect(reqwest::redirect::Policy::none())
@@ -404,10 +391,9 @@ async fn worker(
     let slack = slack_api::SlackApi::new(endpoint.clone(), token.clone())?;
     loop {
         let d = db.clone();
-        let bootstrap_user = bootstrap_user.clone();
         let next = tokio::task::spawn_blocking(move || {
             let mut c = d.lock().expect("db lock");
-            process(&mut c, &bootstrap_user)?;
+            process(&mut c)?;
             claim(&mut c)
         })
         .await??;
@@ -669,10 +655,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 }
             }=>diagnostics::check("settings","http",r)?,
             r=agents::monitor(&mut children)=>r?,
-            r=worker(db.clone(),token.clone(),user.clone())=>diagnostics::check("gateway","outbox",r)?,
+            r=worker(db.clone(),token.clone())=>diagnostics::check("gateway","outbox",r)?,
             r=working::run(db.clone(),token)=>diagnostics::check("gateway","working",r)?,
             r=async { match socket_token { Some(token)=>socket::run(app,token).await, None=>std::future::pending().await } }=>diagnostics::check("gateway","socket",r)?,
-            r=github::run(db.clone())=>diagnostics::check("gateway","github",r)?,
             _=automations::run(db.clone())=>{},
             r=turns::run(db.clone(),&identity,&slack_api)=>diagnostics::check("gateway","turns",r)?,
             r=async { if secondary { std::future::pending().await } else { approvals::run_pushes(db.clone()).await } }=>diagnostics::check("gateway","pushes",r)?,
@@ -726,9 +711,9 @@ mod tests {
             enqueue(&a, event(id, user, thread, "ping")).unwrap();
         }
         let mut c = a.db.lock().unwrap();
-        assert!(process(&mut c, "U1").unwrap());
-        assert!(process(&mut c, "U1").unwrap());
-        assert!(!process(&mut c, "U1").unwrap());
+        assert!(process(&mut c).unwrap());
+        assert!(process(&mut c).unwrap());
+        assert!(!process(&mut c).unwrap());
         assert_eq!(claim(&mut c).unwrap().unwrap().2, "t1");
         assert_eq!(claim(&mut c).unwrap().unwrap().2, "t2");
         assert!(claim(&mut c).unwrap().is_none());
@@ -758,7 +743,7 @@ mod tests {
             enqueue(&a, serde_json::from_value(payload).unwrap()).unwrap();
         }
         let mut c = a.db.lock().unwrap();
-        while process(&mut c, "U1").unwrap() {}
+        while process(&mut c).unwrap() {}
         let mut stmt = c
             .prepare("SELECT channel, thread, request FROM updates ORDER BY id")
             .unwrap();
@@ -781,7 +766,7 @@ mod tests {
         let a = app();
         enqueue(&a, event("a", "U1", "t1", "ping")).unwrap();
         let mut c = a.db.lock().unwrap();
-        assert!(process(&mut c, "U1").unwrap());
+        assert!(process(&mut c).unwrap());
         assert!(claim(&mut c).unwrap().is_some());
         init(&c).unwrap();
         assert!(claim(&mut c).unwrap().is_none());

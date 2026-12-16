@@ -50,7 +50,6 @@ impl Profile {
         https_url(&self.authorization_url)?;
         https_url(&self.token_url)?;
         if !credential(&self.client_id)
-            || self.scopes.is_empty()
             || self.scopes.iter().any(|scope| !credential(scope))
             || self.authorization_params.iter().any(|(key, value)| {
                 !credential(key)
@@ -79,11 +78,14 @@ impl Profile {
             .append_pair("client_id", &self.client_id)
             .append_pair("redirect_uri", callback)
             .append_pair("response_type", "code")
-            .append_pair("scope", &self.scopes.join(" "))
             .append_pair("state", state)
             .append_pair("code_challenge", challenge)
             .append_pair("code_challenge_method", "S256")
             .extend_pairs(&self.authorization_params);
+        if !self.scopes.is_empty() {
+            url.query_pairs_mut()
+                .append_pair("scope", &self.scopes.join(" "));
+        }
         url
     }
 }

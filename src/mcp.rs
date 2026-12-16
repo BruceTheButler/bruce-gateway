@@ -17,8 +17,6 @@ const MAX_FRAME: u64 = 512 * 1024;
 // Some MCP servers return several megabytes of tool schemas in one response.
 const MAX_TOOLS_LIST_FRAME: u64 = 8 * 1024 * 1024;
 
-const RUNTIMES: [&str; 1] = ["github"];
-
 const CREDENTIAL_LABEL: &str = "_bruce_credential_label";
 const ACCOUNT_ARGUMENT: &str = "_bruce_account";
 
@@ -38,7 +36,6 @@ pub struct Server {
     tool_policies: BTreeMap<String, ToolPolicy>,
     registration: Option<Value>,
     stdio_url: Option<String>,
-    github_oauth: bool,
     bearer: Option<BearerSetup>,
     credential_output: Option<CredentialOutput>,
     password_auth: Option<PasswordSetup>,
@@ -89,24 +86,6 @@ impl BearerSetup {
                 .bytes()
                 .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit() || byte == b'_')
     }
-}
-
-fn builtin_runtime(name: &str) -> Result<Server, &'static str> {
-    let mut server = Server {
-        name: name.into(),
-        ..Server::default()
-    };
-    match name {
-        "github" => {
-            server.command = "/usr/local/bin/github-mcp-server".into();
-            server.args = vec!["stdio".into()];
-            server.github_oauth = true;
-            server.env.insert("GITHUB_TOOLSETS".into(), "all".into());
-        }
-        _ => return Err("unknown MCP runtime"),
-    }
-
-    Ok(server)
 }
 
 #[derive(Deserialize)]
@@ -180,12 +159,7 @@ pub fn settings_schema(_: &[String]) -> Value {
 }
 
 pub fn available_runtimes() -> Value {
-    Value::Object(
-        RUNTIMES
-            .into_iter()
-            .map(|name| (name.into(), json!({"requires_url": false})))
-            .collect(),
-    )
+    json!({})
 }
 
 fn filename(value: &str) -> bool {
@@ -205,25 +179,10 @@ fn configured_runtime(
         return Err("choose_one_connector_url_destination");
     }
     if (options.url_env.is_some() || options.url_arg.is_some())
-        && (RUNTIMES.contains(&name) || options.executable.is_none() || options.url.is_none())
+        && (options.executable.is_none() || options.url.is_none())
     {
         return Err("url_destination_requires_stdio_url");
     }
-    if RUNTIMES.contains(&name) {
-        if options.executable.is_some()
-            || options.args.is_some()
-            || options.env.is_some()
-            || options.secret_files.is_some()
-            || options.stateful.is_some()
-            || options.bearer.is_some()
-            || options.password_auth.is_some()
-            || options.credential_service.is_some()
-        {
-            return Err("builtin_runtime_launch_options");
-        }
-        return builtin_runtime(name);
-    }
-
     if options
         .credential_service
         .as_deref()
@@ -403,7 +362,7 @@ fn endpoint(url: &str) -> Result<reqwest::Url, &'static str> {
 fn scope_credentials(server: &mut Server) -> Result<(), &'static str> {
     if crate::agents::secondary() && !server.secret_files.is_empty() {
         let state =
-            std::env::var("BRUCE_GITHUB_STATE_DIR").map_err(|_| "agent_state_directory_missing")?;
+            std::env::var("BRUCE_AGENT_STATE_DIR").map_err(|_| "agent_state_directory_missing")?;
         for path in server.secret_files.values_mut() {
             let filename = path.rsplit('/').next().expect("credential filename");
             *path = format!("{state}/mcp/{filename}");
@@ -412,7 +371,11 @@ fn scope_credentials(server: &mut Server) -> Result<(), &'static str> {
     Ok(())
 }
 
-fn configured_servers(value: Value, connector_dir: &str) -> Result<Vec<Server>, &'static str> {
+fn configured_servers(
+    value: Value,
+    connector_dir: &str,
+    tolerate_removed_runtime: bool,
+) -> Result<Vec<Server>, &'static str> {
     let registrations: BTreeMap<String, Options> = serde_json::from_value(value.clone())
         .map_err(|_| "use an object keyed by MCP runtime name with connector settings")?;
     let mut enabled = Vec::new();
@@ -425,6 +388,10 @@ fn configured_servers(value: Value, connector_dir: &str) -> Result<Vec<Server>, 
                 .all(|byte| byte.is_ascii_alphanumeric() || b"_-".contains(&byte))
         {
             return Err("invalid_mcp_runtime_name");
+        }
+        if tolerate_removed_runtime && options.executable.is_none() && options.url.is_none() {
+            crate::diagnostics::event(name, "mcp_config", "missing_runtime_destination");
+            continue;
         }
         let mut server = configured_runtime(name, options, connector_dir)?;
         if options.timeout_seconds == Some(0) {
@@ -492,7 +459,7 @@ pub fn encode_options(value: Value, _: &[String]) -> Result<String, &'static str
     if raw.len() > 4000 {
         return Err("MCP settings exceed the size supported by the Slack approval card");
     }
-    configured_servers(value, CONNECTOR_DIR)?;
+    configured_servers(value, CONNECTOR_DIR, false)?;
     Ok(raw)
 }
 
@@ -500,7 +467,7 @@ pub fn credential_service_for_connector(
     db: &rusqlite::Connection,
     connector: &str,
 ) -> Option<String> {
-    configured_servers(crate::model::mcp_options(db).ok()?, CONNECTOR_DIR)
+    configured_servers(crate::model::mcp_options(db).ok()?, CONNECTOR_DIR, true)
         .ok()?
         .into_iter()
         .find(|server| server.name.eq_ignore_ascii_case(connector))?
@@ -513,7 +480,7 @@ pub async fn catalog(db: &crate::Db) -> Vec<Server> {
 
 async fn catalog_in(db: &crate::Db, connector_dir: &str) -> Vec<Server> {
     let options = crate::model::mcp_options(&db.lock().expect("db lock"));
-    let servers = match options.and_then(|value| configured_servers(value, connector_dir)) {
+    let servers = match options.and_then(|value| configured_servers(value, connector_dir, true)) {
         Ok(servers) => servers,
         Err(reason) => {
             crate::diagnostics::event("mcp", "mcp_config", reason);
@@ -1170,7 +1137,7 @@ impl Connection {
                     .ok()?,
             ))
         } else {
-            Self::spawn(server, db, server.credential(db, account).ok()?)
+            Self::spawn(server, server.credential(db, account).ok()?)
                 .inspect_err(|error| crate::diagnostics::io_error(&server.name, "mcp_spawn", error))
                 .ok()?
         };
@@ -1209,7 +1176,6 @@ impl Connection {
 
     fn spawn(
         server: &Server,
-        db: &crate::Db,
         secret: Option<crate::auth::AccountSecret>,
     ) -> std::io::Result<Transport> {
         let mut command = Command::new(&server.command);
@@ -1246,11 +1212,6 @@ impl Connection {
                 return Err(std::io::Error::other("OAuth requires HTTP transport"));
             }
             None => {}
-        }
-        if server.github_oauth {
-            let token = crate::auth::github_token(db, None)
-                .ok_or_else(|| std::io::Error::other("GitHub sign-in required"))?;
-            command.env("GITHUB_PERSONAL_ACCESS_TOKEN", token);
         }
         let mut child = command.spawn()?;
         let stderr = child.stderr.take().expect("piped stderr");
@@ -1424,7 +1385,7 @@ mod tests {
     use super::*;
 
     fn configured(value: Value) -> Result<Vec<Server>, &'static str> {
-        configured_servers(value, CONNECTOR_DIR)
+        configured_servers(value, CONNECTOR_DIR, false)
     }
 
     #[tokio::test]
@@ -1492,14 +1453,14 @@ mod tests {
                 "password_auth": {"username_env": "FIXTURE_EMAIL", "password_env": "FIXTURE_PASSWORD"},
                 "timeout_seconds": 86_400
             },
-            "github": {"allow_tools": ["get_me"]}
+            "remote": {"url": "https://reports.example/mcp", "allow_tools": ["get_me"]}
         }))
         .unwrap();
         assert_eq!(servers.len(), 2);
         assert_eq!(servers[0].name, "fixture");
         assert!(servers[0].password_auth.is_some());
         assert_eq!(servers[0].timeout_seconds, Some(86_400));
-        assert_eq!(servers[1].name, "github");
+        assert_eq!(servers[1].name, "remote");
         assert_eq!(servers[1].tool_policy("get_me"), ToolPolicy::Allow);
         assert!(
             configured(json!({"fixture":{"executable":"fixture","timeout_seconds":0}})).is_err()
@@ -1805,7 +1766,6 @@ for line in sys.stdin:
             tool_policies: BTreeMap::from([("query_loki_logs".into(), ToolPolicy::Allow)]),
             registration: None,
             stdio_url: None,
-            github_oauth: false,
             bearer: None,
             credential_output: None,
             password_auth: None,

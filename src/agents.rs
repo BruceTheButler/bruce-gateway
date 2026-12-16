@@ -107,7 +107,7 @@ pub fn start(
     }
     // The main database has already been opened by the gateway.
     let main_db = main_db.canonicalize()?;
-    let mut states: BTreeSet<_> = env::var_os("BRUCE_GITHUB_STATE_DIR")
+    let mut states: BTreeSet<_> = env::var_os("BRUCE_AGENT_STATE_DIR")
         .and_then(|p| Path::new(&p).canonicalize().ok())
         .into_iter()
         .collect();
@@ -154,7 +154,7 @@ pub fn start(
                 .env("SLACK_APP_TOKEN", app)
                 .env("SLACK_BOT_TOKEN", bot)
                 .env("BRUCE_DB", &main_db)
-                .env("BRUCE_GITHUB_STATE_DIR", state)
+                .env("BRUCE_AGENT_STATE_DIR", state)
                 .env_remove("BRUCE_AGENTS_CONFIG")
                 .env_remove("SLACK_SIGNING_SECRET");
             Ok(command)

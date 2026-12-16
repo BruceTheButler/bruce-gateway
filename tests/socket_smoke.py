@@ -150,24 +150,6 @@ with tempfile.TemporaryDirectory() as tmp:
         skill = gateway_cwd / ".agents" / scope / name / "SKILL.md"
         skill.parent.mkdir(parents=True)
         skill.write_text(f"---\ndescription: {summary}\n---\nPrivate skill body\n")
-    fake_gh = gateway_cwd / "gh"
-    fake_gh.write_text(f"#!{sys.executable}\n" + """
-import os
-import sys
-import time
-
-assert sys.argv[1:] == [
-    "auth", "login", "--hostname", "github.com", "--web",
-    "--scopes",
-    "repo,delete_repo,admin:org,admin:enterprise,read:user,user:email,"
-    "write:packages,project,gist,notifications,workflow,codespace",
-    "--git-protocol", "https",
-]
-assert "GH_TOKEN" not in os.environ and "GITHUB_TOKEN" not in os.environ
-print("! First copy your one-time code: ABCD-1234", file=sys.stderr, flush=True)
-time.sleep(30)
-""")
-    fake_gh.chmod(0o700)
     binary = Path(sys.argv[1]).resolve()
     fixture = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Fixture)
     threading.Thread(target=fixture.serve_forever, daemon=True).start()
@@ -187,7 +169,7 @@ time.sleep(30)
     env = dict(os.environ, SLACK_APP_TOKEN="xapp-mock", SLACK_BOT_TOKEN="fake",
                BRUCE_TEST_SOCKET_PORT=str(fixture.server_port),
                SLACK_TEAM_ID="T1", SLACK_USER_ID="U1",
-               BRUCE_GITHUB_STATE_DIR=str(state),
+               BRUCE_AGENT_STATE_DIR=str(state),
                BRUCE_DB=db, BRUCE_BIND=f"127.0.0.1:{port}",
                NO_PROXY="127.0.0.1", no_proxy="127.0.0.1",
                BRUCE_TEST_SLACK_PORT=str(fixture.server_port),
@@ -366,54 +348,6 @@ time.sleep(30)
                 }, "truncated": False}, catalog
                 assert "Private skill body" not in instructions
                 skill = gateway_cwd / ".agents/skills/shared-name/SKILL.md"
-                skill.write_text("---\ndescription: Updated local description\n---\n")
-                question = "How does GitHub device sign-in work?"
-                send(frame("github-question", "C1", "channel", "16.0", question, user="U2"))
-                seen = result("C1", "16.0", question)
-                phrase = "Could you get my GitHub account connected so you can work with my repos?"
-                send(frame("github-login", "C1", "channel", "17.0", phrase, user="U2"))
-                github_reply = sent.get(timeout=8)
-                assert github_reply["channel"] == "C1" and github_reply["thread_ts"] == "17.0"
-                assert github_reply["text"].startswith("Which GitHub username should I use?")
-                seen = result("C1", "17.0", phrase, answer="I'll start GitHub sign-in here.")
-                latest = json.loads(codex_log.read_text().splitlines()[-1])
-                assert "Updated local description" in latest["instructions"]
-                send(frame("github-username", "C1", "channel", "17.3", "BruceTheButler",
-                           user="U2", thread_ts="17.0"))
-                github_card = sent.get(timeout=8)
-                assert github_card["thread_ts"] == "17.0"
-                assert github_card["text"].startswith("Approval requested: change GitHub username")
-                github_approval = github_card["blocks"][1]["elements"][0]["value"]
-                # Slack can only click the card once its receipt has been saved.
-                for _ in range(100):
-                    with sqlite3.connect(db) as conn:
-                        receipt = conn.execute(
-                            "SELECT o.receipt FROM config_approvals a JOIN outbox o "
-                            "ON o.id=a.outbox_id WHERE a.id=?", (github_approval,)
-                        ).fetchone()[0]
-                    if receipt:
-                        break
-                    time.sleep(.02)
-                else:
-                    raise AssertionError("GitHub approval receipt was not saved")
-                frames.put({"type": "interactive", "envelope_id": "github-approve", "payload": {
-                    "type": "block_actions", "team": {"id": "T1"}, "user": {"id": "U1"},
-                    "channel": {"id": "C1"}, "message": {"thread_ts": "17.0", "ts": receipt},
-                    "actions": [{"action_id": "bruce_approve", "value": github_approval}]}})
-                assert acks.get(timeout=8) == "github-approve"
-                assert sent.get(timeout=8)["text"].startswith("Approved. The GitHub username")
-                github_followups = [sent.get(timeout=8), sent.get(timeout=8)]
-                seen += 1
-                resumed = next(reply for reply in github_followups if "ABCD-1234" in reply["text"])
-                assert any(reply["thread_ts"] == "17.0" and reply["text"] == "Received the approval result."
-                           for reply in github_followups)
-                assert resumed["thread_ts"] == "17.0"
-                assert "ABCD-1234" in resumed["text"]
-                assert "brucethebutler" in resumed["text"].lower()
-                assert resumed["blocks"][1]["elements"][0]["url"] == "https://github.com/login/device"
-                send(frame("github-disconnect", "C1", "channel", "17.4", "github disconnect",
-                           user="U2", thread_ts="17.0"))
-                assert sent.get(timeout=8)["text"] == "GitHub disconnected from Bruce."
                 send(frame("get", "D1", "im", "8.0", GET_MODEL, user="U1"))
                 seen = result("D1", "8.0", GET_MODEL, answer="current model: " + DEFAULT_MODEL)
                 send(frame("list", "D1", "im", "9.0", LIST_MODELS, user="U1"))

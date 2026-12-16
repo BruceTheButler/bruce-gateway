@@ -327,14 +327,55 @@ async fn execute(mut cmd: Command, action: &'static str, input: Vec<u8>) -> Resu
     Err(message.into())
 }
 
-fn github_https(remote: &str) -> bool {
-    reqwest::Url::parse(remote).is_ok_and(|url| {
-        url.scheme() == "https"
-            && url.host_str() == Some("github.com")
-            && url.port().is_none()
-            && url.username().is_empty()
-            && url.password().is_none()
-    })
+fn https_origin(remote: &str) -> Option<String> {
+    let url = reqwest::Url::parse(remote).ok()?;
+    (url.scheme() == "https" && url.username().is_empty() && url.password().is_none())
+        .then(|| url.origin().ascii_serialization())
+}
+
+async fn git_oauth(
+    db: &crate::Db,
+    origin: &str,
+) -> std::result::Result<Option<String>, &'static str> {
+    let agent = crate::agents::id();
+    let (name, service, account) = {
+        let conn = db.lock().expect("db lock");
+        let services = crate::credential_services::runtime_services(&conn, &agent)
+            .map_err(|_| "credential_service_lookup_failed")?;
+        let mut matches = services.into_iter().filter(|(_, service)| {
+            service.oauth.is_some() && service.endpoint.trim_end_matches('/') == origin
+        });
+        let Some((name, service)) = matches.next() else {
+            return Ok(None);
+        };
+        if matches.next().is_some() {
+            return Err("ambiguous_git_credential_service");
+        }
+        let accounts = crate::auth::eligible_accounts(&conn, &name, &service.endpoint, &agent)
+            .map_err(|_| "git_account_lookup_failed")?;
+        let account = accounts
+            .iter()
+            .find(|(_, default)| *default)
+            .or(match accounts.as_slice() {
+                [account] => Some(account),
+                _ => None,
+            })
+            .ok_or("git_oauth_account_selection_required")?
+            .0
+            .clone();
+        (name, service, account)
+    };
+    let client = crate::oauth::client().map_err(|_| "oauth_client_setup_failed")?;
+    crate::oauth::access_token(
+        db,
+        &client,
+        &name,
+        &service.endpoint,
+        service.oauth.as_ref().expect("OAuth service"),
+        &account,
+    )
+    .await
+    .map(Some)
 }
 
 async fn remote(
@@ -355,22 +396,22 @@ async fn remote(
         commit,
         base,
     ]);
-    if github_https(&repo.registration.remote) {
-        if let Some(token) = crate::auth::github_token(db, None) {
-            let credentials = STANDARD.encode(format!("x-access-token:{token}"));
-            cmd.env("GIT_CONFIG_COUNT", "3")
-                .env("GIT_CONFIG_KEY_0", "http.https://github.com/.extraHeader")
-                .env("GIT_CONFIG_VALUE_0", "")
-                .env("GIT_CONFIG_KEY_1", "http.https://github.com/.extraHeader")
-                .env(
-                    "GIT_CONFIG_VALUE_1",
-                    format!("Authorization: Basic {credentials}"),
-                )
-                .env("GIT_CONFIG_KEY_2", "http.followRedirects")
-                .env("GIT_CONFIG_VALUE_2", "false");
-        } else {
-            crate::diagnostics::event("git", action, "github_sign_in_unavailable");
-        }
+    if let Some(origin) = https_origin(&repo.registration.remote)
+        && let Some(token) = git_oauth(db, &origin).await.inspect_err(|reason| {
+            crate::diagnostics::event("git", action, reason);
+        })?
+    {
+        let credentials = STANDARD.encode(format!("x-access-token:{token}"));
+        cmd.env("GIT_CONFIG_COUNT", "3")
+            .env("GIT_CONFIG_KEY_0", format!("http.{origin}/.extraHeader"))
+            .env("GIT_CONFIG_VALUE_0", "")
+            .env("GIT_CONFIG_KEY_1", format!("http.{origin}/.extraHeader"))
+            .env(
+                "GIT_CONFIG_VALUE_1",
+                format!("Authorization: Basic {credentials}"),
+            )
+            .env("GIT_CONFIG_KEY_2", "http.followRedirects")
+            .env("GIT_CONFIG_VALUE_2", "false");
     }
     execute(cmd, action, input).await
 }
@@ -425,17 +466,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn managed_git_credentials_are_scoped_to_github_https() {
-        assert!(github_https("https://github.com/owner/repo.git"));
-        for remote in [
-            "/run/bruce-local-git/project.git",
-            "ssh://git@github.com/owner/repo.git",
-            "https://github.com.example/owner/repo.git",
-            "https://github.com:8443/owner/repo.git",
-            "https://github.com@example.org/owner/repo.git",
-        ] {
-            assert!(!github_https(remote));
-        }
+    fn managed_git_credentials_use_the_exact_https_origin() {
+        assert_eq!(
+            https_origin("https://git.example/owner/repo.git").as_deref(),
+            Some("https://git.example")
+        );
+        assert_eq!(
+            https_origin("https://git.example:8443/owner/repo.git").as_deref(),
+            Some("https://git.example:8443")
+        );
+        assert!(https_origin("ssh://git@git.example/owner/repo.git").is_none());
+        assert!(https_origin("https://git.example@other.example/owner/repo.git").is_none());
     }
 
     #[test]
