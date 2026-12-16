@@ -260,9 +260,19 @@ impl SlackApi {
                     Err(_) => return failure("scheduled_slack_upload_queue_failed"),
                 }
             }
+            if origin.0 == crate::voice::ORIGIN && !call.params.contains_key("channel_id") {
+                return failure("explicit_channel_required_for_voice");
+            }
             return self.upload(origin, call.params).await;
         }
-        apply_origin(&mut call, origin);
+        apply_origin(
+            &mut call,
+            if origin.0 == crate::voice::ORIGIN {
+                ("", "")
+            } else {
+                origin
+            },
+        );
         self.request(&call).await
     }
 

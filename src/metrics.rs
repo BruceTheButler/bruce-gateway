@@ -335,6 +335,7 @@ fn credential_service_read_metrics(db: &Connection, registry: &Registry) -> rusq
 }
 
 pub(crate) async fn scrape(State(db): State<Db>) -> Response {
+    crate::voice::init_metrics();
     LazyLock::force(&BUILD);
     LazyLock::force(&HTTP_ACTIVE);
     LazyLock::force(&SOCKET_CONNECTED);

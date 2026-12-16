@@ -477,3 +477,30 @@ Other signed-in users can see their own link status.
 
 Use Settings to assign integration accounts to agents. Connector credentials
 come from the agent's configured service and account grants for every turn.
+
+## Native voice
+
+Bruce’s native app can use the Settings listener through its Cloudflare Access
+origin. Use the same Access application and identity links as Settings. Voice is
+available for every agent the linked Slack identity is admitted to. Voice uses
+the selected worker’s configured Codex ChatGPT account and tool grants. Calls use
+the account’s current voice. The pinned Codex API exposes an account-wide voice
+preference, so a gateway default and per-agent voice overrides need a
+session-scoped voice selector in Codex.
+
+- `GET /voice/agents` returns `{"agents":["agent-id"]}`.
+- Upgrade `GET /voice/call` to a WebSocket and send one JSON start message
+  with `agent` and `offer` (the WebRTC SDP). The gateway sends either
+  `{"answer":"..."}` or `{"error":"reason"}`. Each socket owns one call.
+  Hang up by closing it. The gateway sends `{"event":"closed"}` when Codex
+  closes the call. After a disconnect, reopen a socket and submit a fresh offer.
+- Codex handles WebRTC media. The gateway handles call control and the agent
+  tool loop. Actions requiring an approval stay blocked on voice. Use an
+  explicit Slack destination when scheduling delivery from voice.
+
+The primary `/metrics` listener exposes
+`bruce_gateway_voice_active_sessions` (open control sockets),
+`bruce_gateway_voice_starts_total{outcome}` (signalling starts by outcome)
+and `bruce_gateway_voice_start_duration_seconds` (time from upgrade to the
+signalling outcome in seconds). Credentials, SDP and conversation content stay
+out of gateway diagnostics.

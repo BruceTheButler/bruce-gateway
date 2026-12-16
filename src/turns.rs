@@ -9,6 +9,7 @@ UPDATE updates SET state='steered' WHERE agent_id=gateway_agent() AND state='ste
 );
 UPDATE updates SET state='queued' WHERE agent_id=gateway_agent() AND state='running';
 UPDATE updates SET state='cancelled' WHERE agent_id=gateway_agent() AND state='cancelling';
+UPDATE updates SET state='voice_failed' WHERE agent_id=gateway_agent() AND state='voice_running';
 UPDATE updates SET state='interrupted' WHERE agent_id=gateway_agent() AND state IN ('building','approved','deploying','staged');
 UPDATE updates SET state='steer_interrupted' WHERE agent_id=gateway_agent() AND state='steering';
 COMMIT;")

@@ -90,6 +90,7 @@ pub fn start(
     main_db: &Path,
     main_app: Option<&str>,
     main_bot: &str,
+    voice_directory: Option<&Path>,
 ) -> io::Result<Vec<(String, Child)>> {
     let Some(path) = env::var_os("BRUCE_AGENTS_CONFIG") else {
         return Ok(Vec::new());
@@ -157,6 +158,10 @@ pub fn start(
                 .env("BRUCE_AGENT_STATE_DIR", state)
                 .env_remove("BRUCE_AGENTS_CONFIG")
                 .env_remove("SLACK_SIGNING_SECRET");
+            command.env_remove("BRUCE_INTERNAL_VOICE_DIR");
+            if let Some(directory) = voice_directory {
+                command.env("BRUCE_INTERNAL_VOICE_DIR", directory);
+            }
             Ok(command)
         };
         let command =
@@ -186,4 +191,21 @@ pub async fn monitor(children: &mut [(String, Child)]) -> io::Result<()> {
         .collect::<FuturesUnordered<_>>();
     let (id, status) = exits.next().await.expect("at least one worker");
     Err(io::Error::other(format!("agent {id} exited: {}", status?)))
+}
+
+pub fn slack_accounts(
+    primary_team: &str,
+    primary_user: &str,
+) -> io::Result<Vec<(String, String, String)>> {
+    let mut accounts = vec![(id(), primary_team.into(), primary_user.into())];
+    if let Some(path) = env::var_os("BRUCE_AGENTS_CONFIG") {
+        let config: Config = serde_json::from_reader(fs::File::open(path)?)?;
+        accounts.extend(
+            config
+                .agents
+                .into_iter()
+                .map(|agent| (agent.id, agent.slack.team_id, agent.slack.user_id)),
+        );
+    }
+    Ok(accounts)
 }

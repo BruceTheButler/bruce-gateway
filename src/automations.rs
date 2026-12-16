@@ -245,6 +245,10 @@ fn apply(
             None => json!({"error":"Automation not found."}),
         },
         Action::Create { definition } => {
+            if origin.0 == crate::voice::ORIGIN && definition.delivery.channel().is_none() {
+                crate::diagnostics::event("automation", "create", "voice_delivery_unavailable");
+                return Ok(json!({"error":"Choose a Slack destination for scheduled delivery."}));
+            }
             let due = match definition
                 .validate()
                 .and_then(|()| definition.schedule.next(now))
@@ -296,6 +300,12 @@ fn apply(
             }
             if let Err(error) = definition.validate() {
                 return Ok(json!({"error":error}));
+            }
+            if use_current_thread && origin.0 == crate::voice::ORIGIN {
+                crate::diagnostics::event("automation", "update", "voice_delivery_unavailable");
+                return Ok(
+                    json!({"error":"Choose an explicit Slack destination for scheduled delivery."}),
+                );
             }
             if use_current_thread {
                 job.channel = origin.0.into();

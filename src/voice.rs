@@ -1,0 +1,263 @@
+use axum::extract::ws::{Message, WebSocket};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::{
+    collections::HashSet,
+    io,
+    os::unix::fs::DirBuilderExt,
+    path::{Path, PathBuf},
+    sync::{Arc, LazyLock, Mutex},
+    time::{Duration, Instant},
+};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    net::{UnixListener, UnixStream},
+};
+
+pub const ORIGIN: &str = "voice";
+pub const LIMIT: usize = 64 * 1024;
+const START_TIMEOUT: Duration = Duration::from_secs(30);
+static ACTIVE: LazyLock<prometheus::IntGauge> = LazyLock::new(|| {
+    prometheus::register_int_gauge!(
+        "bruce_gateway_voice_active_sessions",
+        "Active voice control sessions"
+    )
+    .unwrap()
+});
+static STARTS: LazyLock<prometheus::IntCounterVec> = LazyLock::new(|| {
+    prometheus::register_int_counter_vec!(
+        "bruce_gateway_voice_starts_total",
+        "Voice call startup outcomes",
+        &["outcome"]
+    )
+    .unwrap()
+});
+static START_TIME: LazyLock<prometheus::Histogram> = LazyLock::new(|| {
+    prometheus::register_histogram!(
+        "bruce_gateway_voice_start_duration_seconds",
+        "Voice call startup time in seconds"
+    )
+    .unwrap()
+});
+
+pub fn init_metrics() {
+    LazyLock::force(&ACTIVE);
+    STARTS.with_label_values(&["success"]);
+    STARTS.with_label_values(&["failure"]);
+    LazyLock::force(&START_TIME);
+}
+
+pub struct Workers(PathBuf);
+
+impl Workers {
+    pub fn new() -> io::Result<Self> {
+        let random = ring::rand::generate::<[u8; 12]>(&ring::rand::SystemRandom::new())
+            .map_err(|_| io::Error::other("random source unavailable"))?;
+        use base64::Engine;
+        let suffix = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(random.expose());
+        let path = PathBuf::from(format!("/tmp/bruce-voice-{suffix}"));
+        std::fs::DirBuilder::new().mode(0o700).create(&path)?;
+        Ok(Self(path))
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for Workers {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+pub fn listen(directory: &Path) -> io::Result<UnixListener> {
+    UnixListener::bind(directory.join(crate::agents::id()))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Start {
+    pub agent: String,
+    pub offer: String,
+}
+
+fn valid_offer(offer: &str) -> bool {
+    offer.starts_with("v=0") && offer.len() <= LIMIT / 2
+}
+
+async fn read_message(reader: &mut (impl AsyncBufReadExt + Unpin)) -> io::Result<Value> {
+    let mut message = String::new();
+    let len = reader
+        .take(LIMIT as u64 + 1)
+        .read_line(&mut message)
+        .await?;
+    if len == 0 || len > LIMIT || !message.ends_with('\n') {
+        return Err(io::Error::other("invalid voice control frame"));
+    }
+    Ok(serde_json::from_str(&message)?)
+}
+
+pub async fn write_message(
+    writer: &mut (impl AsyncWriteExt + Unpin),
+    message: Value,
+) -> io::Result<()> {
+    writer.write_all(format!("{message}\n").as_bytes()).await
+}
+
+async fn control_message(socket: &mut WebSocket) -> Option<Message> {
+    loop {
+        match socket.recv().await? {
+            Ok(Message::Ping(_) | Message::Pong(_)) => continue,
+            result => return result.ok(),
+        }
+    }
+}
+
+pub async fn bridge(
+    mut socket: WebSocket,
+    directory: PathBuf,
+    agents: Vec<String>,
+    owner: String,
+    expires: Duration,
+) {
+    ACTIVE.inc();
+    let started = Instant::now();
+    let result = tokio::time::timeout(expires, async {
+        let (mut worker, answer) = match tokio::time::timeout(START_TIMEOUT, async {
+            let Some(Message::Text(text)) = control_message(&mut socket).await else {
+                return Err("missing_start");
+            };
+            let request: Start =
+                serde_json::from_str(text.as_str()).map_err(|_| "invalid_start")?;
+            if !agents.contains(&request.agent) || !valid_offer(&request.offer) {
+                return Err("rejected_start");
+            }
+            let mut worker = BufReader::new(
+                UnixStream::connect(directory.join(request.agent))
+                    .await
+                    .map_err(|_| "worker_unavailable")?,
+            );
+            write_message(
+                worker.get_mut(),
+                json!({"owner":owner,"offer":request.offer}),
+            )
+            .await
+            .map_err(|_| "worker_write_failed")?;
+            let answer = tokio::select! {
+                result = read_message(&mut worker) => result.map_err(|_| "worker_read_failed")?,
+                _ = control_message(&mut socket) => return Err("startup_cancelled"),
+            };
+            if answer["answer"].as_str().is_none_or(|s| !valid_offer(s)) {
+                return Err(answer["error"]
+                    .as_str()
+                    .and_then(|error| match error {
+                        "call_active" => Some("call_active"),
+                        _ => None,
+                    })
+                    .unwrap_or("codex_start_failed"));
+            }
+            Ok((worker, answer))
+        })
+        .await
+        {
+            Ok(Ok(value)) => value,
+            outcome => {
+                let reason = match outcome {
+                    Ok(Err(reason)) => reason,
+                    _ => "startup_timeout",
+                };
+                STARTS.with_label_values(&["failure"]).inc();
+                START_TIME.observe(started.elapsed().as_secs_f64());
+                crate::diagnostics::event("voice", "start", reason);
+                let _ = socket
+                    .send(Message::Text(json!({"error":reason}).to_string().into()))
+                    .await;
+                return;
+            }
+        };
+        STARTS.with_label_values(&["success"]).inc();
+        START_TIME.observe(started.elapsed().as_secs_f64());
+        if socket
+            .send(Message::Text(answer.to_string().into()))
+            .await
+            .is_err()
+        {
+            crate::diagnostics::event("voice", "reply", "socket_write_failed");
+            return;
+        }
+        loop {
+            tokio::select! {
+                frame = socket.recv() => match frame {
+                    Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
+                    None | Some(Ok(Message::Close(_))) => break,
+                    _ => {
+                        crate::diagnostics::event("voice", "control", "unexpected_frame");
+                        break;
+                    }
+                },
+                event = read_message(&mut worker) => {
+                    let message = event.unwrap_or_else(|_| {
+                        crate::diagnostics::event("voice", "control", "worker_read_failed");
+                        json!({"event":"closed","error":"worker_read_failed"})
+                    });
+                    if socket.send(Message::Text(message.to_string().into())).await.is_err() {
+                        crate::diagnostics::event("voice", "reply", "socket_write_failed");
+                    }
+                    break;
+                }
+            }
+        }
+    })
+    .await;
+    if result.is_err() {
+        crate::diagnostics::event("voice", "control", "access_expired");
+    }
+    ACTIVE.dec();
+}
+
+pub async fn serve(
+    listener: Option<UnixListener>,
+    db: crate::Db,
+    identity: crate::behavior::SlackIdentity,
+    slack: crate::slack_api::SlackApi,
+) -> io::Result<()> {
+    let Some(listener) = listener else {
+        return std::future::pending().await;
+    };
+    let calls = Arc::new(Mutex::new(HashSet::new()));
+    loop {
+        let (stream, _) = listener.accept().await?;
+        let (calls, db, identity, slack) =
+            (calls.clone(), db.clone(), identity.clone(), slack.clone());
+        tokio::spawn(async move {
+            let mut stream = BufReader::new(stream);
+            let Ok(Ok(request)) =
+                tokio::time::timeout(START_TIMEOUT, read_message(&mut stream)).await
+            else {
+                crate::diagnostics::event("voice", "worker_request", "invalid_or_timed_out");
+                return;
+            };
+            let Some(owner) = request["owner"].as_str() else {
+                crate::diagnostics::event("voice", "worker_request", "missing_owner");
+                return;
+            };
+            let Some(offer) = request["offer"].as_str() else {
+                crate::diagnostics::event("voice", "worker_request", "missing_offer");
+                return;
+            };
+            let acquired = calls
+                .lock()
+                .expect("voice calls lock")
+                .insert(owner.to_owned());
+            if !acquired {
+                let _ = write_message(stream.get_mut(), json!({"error":"call_active"})).await;
+                return;
+            }
+            let _ =
+                crate::codex::voice_call(db, &identity, &slack, owner, offer, stream.into_inner())
+                    .await;
+            calls.lock().expect("voice calls lock").remove(owner);
+        });
+    }
+}

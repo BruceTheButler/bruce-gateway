@@ -101,13 +101,29 @@ pub fn slack_sender_allowed(
     user: &str,
     bootstrap_user: &str,
 ) -> rusqlite::Result<bool> {
+    slack_sender_allowed_for(db, &crate::agents::id(), user, bootstrap_user)
+}
+
+pub fn slack_sender_allowed_for(
+    db: &Connection,
+    agent: &str,
+    user: &str,
+    bootstrap_user: &str,
+) -> rusqlite::Result<bool> {
     if user.is_empty() {
         return Ok(false);
     }
     if user == bootstrap_user {
         return Ok(true);
     }
-    let Some(raw) = SLACK_ALLOWED_USERS.read(db)? else {
+    let Some(raw) = db
+        .query_row(
+            "SELECT value FROM agent_settings WHERE agent_id=?1 AND key=?2",
+            rusqlite::params![agent, SLACK_ALLOWED_USERS.key],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?
+    else {
         return Ok(false);
     };
     match serde_json::from_str::<Option<Vec<String>>>(&raw) {
@@ -394,6 +410,9 @@ pub fn config_call(
         ) else {
             return json!({"error":"could not request Slack approval"});
         };
+        if result.get("error").is_some() {
+            return result;
+        }
         let mut response = json!({"key":setting.key,"value":proposal,"status":result["status"]});
         if let Some(id) = result.get("approval_id") {
             response["approval_id"] = id.clone();

@@ -1,3 +1,4 @@
+mod voice;
 use axum::{
     Router,
     body::Bytes,
@@ -638,12 +639,34 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         Some(address) => Some(tokio::net::TcpListener::bind(address).await?),
         None => None,
     };
-    let settings = settings::Web::new(app.clone(), slack_api.clone())?;
+    let voice_workers = if settings_listener.is_some() {
+        Some(voice::Workers::new()?)
+    } else {
+        None
+    };
+    let voice_directory = voice_workers
+        .as_ref()
+        .map(|workers| workers.path().to_owned())
+        .or_else(|| {
+            secondary
+                .then(|| std::env::var_os("BRUCE_INTERNAL_VOICE_DIR"))
+                .flatten()
+                .map(Into::into)
+        });
+    let voice_listener = voice_directory.as_deref().map(voice::listen).transpose()?;
+    let settings =
+        settings::Web::new(app.clone(), slack_api.clone())?.with_voice_directory(voice_directory);
+
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let mut children = if secondary {
         Vec::new()
     } else {
-        agents::start(std::path::Path::new(&path), socket_token.as_deref(), &token)?
+        agents::start(
+            std::path::Path::new(&path),
+            socket_token.as_deref(),
+            &token,
+            voice_workers.as_ref().map(voice::Workers::path),
+        )?
     };
     let result: Result<(), Box<dyn std::error::Error + Send + Sync>> = async {
         tokio::select! {
@@ -655,6 +678,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 }
             }=>diagnostics::check("settings","http",r)?,
             r=agents::monitor(&mut children)=>r?,
+            r=voice::serve(voice_listener, db.clone(), identity.clone(), slack_api.clone())=>diagnostics::check("voice","worker_listener",r)?,
             r=worker(db.clone(),token.clone())=>diagnostics::check("gateway","outbox",r)?,
             r=working::run(db.clone(),token)=>diagnostics::check("gateway","working",r)?,
             r=async { match socket_token { Some(token)=>socket::run(app,token).await, None=>std::future::pending().await } }=>diagnostics::check("gateway","socket",r)?,

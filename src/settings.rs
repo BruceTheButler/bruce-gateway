@@ -11,7 +11,7 @@ use axum::{
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 pub use managed::{credential_call, credential_spec};
 use ring::signature::{RSA_PKCS1_2048_8192_SHA256, RsaPublicKeyComponents};
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -119,6 +119,7 @@ pub struct Web {
     client: reqwest::Client,
     keys: Arc<Mutex<Option<CachedKeys>>>,
     oauth: Arc<Mutex<oauth::PendingFlows>>,
+    voice_directory: Option<std::path::PathBuf>,
 }
 
 type Failure = (StatusCode, &'static str);
@@ -156,13 +157,21 @@ impl Web {
                 .build()?,
             keys: Arc::default(),
             oauth: Arc::default(),
+            voice_directory: None,
         })
+    }
+
+    pub fn with_voice_directory(mut self, directory: Option<std::path::PathBuf>) -> Self {
+        self.voice_directory = directory;
+        self
     }
 
     pub async fn serve(self, listener: tokio::net::TcpListener) -> std::io::Result<()> {
         let router = Router::new()
             .route("/", get(home_page))
             .route("/settings", get(home_page))
+            .route("/voice/agents", get(voice_agents))
+            .route("/voice/call", get(voice_call))
             .route("/settings/connections", get(managed::index_page))
             .route("/settings/connections.js", get(managed::index_script))
             .route("/settings/api/connections", get(managed::index))
@@ -651,6 +660,71 @@ pub fn connect_integration(db: &crate::Db, connector: Option<&str>) -> Value {
     json!({"error":"Connection setup is unavailable for the requested integration.","available": available})
 }
 
+async fn voice_access(web: &Web, headers: &HeaderMap) -> ResultWeb<(Claims, Vec<String>)> {
+    let (_, claims) = web.authenticate(headers).await?;
+    let accounts =
+        crate::agents::slack_accounts(&web.app.workspace, &web.app.user).map_err(|_| DATABASE)?;
+    let mut db = web.app.db.lock().expect("db lock");
+    record_login(&mut db, &claims).map_err(|_| DATABASE)?;
+    let mut agents = Vec::new();
+    for (agent, team, default_user) in accounts {
+        let slack_id = db.query_row(
+            "SELECT slack_id FROM settings_people WHERE issuer=?1 AND google_subject=?2 AND slack_team=?3",
+            params![claims.iss, claims.sub, team], |row| row.get::<_, Option<String>>(0),
+        ).optional().map_err(|_| DATABASE)?.flatten();
+        if let Some(user) = slack_id
+            && crate::model::slack_sender_allowed_for(&db, &agent, &user, &default_user)
+                .map_err(|_| DATABASE)?
+        {
+            agents.push(agent);
+        }
+    }
+    if agents.is_empty() {
+        return Err((StatusCode::FORBIDDEN, "voice_agent_admission_denied"));
+    }
+    Ok((claims, agents))
+}
+
+async fn voice_agents(State(web): State<Web>, headers: HeaderMap) -> Response {
+    reply(
+        voice_access(&web, &headers)
+            .await
+            .map(|(_, agents)| Json(json!({"agents":agents})).into_response()),
+    )
+}
+
+async fn voice_call(
+    State(web): State<Web>,
+    headers: HeaderMap,
+    upgrade: axum::extract::ws::WebSocketUpgrade,
+) -> Response {
+    let result = async {
+        // The native client sends its Access credential through the proxy.
+        // Reject browser cross-origin initiation before upgrading.
+        if headers.contains_key(header::ORIGIN) {
+            return Err((StatusCode::FORBIDDEN, "voice_native_client_required"));
+        }
+        let (claims, agents) = voice_access(&web, &headers).await?;
+        let directory = web
+            .voice_directory
+            .ok_or((StatusCode::SERVICE_UNAVAILABLE, "voice_worker_unavailable"))?;
+        let owner = ring::digest::digest(
+            &ring::digest::SHA256,
+            format!("{}\0{}", claims.iss, claims.sub).as_bytes(),
+        );
+        let owner = URL_SAFE_NO_PAD.encode(owner);
+        let expires = Duration::from_secs(claims.exp.saturating_sub(crate::unix()));
+        Ok(upgrade
+            .max_message_size(crate::voice::LIMIT)
+            .max_frame_size(crate::voice::LIMIT)
+            .on_upgrade(move |socket| {
+                crate::voice::bridge(socket, directory, agents, owner, expires)
+            }))
+    }
+    .await;
+    reply(result)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -693,6 +767,74 @@ mod tests {
         member.id = "U456".into();
         reconcile_slack(&db, "issuer", "T1", &[member]).unwrap();
         assert_eq!(stored(&db), ("subject-one".into(), Some("U123".into())));
+    }
+
+    async fn voice_control_round_trip(web: &Web, assertion: &str) {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+        use tokio_tungstenite::tungstenite::{Message, client::IntoClientRequest};
+
+        let workers = crate::voice::Workers::new().unwrap();
+        let worker = crate::voice::listen(workers.path()).unwrap();
+        let local = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = local.local_addr().unwrap();
+        let mut state = web
+            .clone()
+            .with_voice_directory(Some(workers.path().to_owned()));
+        state.client = web.client.clone();
+        let server = tokio::spawn(state.serve(local));
+        let connect = || async {
+            let mut request = format!("ws://{address}/voice/call")
+                .into_client_request()
+                .unwrap();
+            request
+                .headers_mut()
+                .insert("cf-access-jwt-assertion", assertion.parse().unwrap());
+            tokio_tungstenite::connect_async(request).await.unwrap().0
+        };
+        let mut client = connect().await;
+        client
+            .send(Message::text(r#"{"agent":"unknown","offer":"v=0"}"#))
+            .await
+            .unwrap();
+        let blocked = client.next().await.unwrap().unwrap().into_text().unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&blocked).unwrap()["error"],
+            "rejected_start"
+        );
+        let mut client = connect().await;
+        client
+            .send(Message::text(
+                json!({"agent":crate::agents::id(),"offer":"v=0 test offer"}).to_string(),
+            ))
+            .await
+            .unwrap();
+        let (stream, _) = worker.accept().await.unwrap();
+        let mut stream = tokio::io::BufReader::new(stream);
+        let mut line = String::new();
+        stream.read_line(&mut line).await.unwrap();
+        let request: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(request["offer"], "v=0 test offer");
+        assert_eq!(request["owner"].as_str().unwrap().len(), 43);
+        crate::voice::write_message(stream.get_mut(), json!({"answer":"v=0 test answer"}))
+            .await
+            .unwrap();
+        let reply = client.next().await.unwrap().unwrap().into_text().unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&reply).unwrap()["answer"],
+            "v=0 test answer"
+        );
+        client.close(None).await.unwrap();
+        line.clear();
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), stream.read_line(&mut line))
+                .await
+                .unwrap()
+                .unwrap(),
+            0
+        );
+        stream.get_mut().shutdown().await.unwrap();
+        server.abort();
     }
 
     #[tokio::test]
@@ -744,6 +886,30 @@ mod tests {
         });
         let assertion = "eyJhbGciOiJSUzI1NiIsImtpZCI6ImZpeHR1cmUifQ.eyJpc3MiOiJodHRwczovL2V4YW1wbGUuY2xvdWRmbGFyZWFjY2Vzcy5jb20iLCJzdWIiOiJmaXh0dXJlLXVzZXIiLCJlbWFpbCI6Im93bmVyQGV4YW1wbGUuY29tIiwiYXVkIjpbImFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWEiXSwiZXhwIjo0MTAyNDQ0ODAwLCJuYmYiOjEsInR5cGUiOiJhcHAifQ.WvZAPiW6UFWNNaRRTxNLCPorPLIjIvWdfJY-DjByu61tBlS_XQEzH16p-HYrgDp1TRm-hTtoS2xLM4UKqzjvHiI0AosssKyAFKzBV8LT84qmC9hiNlPZDw1s2Ktujjr_vO0mLBRVrUY3KYFPANXF-wqF_ANcPv13vF-nfKZVKdo8WKcvduonSOq2btYjc4Bd5eYhy31aw6D2xH_Q7uoZllYQtrYtecJuTuPYpVlnZOZ5aiqi4F0apNM-6EqelSw-am1mncKuHWUxsX6bwZEzIqGAbelFOUtjy9X5JiyDAgRxGBSiQ9EqI7L6YlelXbYIZl0AL1qbQy24UHQ_MRmxgw";
         headers.insert("cf-access-jwt-assertion", assertion.parse().unwrap());
+        assert_eq!(
+            voice_agents(State(web.clone()), HeaderMap::new())
+                .await
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            voice_agents(State(web.clone()), headers.clone())
+                .await
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        web.app.db.lock().unwrap().execute(
+            "INSERT INTO settings_people(issuer,google_email,google_subject,slack_team,slack_username,slack_id)
+             VALUES ('https://example.cloudflareaccess.com','owner@example.com','fixture-user','T1','owner','U1')",
+            [],
+        ).unwrap();
+        assert_eq!(
+            voice_agents(State(web.clone()), headers.clone())
+                .await
+                .status(),
+            StatusCode::OK
+        );
+        voice_control_round_trip(&web, assertion).await;
         for (response, expected) in [
             (
                 home_page(State(web.clone()), headers.clone()).await,

@@ -43,6 +43,16 @@ pub fn propose_config(
     Ok(result)
 }
 
+fn voice_delivery_available(db: &Connection) -> rusqlite::Result<bool> {
+    db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM updates u
+         JOIN automation_runs run ON run.id=u.automation_run
+         WHERE u.agent_id=gateway_agent() AND u.id=?1 AND run.destination <> '')",
+        [crate::diagnostics::TURN.try_with(|id| *id).ok()],
+        |row| row.get(0),
+    )
+}
+
 pub fn queue_config(
     tx: &rusqlite::Transaction<'_>,
     origin: (&str, &str),
@@ -54,6 +64,12 @@ pub fn queue_config(
     let (channel, thread) = origin;
     if previous == proposed {
         return Ok(json!({"key":key,"value":previous,"status":"unchanged"}));
+    }
+    if channel == crate::voice::ORIGIN && !voice_delivery_available(tx)? {
+        crate::diagnostics::event("approval", "request", "voice_delivery_unavailable");
+        return Ok(
+            json!({"error":"Approval is required. Request this action in a conversation that supports approvals."}),
+        );
     }
     let text = if key == GIT_PUSH {
         format!("Approval requested: push commit {proposed} to {label}")
@@ -317,6 +333,20 @@ pub async fn approve_mcp_call(
     tool: &str,
     args: &Value,
 ) -> Result<(), (&'static str, &'static str)> {
+    if channel == crate::voice::ORIGIN {
+        let available = voice_delivery_available(&db.lock().expect("db lock")).map_err(|_| {
+            (
+                "approval_delivery_lookup_failed",
+                "Could not check the Slack approval destination.",
+            )
+        })?;
+        if !available {
+            return Err((
+                "voice_delivery_unavailable",
+                "Approval is required. Request this action in a conversation that supports approvals.",
+            ));
+        }
+    }
     let text =
         format!("Approval requested: call MCP tool {server:?} / {tool:?} with arguments\n{args}");
     if text.chars().count() > 38_000 {
