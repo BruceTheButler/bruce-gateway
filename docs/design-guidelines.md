@@ -35,6 +35,9 @@ integration credentials and tool approval policy from that agent's
 configuration and grants. Apply the same rules to Slack, other chat systems
 and automation turns. Sender identity and conversation location must never
 select a credential, change a tool grant or alter the agent's permissions.
+For a given agent and configuration, changing the channel, DM versus thread,
+or trigger (including a scheduled run) must not change the runtime access
+assigned to that agent. Do not use source checks as an authorisation shortcut.
 
 Use authenticated human identity for chat ingress, steering, administrative
 actions and approval decisions. Use conversation context for history,

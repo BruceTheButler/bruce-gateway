@@ -34,10 +34,6 @@ impl ToolDispatcher<'_> {
             if !advertises(catalog, tool) {
                 return json!({"ok": false, "error": "tool is outside this agent's permissions"});
             }
-            let private_requester = self
-                .slack
-                .requester
-                .filter(|_| self.slack.tagged.is_none() && self.origin.0.starts_with('D'));
             if let Some((server, entry)) = self
                 .connectors
                 .iter()
@@ -47,8 +43,13 @@ impl ToolDispatcher<'_> {
             }
             match tool {
                 "integration_credentials" => {
-                    crate::settings::credential_call(self.db, private_requester, self.origin, args)
-                        .await
+                    crate::settings::credential_call(
+                        self.db,
+                        self.slack.requester,
+                        self.origin,
+                        args,
+                    )
+                    .await
                 }
                 "create_workspace_token" => {
                     crate::workspace_token::call(self.db, args, self.gateway_turn).await
