@@ -886,7 +886,22 @@ impl Server {
                 service,
                 &crate::agents::id(),
             );
-            if !matches!(current, Ok(accounts) if accounts == self.accounts) {
+            let accounts = match current {
+                Ok(accounts) => accounts,
+                Err(error) => {
+                    crate::diagnostics::detail(
+                        &self.name,
+                        "mcp_credential",
+                        "account_lookup_failed",
+                        format_args!("sqlite_code={:?}", error.sqlite_error_code()),
+                    );
+                    return fail(
+                        "account_lookup_failed",
+                        "Could not read the integration accounts.",
+                    );
+                }
+            };
+            if accounts != self.accounts {
                 return fail(
                     "account_access_changed",
                     "Integration accounts changed. Start a new turn.",
@@ -1688,6 +1703,30 @@ for line in sys.stdin:
             call(json!({"_bruce_account":"work"})),
             json!({"untrusted_mcp_text":["work"]})
         );
+        db.lock()
+            .unwrap()
+            .execute(
+                "UPDATE integration_accounts SET secret='fixture-private-invalid-secret'
+              WHERE service='fixture' AND account='work'",
+                [],
+            )
+            .unwrap();
+        let failure = rt.block_on(crate::diagnostics::TURN.scope(
+            727,
+            server.call(
+                &db,
+                ("D1", "1.0"),
+                None,
+                tool,
+                &json!({"_bruce_account":"work"}),
+            ),
+        ));
+        assert_eq!(failure["error"], "Could not read the integration accounts.");
+        db.lock().unwrap().execute(
+            "UPDATE integration_accounts SET secret=json_object('kind','bearer','token','fixture-work')
+              WHERE service='fixture' AND account='work'",
+            [],
+        ).unwrap();
         let registration = json!({"fixture":{"executable":"fixture","args":[tools_file],
             "url":endpoint,"credential_service":"fixture","bearer":{"token_env":"FIXTURE_TOKEN"},
             "credential_output":{"tool":"issue","token_pointer":"/token"}}});

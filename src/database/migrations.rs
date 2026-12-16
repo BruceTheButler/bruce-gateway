@@ -17,6 +17,18 @@ pub(super) const ALL: &[super::Migration] = &[
 ];
 
 fn version_012(db: &Connection) -> rusqlite::Result<()> {
+    // A legacy service can own multiple independent account namespaces.
+    // Do not silently make accounts from those namespaces interchangeable.
+    let ambiguous: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM integration_accounts
+                        GROUP BY service HAVING COUNT(DISTINCT endpoint)>1)",
+        [],
+        |row| row.get(0),
+    )?;
+    if ambiguous {
+        crate::diagnostics::event("credentials", "migration", "ambiguous_legacy_service");
+        return Err(rusqlite::Error::InvalidQuery);
+    }
     // Keep the historical key column while moving accounts into the service namespace.
     // A key collision aborts the migration rather than merging different credentials.
     db.execute_batch(

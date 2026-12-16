@@ -292,6 +292,29 @@ mod tests {
     }
 
     #[test]
+    fn migration_keeps_ambiguous_service_accounts_separate() {
+        let db = Connection::open_in_memory().unwrap();
+        configure(&db, "primary").unwrap();
+        run_migrations(&db, &migrations::ALL[..11]).unwrap();
+        db.execute_batch(
+            "INSERT INTO integration_accounts VALUES
+              ('fixture','https://first.example','first','{}',1,NULL),
+              ('fixture','https://second.example','second','{}',1,NULL);",
+        )
+        .unwrap();
+        assert!(migrate(&db).is_err());
+        for (endpoint, account) in [
+            ("https://first.example", "first"),
+            ("https://second.example", "second"),
+        ] {
+            assert_eq!(
+                crate::auth::eligible_accounts(&db, "fixture", endpoint, "primary").unwrap(),
+                vec![(account.to_owned(), false)]
+            );
+        }
+    }
+
+    #[test]
     fn adopts_the_previous_unversioned_agent_schema() {
         let db = Connection::open_in_memory().unwrap();
         configure(&db, "primary").unwrap();

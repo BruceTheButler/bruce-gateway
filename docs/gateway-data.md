@@ -128,8 +128,9 @@ protocol-specific credential names collide, the HTTP name receives a
 distinct suffix or prefix so the migration keeps the credentials separate.
 
 Migration 012 removes stored service destinations and moves credentials, grants
-and defaults into the service namespace. It aborts on conflicting account or
-default keys so existing credentials are preserved.
+and defaults into the service namespace. A legacy service with multiple account endpoints must be split into named
+services before migrating. The migration aborts on ambiguity and preserves
+the existing credentials.
 
 For HTTPS Git, set `credential_service` on the repository registration. The
 registered remote supplies the destination. Git uses the agent's default
