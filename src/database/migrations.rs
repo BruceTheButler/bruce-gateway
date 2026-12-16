@@ -12,7 +12,12 @@ pub(super) const ALL: &[super::Migration] = &[
     super::credential_services::migrate,
     version_009,
     version_010,
+    version_011,
 ];
+
+fn version_011(db: &Connection) -> rusqlite::Result<()> {
+    db.execute_batch("ALTER TABLE outbox ADD COLUMN slack_upload_params TEXT")
+}
 
 fn version_010(db: &Connection) -> rusqlite::Result<()> {
     db.execute_batch(include_str!("010-automations.sql"))

@@ -95,6 +95,7 @@ fn queue_scheduled_post(
     turn: i64,
     origin: (&str, &str),
     params: &Map<String, Value>,
+    upload: bool,
 ) -> rusqlite::Result<Option<i64>> {
     let mut c = db.lock().expect("db lock");
     let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -116,25 +117,31 @@ fn queue_scheduled_post(
         None,
         None,
     )?;
-    tx.execute(
-        "UPDATE outbox SET slack_post_params=?2 WHERE id=?1",
-        rusqlite::params![id, json!(params).to_string()],
-    )?;
+    if upload {
+        let mut params = params.clone();
+        let channel = params.remove("channel_id");
+        let thread = params.remove("thread_ts");
+        tx.execute(
+            "UPDATE outbox SET slack_upload_params=?2, channel=COALESCE(?3,channel),
+                thread=COALESCE(?4, CASE WHEN ?3 IS NULL THEN thread ELSE '' END) WHERE id=?1",
+            rusqlite::params![
+                id,
+                json!(params).to_string(),
+                channel
+                    .as_ref()
+                    .and_then(Value::as_str)
+                    .or_else(|| thread.as_ref().map(|_| origin.0)),
+                thread.as_ref().and_then(Value::as_str)
+            ],
+        )?;
+    } else {
+        tx.execute(
+            "UPDATE outbox SET slack_post_params=?2 WHERE id=?1",
+            rusqlite::params![id, json!(params).to_string()],
+        )?;
+    }
     tx.commit()?;
     Ok(Some(id))
-}
-
-fn scheduled_upload_channel(db: &crate::Db, turn: i64) -> rusqlite::Result<Option<String>> {
-    db.lock()
-        .expect("db lock")
-        .query_row(
-            "SELECT r.destination FROM updates u JOIN automation_runs r ON r.id=u.automation_run
-         WHERE u.agent_id=gateway_agent() AND u.id=?1",
-            [turn],
-            |row| row.get::<_, Option<String>>(0),
-        )
-        .optional()
-        .map(Option::flatten)
 }
 
 fn apply_upload_origin(params: &mut Map<String, Value>, (channel, thread): (&str, &str)) {
@@ -163,8 +170,11 @@ async fn wait_for_scheduled_post(db: &crate::Db, id: i64) -> Value {
                 },
             );
             match result {
-                Ok((state, channel, Some(ts))) if state == "sent" => {
-                    return json!({"ok":true,"channel":channel,"ts":ts});
+                Ok((state, channel, ts)) if state == "sent" => {
+                    return match ts {
+                        Some(ts) => json!({"ok":true,"channel":channel,"ts":ts}),
+                        None => json!({"ok":true,"channel":channel}),
+                    };
                 }
                 Ok((state, _, _)) if matches!(state.as_str(), "pending" | "sending") => {}
                 Ok((state, _, _)) if state == "failed" => {
@@ -223,7 +233,7 @@ impl SlackApi {
             && !call.params.contains_key("thread_ts")
             && let Ok(turn) = crate::diagnostics::TURN.try_with(|id| *id)
         {
-            match queue_scheduled_post(db, turn, origin, &call.params) {
+            match queue_scheduled_post(db, turn, origin, &call.params, false) {
                 Ok(Some(id)) => return wait_for_scheduled_post(db, id).await,
                 Ok(None) => {}
                 Err(_) => return failure("scheduled_slack_post_queue_failed"),
@@ -236,20 +246,53 @@ impl SlackApi {
             {
                 return failure("method_denied");
             }
-            if !call.params.contains_key("channel_id")
-                && !call.params.contains_key("thread_ts")
-                && let Ok(turn) = crate::diagnostics::TURN.try_with(|id| *id)
-            {
-                match scheduled_upload_channel(db, turn) {
-                    Ok(Some(channel)) => return self.upload((&channel, ""), call.params).await,
+            if ["channel_id", "thread_ts"].into_iter().any(|key| {
+                call.params
+                    .get(key)
+                    .is_some_and(|value| !value.as_str().is_some_and(|value| !value.is_empty()))
+            }) {
+                return failure("invalid_upload_destination");
+            }
+            if let Ok(turn) = crate::diagnostics::TURN.try_with(|id| *id) {
+                match queue_scheduled_post(db, turn, origin, &call.params, true) {
+                    Ok(Some(id)) => return wait_for_scheduled_post(db, id).await,
                     Ok(None) => {}
-                    Err(_) => return failure("scheduled_slack_upload_origin_failed"),
+                    Err(_) => return failure("scheduled_slack_upload_queue_failed"),
                 }
             }
             return self.upload(origin, call.params).await;
         }
         apply_origin(&mut call, origin);
         self.request(&call).await
+    }
+
+    pub(crate) async fn upload_for_outbox(
+        &self,
+        origin: (&str, &str),
+        params: Map<String, Value>,
+    ) -> (&'static str, &'static str, Option<u16>) {
+        let response = self.upload(origin, params).await;
+        if response["ok"] == true {
+            return ("sent", "accepted", None);
+        }
+        let (state, reason) = match response["error"].as_str() {
+            Some("timeout" | "transport" | "invalid_response") => ("unknown", "upload_unconfirmed"),
+            Some("slack_http_error") if response["status"] != 429 => {
+                ("unknown", "upload_http_error")
+            }
+            Some("workspace_upload_read_failed") => ("failed", "workspace_upload_read_failed"),
+            Some("invalid_upload_path") => ("failed", "invalid_upload_path"),
+            Some("invalid_upload_parameters") => ("failed", "invalid_upload_parameters"),
+            Some("invalid_upload_url") => ("failed", "invalid_upload_url"),
+            Some("invalid_upload_response") => ("failed", "invalid_upload_response"),
+            Some("slack_upload_http_error") => ("failed", "slack_upload_http_error"),
+            Some("slack_upload_transport_error") => ("failed", "slack_upload_transport_error"),
+            _ => ("failed", crate::diagnostics::slack_code(&response)),
+        };
+        let status = response["status"]
+            .as_u64()
+            .and_then(|value| u16::try_from(value).ok());
+        (state, reason, status)
     }
 
     async fn upload(
@@ -351,16 +394,25 @@ impl SlackApi {
         } else {
             self.client.post(url).json(&call.params)
         };
+        let stage = match call.method.as_str() {
+            ALLOCATE_UPLOAD => "allocate_upload",
+            COMPLETE_UPLOAD => "complete_upload",
+            _ => "request",
+        };
+        let request_failure = |reason| {
+            crate::diagnostics::event("slack_api", stage, reason);
+            json!({"ok":false,"error":reason})
+        };
         let response = match request.bearer_auth(&self.token).send().await {
             Ok(response) => response,
-            Err(error) if error.is_builder() => return failure("invalid_parameters"),
-            Err(error) => return failure(crate::diagnostics::http_class(&error)),
+            Err(error) if error.is_builder() => return request_failure("invalid_parameters"),
+            Err(error) => return request_failure(crate::diagnostics::http_class(&error)),
         };
         let status = response.status();
         if !status.is_success() {
             crate::diagnostics::detail(
                 "slack_api",
-                "request",
+                stage,
                 "http_error",
                 format_args!("status={status}"),
             );
@@ -371,12 +423,24 @@ impl SlackApi {
             Ok(value) if value["ok"] == false => {
                 crate::diagnostics::event(
                     "slack_api",
-                    "response",
+                    stage,
                     crate::diagnostics::slack_code(&value),
                 );
                 value
             }
-            _ => failure("invalid_response"),
+            result => {
+                let reason = match result {
+                    Err(error) => crate::diagnostics::http_class(&error),
+                    Ok(_) => "invalid_response",
+                };
+                crate::diagnostics::detail(
+                    "slack_api",
+                    stage,
+                    reason,
+                    format_args!("status={status}"),
+                );
+                json!({"ok":false,"error":reason,"status":status.as_u16()})
+            }
         }
     }
 }
@@ -478,17 +542,58 @@ mod tests {
         conn.execute("UPDATE updates SET automation_run=?1 WHERE id=?1", [turn])
             .unwrap();
         let db = std::sync::Arc::new(std::sync::Mutex::new(conn));
-        let channel = scheduled_upload_channel(&db, turn).unwrap().unwrap();
-        let mut params = Map::new();
-        apply_upload_origin(&mut params, (&channel, ""));
-        assert_eq!(json!(params), json!({"channel_id":"C2"}));
+        let upload = queue_scheduled_post(
+            &db,
+            turn,
+            ("D1", "1.0"),
+            &Map::from_iter([("path".into(), json!("report.pdf"))]),
+            true,
+        )
+        .unwrap()
+        .unwrap();
+        let explicit = queue_scheduled_post(
+            &db,
+            turn,
+            ("D1", "1.0"),
+            &Map::from_iter([
+                ("path".into(), json!("report.pdf")),
+                ("channel_id".into(), json!("C3")),
+            ]),
+            true,
+        )
+        .unwrap()
+        .unwrap();
+        queue_scheduled_post(
+            &db,
+            turn,
+            ("D1", "1.0"),
+            &Map::from_iter([
+                ("path".into(), json!("report.pdf")),
+                ("thread_ts".into(), json!("2.0")),
+            ]),
+            true,
+        )
+        .unwrap()
+        .unwrap();
+        let mut conn = db.lock().unwrap();
+        let row = crate::claim(&mut conn).unwrap().unwrap();
+        assert_eq!((row.0, row.1.as_str(), row.2.as_str()), (upload, "C2", ""));
+        assert!(row.9.is_some());
+        conn.execute("UPDATE outbox SET state='failed' WHERE id=?1", [upload])
+            .unwrap();
+        let row = crate::claim(&mut conn).unwrap().unwrap();
         assert_eq!(
-            db.lock()
-                .unwrap()
-                .query_row("SELECT count(*) FROM outbox", [], |row| row
-                    .get::<_, i64>(0))
-                .unwrap(),
-            0
+            (row.0, row.1.as_str(), row.2.as_str()),
+            (explicit, "C3", "")
+        );
+        let row = crate::claim(&mut conn).unwrap().unwrap();
+        assert_eq!((row.1.as_str(), row.2.as_str()), ("D1", "2.0"));
+        crate::automations::queue_message(&conn, Some(turn), ("D1", "1.0"), "Done", None, None)
+            .unwrap();
+        let row = crate::claim(&mut conn).unwrap().unwrap();
+        assert_eq!(
+            (row.1.as_str(), row.2.as_str(), row.3.as_str()),
+            ("C2", "", "Done")
         );
     }
 

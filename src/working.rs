@@ -5,18 +5,24 @@ use std::time::Duration;
 
 const METHOD: &str = "agents.sessions.setStatus";
 
+// Existing threads are known at enqueue. New threads become addressable
+// once Slack acknowledges the first message.
+const SCHEDULED_THREADS: &str = "scheduled_threads AS (
+    SELECT r.id,u.channel,u.thread FROM automation_runs r JOIN updates u ON u.id=r.id
+    WHERE u.agent_id=gateway_agent() AND r.destination IS NULL
+    UNION ALL
+    SELECT r.id,o.channel,o.receipt FROM automation_runs r JOIN outbox o ON o.id=(
+        SELECT min(id) FROM outbox WHERE automation_run=r.id AND progress_post IS NULL AND slack_upload_params IS NULL
+    ) WHERE r.destination IS NOT NULL AND o.agent_id=gateway_agent() AND o.receipt IS NOT NULL
+)";
+
 fn changes(conn: &Connection) -> rusqlite::Result<Vec<(String, String, bool)>> {
-    let mut statement = conn.prepare(
-        "WITH scheduled_threads AS (
-            SELECT r.id,o.channel,CASE WHEN r.destination IS NULL THEN o.thread ELSE o.receipt END AS thread
-            FROM automation_runs r JOIN outbox o ON o.id=(
-                SELECT min(id) FROM outbox WHERE automation_run=r.id AND progress_post IS NULL
-            ) WHERE o.agent_id=gateway_agent() AND o.receipt IS NOT NULL
-        ), active AS (
+    let mut statement = conn.prepare(&format!(
+        "WITH {SCHEDULED_THREADS}, active AS (
             SELECT channel,thread FROM inbox WHERE agent_id=gateway_agent() AND done=0 AND NOT EXISTS (SELECT 1 FROM inbox_shared WHERE agent_id=inbox.agent_id AND id=inbox.id AND tagged=0)
             UNION SELECT channel,thread FROM updates WHERE agent_id=gateway_agent() AND state IN ('queued','running','cancelling') AND automation_run IS NULL AND NOT EXISTS (SELECT 1 FROM shared_updates WHERE id=updates.id AND tagged=0)
             UNION SELECT channel,thread FROM outbox WHERE agent_id=gateway_agent() AND state IN ('pending','sending') AND automation_run IS NULL AND thread<>''
-            UNION SELECT s.channel,s.thread FROM scheduled_threads s JOIN updates u ON u.automation_run=s.id WHERE u.state IN ('running','cancelling')
+            UNION SELECT s.channel,s.thread FROM scheduled_threads s JOIN updates u ON u.automation_run=s.id WHERE u.state IN ('queued','running','cancelling')
             UNION SELECT s.channel,s.thread FROM scheduled_threads s JOIN outbox o ON o.automation_run=s.id WHERE o.state IN ('pending','sending')
             UNION SELECT channel,thread FROM config_approvals WHERE outbox_id IN (SELECT id FROM outbox WHERE agent_id=gateway_agent() AND automation_run IS NULL) AND status IN ('authorized','pushing')
         )
@@ -25,7 +31,7 @@ fn changes(conn: &Connection) -> rusqlite::Result<Vec<(String, String, bool)>> {
         UNION ALL
         SELECT channel,thread,0 FROM working_sessions WHERE agent_id=gateway_agent()
         EXCEPT SELECT channel,thread,0 FROM active",
-    )?;
+    ))?;
     statement
         .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
         .collect()
@@ -57,15 +63,13 @@ pub fn stop(
             params![channel, thread],
         )?;
         let turns = tx.execute(
-            "UPDATE updates SET state=CASE state WHEN 'running' THEN 'cancelling' ELSE 'cancelled' END
+            &format!("WITH {SCHEDULED_THREADS}
+             UPDATE updates SET state=CASE state WHEN 'running' THEN 'cancelling' ELSE 'cancelled' END
              WHERE agent_id=gateway_agent() AND state IN ('queued','running','steering')
                AND ((automation_run IS NULL AND channel=?1 AND thread=?2)
                  OR automation_run IN (
-                   SELECT r.id FROM automation_runs r JOIN outbox o ON o.id=(
-                     SELECT min(id) FROM outbox WHERE automation_run=r.id AND progress_post IS NULL
-                   ) WHERE o.agent_id=gateway_agent() AND o.channel=?1
-                     AND CASE WHEN r.destination IS NULL THEN o.thread ELSE o.receipt END=?2
-                 ))",
+                   SELECT id FROM scheduled_threads WHERE channel=?1 AND thread=?2
+                 ))"),
             params![channel, thread],
         )?;
         if inbox + turns > 0 {
@@ -194,6 +198,25 @@ pub async fn run(db: Db, token: String) -> Result<(), Box<dyn std::error::Error 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scheduled_runs_in_existing_threads_are_tracked_before_the_first_post() {
+        let db = Connection::open_in_memory().unwrap();
+        crate::init(&db).unwrap();
+        db.execute_batch(
+            "INSERT INTO updates(id,agent_id,channel,thread,request,state) VALUES
+                 (101,gateway_agent(),'D1','1.0','scheduled request','queued'),
+                 (102,gateway_agent(),'D2','2.0','scheduled request','running');
+             INSERT INTO automation_runs(id,job_id,destination) VALUES (101,1,NULL),(102,2,'C2');
+             UPDATE updates SET automation_run=id WHERE id IN (101,102);",
+        )
+        .unwrap();
+
+        assert_eq!(
+            changes(&db).unwrap(),
+            vec![("D1".into(), "1.0".into(), true)]
+        );
+    }
 
     #[test]
     fn session_stays_until_all_work_in_the_thread_finishes() {

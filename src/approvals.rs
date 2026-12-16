@@ -270,8 +270,8 @@ pub fn resolve(
         &resolved
     };
     tx.execute(
-        "INSERT INTO outbox(agent_id,channel,thread,text,progress_post,blocks)
-         VALUES (gateway_agent(),?1,?2,?3,?4,?5)",
+        "INSERT INTO outbox(agent_id,channel,thread,text,progress_post,blocks,automation_run)
+         SELECT gateway_agent(),?1,?2,?3,?4,?5,automation_run FROM outbox WHERE id=?4",
         params![
             channel,
             thread,

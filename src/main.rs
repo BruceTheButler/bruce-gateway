@@ -298,6 +298,7 @@ type OutboxMessage = (
     Option<String>,
     Option<i64>,
     Option<String>,
+    Option<String>,
 );
 
 fn claim(conn: &mut Connection) -> rusqlite::Result<Option<OutboxMessage>> {
@@ -313,13 +314,13 @@ fn claim(conn: &mut Connection) -> rusqlite::Result<Option<OutboxMessage>> {
     {
         let mut failed = tx.prepare(
             "UPDATE outbox AS message SET state='failed'
-             WHERE message.agent_id=gateway_agent() AND message.state='pending' AND message.thread=''
-               AND message.id > (SELECT min(id) FROM outbox WHERE automation_run=message.automation_run AND progress_post IS NULL)
+             WHERE message.agent_id=gateway_agent() AND message.state='pending' AND message.thread='' AND message.slack_upload_params IS NULL
+               AND message.id > (SELECT min(id) FROM outbox WHERE automation_run=message.automation_run AND progress_post IS NULL AND slack_upload_params IS NULL)
                AND EXISTS (SELECT 1 FROM outbox root
-                           WHERE root.id=(SELECT min(id) FROM outbox WHERE automation_run=message.automation_run AND progress_post IS NULL)
+                           WHERE root.id=(SELECT min(id) FROM outbox WHERE automation_run=message.automation_run AND progress_post IS NULL AND slack_upload_params IS NULL)
                            AND root.state IN ('failed','unknown') AND root.receipt IS NULL)
              RETURNING id,automation_run,
-               (SELECT min(root.id) FROM outbox root WHERE root.automation_run=outbox.automation_run AND root.progress_post IS NULL)",
+               (SELECT min(root.id) FROM outbox root WHERE root.automation_run=outbox.automation_run AND root.progress_post IS NULL AND slack_upload_params IS NULL)",
         )?;
         let mut rows = failed.query([])?;
         while let Some(row) = rows.next()? {
@@ -334,19 +335,19 @@ fn claim(conn: &mut Connection) -> rusqlite::Result<Option<OutboxMessage>> {
     }
     let row = tx
         .query_row(
-            "SELECT message.id,message.channel,COALESCE(NULLIF(message.thread,''), CASE WHEN root.id != message.id THEN root.receipt END,''),message.text,
-                    COALESCE(message.update_ts, original.receipt),message.blocks,message.text_format,message.automation_run,message.slack_post_params
+            "SELECT message.id,message.channel,COALESCE(NULLIF(message.thread,''), CASE WHEN message.slack_upload_params IS NULL AND root.id != message.id THEN root.receipt END,''),message.text,
+                    COALESCE(message.update_ts, original.receipt),message.blocks,message.text_format,message.automation_run,message.slack_post_params,message.slack_upload_params
              FROM outbox AS message LEFT JOIN outbox AS original ON original.id=message.progress_post
-             LEFT JOIN outbox AS root ON root.id=(SELECT min(id) FROM outbox WHERE automation_run=message.automation_run AND progress_post IS NULL)
+             LEFT JOIN outbox AS root ON root.id=(SELECT min(id) FROM outbox WHERE automation_run=message.automation_run AND progress_post IS NULL AND slack_upload_params IS NULL)
              WHERE message.agent_id=gateway_agent() AND message.state='pending'
                  AND (message.progress_post IS NULL OR original.receipt IS NOT NULL)
-                 AND (message.thread<>'' OR root.id IS NULL OR root.id=message.id OR root.receipt IS NOT NULL)
+                 AND (message.slack_upload_params IS NOT NULL OR message.thread<>'' OR root.id IS NULL OR root.id=message.id OR root.receipt IS NOT NULL)
              ORDER BY message.id LIMIT 1",
             [],
-            |r| Ok((r.get::<_, i64>(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?)),
+            |r| Ok((r.get::<_, i64>(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?)),
         )
         .optional()?;
-    if let Some((id, _, thread, _, update_ts, _, _, _, _)) = row.as_ref() {
+    if let Some((id, _, thread, _, update_ts, _, _, _, _, _)) = row.as_ref() {
         tx.execute(
             "UPDATE outbox SET state='sending',update_ts=?2,thread=?3 WHERE id=?1",
             params![id, update_ts, thread],
@@ -400,6 +401,7 @@ async fn worker(
         .redirect(reqwest::redirect::Policy::none())
         .build()?;
     let endpoint = slack_endpoint()?;
+    let slack = slack_api::SlackApi::new(endpoint.clone(), token.clone())?;
     loop {
         let d = db.clone();
         let bootstrap_user = bootstrap_user.clone();
@@ -419,79 +421,98 @@ async fn worker(
             text_format,
             automation_run,
             slack_post_params,
+            slack_upload_params,
         )) = next
         {
-            let mut body = json!({"channel":channel,"thread_ts":thread,"text":text,"mrkdwn":false,"unfurl_links":false,"unfurl_media":false});
-            if let Some(slack_post_params) = slack_post_params {
-                let Ok(Value::Object(params)) = serde_json::from_str(&slack_post_params) else {
-                    diagnostics::detail(
-                        "outbox",
-                        "decode_post",
-                        "invalid_slack_post_params",
-                        format_args!("id={id} turn={automation_run:?}"),
-                    );
-                    db.lock().expect("db lock").execute(
+            let (method, state, receipt, reason, status) = if let Some(params) = slack_upload_params
+            {
+                let (state, reason, status) = match serde_json::from_str(&params) {
+                    Ok(params) => {
+                        let upload = slack.upload_for_outbox((&channel, &thread), params);
+                        match automation_run {
+                            Some(turn) => diagnostics::TURN.scope(turn, upload).await,
+                            None => upload.await,
+                        }
+                    }
+                    Err(_) => ("failed", "invalid_slack_upload_params", None),
+                };
+                ("files.uploadWorkspace", state, None, reason, status)
+            } else {
+                let mut body = json!({"channel":channel,"thread_ts":thread,"text":text,"mrkdwn":false,"unfurl_links":false,"unfurl_media":false});
+                if let Some(slack_post_params) = slack_post_params {
+                    let Ok(Value::Object(params)) = serde_json::from_str(&slack_post_params) else {
+                        diagnostics::detail(
+                            "outbox",
+                            "decode_post",
+                            "invalid_slack_post_params",
+                            format_args!("id={id} turn={automation_run:?}"),
+                        );
+                        db.lock().expect("db lock").execute(
                         "UPDATE outbox SET state='failed' WHERE agent_id=gateway_agent() AND id=?1",
                         [id],
                     )?;
-                    continue;
-                };
-                body = Value::Object(params);
-                body["channel"] = json!(channel);
-                if !thread.is_empty() {
-                    body["thread_ts"] = json!(thread);
-                }
-            }
-            if thread.is_empty() {
-                body.as_object_mut()
-                    .expect("Slack message object")
-                    .remove("thread_ts");
-            }
-            let is_update = update_ts.is_some();
-            let method = if let Some(ts) = update_ts {
-                body = json!({"channel":channel,"ts":ts,"text":text,"blocks":[],"mrkdwn":false});
-                "chat.update"
-            } else {
-                "chat.postMessage"
-            };
-            if let Some(blocks) = blocks {
-                body["blocks"] = serde_json::from_str(&blocks)?;
-            } else if !is_update
-                && let Some(blocks) = approvals::blocks(&db.lock().expect("db lock"), id, &text)?
-            {
-                body["blocks"] = blocks;
-            }
-            slack_format::apply(&mut body, &text, text_format.as_deref());
-            let result = client
-                .post(format!("{endpoint}/{method}"))
-                .bearer_auth(&token)
-                .json(&body)
-                .send()
-                .await;
-            let (state, receipt, reason, status) = match result {
-                Ok(r) => {
-                    let status = Some(r.status().as_u16());
-                    if r.status().is_success() {
-                        match r.json::<Value>().await {
-                            Ok(v) if v["ok"] == true && v["ts"].is_string() => (
-                                "sent",
-                                v["ts"].as_str().map(str::to_owned),
-                                "accepted",
-                                status,
-                            ),
-                            Ok(v) if v["ok"] == false => {
-                                ("failed", None, diagnostics::slack_code(&v), status)
-                            }
-                            Ok(_) => ("unknown", None, "missing_receipt", status),
-                            Err(e) => ("unknown", None, diagnostics::http_class(&e), status),
-                        }
-                    } else if status == Some(429) {
-                        ("failed", None, "ratelimited", status)
-                    } else {
-                        ("unknown", None, "http_rejected", status)
+                        continue;
+                    };
+                    body = Value::Object(params);
+                    body["channel"] = json!(channel);
+                    if !thread.is_empty() {
+                        body["thread_ts"] = json!(thread);
                     }
                 }
-                Err(e) => ("unknown", None, diagnostics::http_class(&e), None),
+                if thread.is_empty() {
+                    body.as_object_mut()
+                        .expect("Slack message object")
+                        .remove("thread_ts");
+                }
+                let is_update = update_ts.is_some();
+                let method = if let Some(ts) = update_ts {
+                    body =
+                        json!({"channel":channel,"ts":ts,"text":text,"blocks":[],"mrkdwn":false});
+                    "chat.update"
+                } else {
+                    "chat.postMessage"
+                };
+                if let Some(blocks) = blocks {
+                    body["blocks"] = serde_json::from_str(&blocks)?;
+                } else if !is_update
+                    && let Some(blocks) =
+                        approvals::blocks(&db.lock().expect("db lock"), id, &text)?
+                {
+                    body["blocks"] = blocks;
+                }
+                slack_format::apply(&mut body, &text, text_format.as_deref());
+                let result = client
+                    .post(format!("{endpoint}/{method}"))
+                    .bearer_auth(&token)
+                    .json(&body)
+                    .send()
+                    .await;
+                let (state, receipt, reason, status) = match result {
+                    Ok(r) => {
+                        let status = Some(r.status().as_u16());
+                        if r.status().is_success() {
+                            match r.json::<Value>().await {
+                                Ok(v) if v["ok"] == true && v["ts"].is_string() => (
+                                    "sent",
+                                    v["ts"].as_str().map(str::to_owned),
+                                    "accepted",
+                                    status,
+                                ),
+                                Ok(v) if v["ok"] == false => {
+                                    ("failed", None, diagnostics::slack_code(&v), status)
+                                }
+                                Ok(_) => ("unknown", None, "missing_receipt", status),
+                                Err(e) => ("unknown", None, diagnostics::http_class(&e), status),
+                            }
+                        } else if status == Some(429) {
+                            ("failed", None, "ratelimited", status)
+                        } else {
+                            ("unknown", None, "http_rejected", status)
+                        }
+                    }
+                    Err(e) => ("unknown", None, diagnostics::http_class(&e), None),
+                };
+                (method, state, receipt, reason, status)
             };
             if state != "sent" {
                 eprintln!(
