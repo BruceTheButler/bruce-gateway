@@ -375,13 +375,16 @@ mod tests {
         use tokio::io::AsyncWriteExt;
         crate::diagnostics::VOICE_CALL
             .scope(42, async {
+                let error = write_codex(Some(Instant::now() + Duration::from_millis(50)), async {
+                    input.write_all(&vec![0; 1024 * 1024]).await?;
+                    Ok(())
+                })
+                .await
+                .unwrap_err();
                 assert!(
-                    write_codex(Some(Instant::now() + Duration::from_millis(50)), async {
-                        input.write_all(&vec![0; 1024 * 1024]).await?;
-                        Ok(())
-                    })
-                    .await
-                    .is_err()
+                    error
+                        .downcast_ref::<tokio::time::error::Elapsed>()
+                        .is_some()
                 );
             })
             .await;

@@ -118,6 +118,26 @@ async fn control_message(socket: &mut WebSocket) -> Option<Message> {
     }
 }
 
+async fn reply(socket: &mut WebSocket, message: Value) -> bool {
+    match tokio::time::timeout(
+        Duration::from_secs(2),
+        socket.send(Message::Text(message.to_string().into())),
+    )
+    .await
+    {
+        Ok(Ok(())) => true,
+        outcome => {
+            let reason = if outcome.is_err() {
+                "socket_write_timeout"
+            } else {
+                "socket_write_failed"
+            };
+            crate::diagnostics::event("voice", "reply", reason);
+            false
+        }
+    }
+}
+
 pub async fn bridge(
     mut socket: WebSocket,
     directory: PathBuf,
@@ -131,7 +151,7 @@ pub async fn bridge(
             ACTIVE.inc();
             let started = Instant::now();
             let result = tokio::time::timeout(expires, async {
-        let (mut worker, answer) = match tokio::time::timeout(START_TIMEOUT, async {
+                let (mut worker, answer) = match tokio::time::timeout(START_TIMEOUT, async {
             let Some(Message::Text(text)) = control_message(&mut socket).await else {
                 return Err("missing_start");
             };
@@ -177,46 +197,38 @@ pub async fn bridge(
                 STARTS.with_label_values(&["failure"]).inc();
                 START_TIME.observe(started.elapsed().as_secs_f64());
                 crate::diagnostics::event("voice", "start", reason);
-                let _ = socket
-                    .send(Message::Text(json!({"error":reason}).to_string().into()))
-                    .await;
+                reply(&mut socket, json!({"error":reason})).await;
                 return;
             }
         };
-        STARTS.with_label_values(&["success"]).inc();
-        START_TIME.observe(started.elapsed().as_secs_f64());
-        if socket
-            .send(Message::Text(answer.to_string().into()))
-            .await
-            .is_err()
-        {
-            crate::diagnostics::event("voice", "reply", "socket_write_failed");
-            return;
-        }
-        loop {
-            tokio::select! {
-                frame = socket.recv() => match frame {
-                    Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
-                    None | Some(Ok(Message::Close(_))) => break,
-                    _ => {
-                        crate::diagnostics::event("voice", "control", "unexpected_frame");
-                        break;
-                    }
-                },
-                event = read_message(&mut worker) => {
-                    let message = event.unwrap_or_else(|_| {
-                        crate::diagnostics::event("voice", "control", "worker_read_failed");
-                        json!({"event":"closed","error":"worker_read_failed"})
-                    });
-                    if socket.send(Message::Text(message.to_string().into())).await.is_err() {
-                        crate::diagnostics::event("voice", "reply", "socket_write_failed");
-                    }
-                    break;
+                STARTS.with_label_values(&["success"]).inc();
+                START_TIME.observe(started.elapsed().as_secs_f64());
+                if !reply(&mut socket, answer).await {
+                    return;
                 }
-            }
-        }
-    })
-    .await;
+                loop {
+                    tokio::select! {
+                        frame = socket.recv() => match frame {
+                            Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
+                            None | Some(Ok(Message::Close(_))) => break,
+                            _ => {
+                                crate::diagnostics::event("voice", "control", "unexpected_frame");
+                                break;
+                            }
+                        },
+                        event = read_message(&mut worker) => {
+                            let message = event.unwrap_or_else(|_| {
+                                crate::diagnostics::event("voice", "control", "worker_read_failed");
+                                json!({"event":"closed","error":"worker_read_failed"})
+                            });
+                            drop(worker);
+                            reply(&mut socket, message).await;
+                            break;
+                        }
+                    }
+                }
+            })
+            .await;
             if result.is_err() {
                 crate::diagnostics::event("voice", "control", "access_expired");
             }
