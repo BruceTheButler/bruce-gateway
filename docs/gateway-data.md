@@ -131,3 +131,17 @@ HTTPS Git remotes can use an OAuth credential service whose endpoint is the
 remote's HTTPS origin. Git uses the sole eligible account or the agent's default
 and refreshes its grant before starting the operation. Service account grants
 apply to both Git and any MCP connector bound to the same service.
+
+For HTTPS Git, set `credential_service` on the repository registration. The
+registered remote supplies the destination. Git uses the agent's default
+account or its sole eligible account. OAuth and bearer credentials use a Bearer
+header by default. Set `token_username` if the server expects a token as the
+Basic password. Username/password credentials use Basic. A custom header
+credential uses the registration's `credential_header`. Cookie credentials
+use a temporary cookie jar scoped to the remote host, with cookie paths and
+expiry preserved.
+
+Direct HTTP calls use bearer authentication for OAuth or stored bearer
+credentials, basic authentication for username/password credentials, or the
+configured header for custom header credentials. Cookie sessions retain their
+existing per-request cookie matching and renewal.

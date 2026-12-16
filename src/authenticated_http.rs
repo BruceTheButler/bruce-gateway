@@ -2,10 +2,7 @@ mod websocket;
 
 use crate::auth::AccountSecret;
 use cookie_store::CookieStore;
-use reqwest::{
-    Client, Method, Url,
-    header::{HeaderName, HeaderValue},
-};
+use reqwest::{Client, Method, Url, header::HeaderValue};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, sync::OnceLock, time::Duration};
@@ -38,6 +35,7 @@ struct Route {
 enum Authentication {
     Header { name: String },
     Bearer,
+    Basic,
     Cookies { check: Option<SessionCheck> },
 }
 
@@ -146,11 +144,7 @@ fn parse(value: Value) -> Result<Connections, &'static str> {
             }
         }
         match &connection.authentication {
-            Authentication::Header { name }
-                if HeaderName::from_bytes(name.as_bytes()).is_err()
-                    || !(name.eq_ignore_ascii_case("authorization")
-                        || name.to_ascii_lowercase().starts_with("x-")) =>
-            {
+            Authentication::Header { name } if crate::auth::request_header_name(name).is_err() => {
                 return Err("use Authorization or an X- header for header authentication");
             }
             Authentication::Cookies { check: Some(check) }
@@ -189,7 +183,8 @@ pub fn schema(_: &[String]) -> Value {
                     "type":"object","required":["path","pointer","equals","renew_path"],"additionalProperties":false,
                     "properties":{"path":{"type":"string"},"pointer":{"type":"string"},"equals":{},"renew_path":{"type":"string"}}
                 }},"additionalProperties":false},
-                {"type":"object","required":["kind"],"properties":{"kind":{"const":"bearer"}},"additionalProperties":false}
+                {"type":"object","required":["kind"],"properties":{"kind":{"const":"bearer"}},"additionalProperties":false},
+                {"type":"object","required":["kind"],"properties":{"kind":{"const":"basic"}},"additionalProperties":false}
             ]}
         }
     }})
@@ -226,10 +221,19 @@ fn account_for_agent<'a>(
     let service = services.get(&connection.credential_service);
     let reason = match service {
         None => Some("credential_service_missing"),
-        Some(service) if service.endpoint != connection.origin => {
+        Some(service)
+            if service.endpoint != connection.origin
+                && !(service.kind == crate::credential_services::Kind::OAuth
+                    && service.endpoint.is_empty()) =>
+        {
             Some("credential_service_endpoint_mismatch")
         }
-        Some(service) if service.kind.name() != account_kind(connection) => {
+        Some(service)
+            if service.kind.name() != account_kind(connection)
+                && !(service.kind == crate::credential_services::Kind::OAuth
+                    && matches!(connection.authentication, Authentication::Bearer)
+                    && connection.websocket.is_none()) =>
+        {
             Some("credential_service_kind_mismatch")
         }
         Some(_) => None,
@@ -241,7 +245,7 @@ fn account_for_agent<'a>(
     let installed = crate::auth::account_secret(
         db,
         &connection.credential_service,
-        &connection.origin,
+        &service.expect("validated credential service").endpoint,
         agent,
         account,
     )
@@ -254,6 +258,7 @@ fn account_kind(connection: &Connection) -> &'static str {
     match connection.authentication {
         Authentication::Header { .. } => "header",
         Authentication::Bearer => "bearer",
+        Authentication::Basic => "password",
         Authentication::Cookies { .. } => "cookies",
     }
 }
@@ -406,18 +411,27 @@ async fn execute(
         request = request.json(&body);
     }
     match &connection.authentication {
-        Authentication::Bearer => {
-            send(request.bearer_auth(managed_bearer()?), "request", None).await
-        }
-        Authentication::Header { name } => {
-            let AccountSecret::Header { value: key } = credential()? else {
-                return Err(("credential", "invalid_header_credential"));
+        Authentication::Bearer | Authentication::Basic | Authentication::Header { .. } => {
+            let service = {
+                let db = db.lock().expect("db lock");
+                if configured_connections(&db)?.get(&name) != Some(connection)
+                    || account_for_agent(&db, connection, agent)? != Some(account)
+                {
+                    return Err(("authorize", "connection_configuration_changed"));
+                }
+                crate::credential_services::lookup(&db, &crate::agents::id(), provider)
+                    .map_err(|_| ("credential", "service_settings_lookup_failed"))?
+                    .ok_or(("credential", "credential_service_missing"))?
             };
-            let mut value = HeaderValue::from_str(key.trim())
-                .ok()
-                .filter(|v| !v.is_empty())
-                .ok_or(("credential", "invalid_header_credential"))?;
-            value.set_sensitive(true);
+            let secret = crate::auth::request_secret(db, provider, &service, agent, account)
+                .await
+                .map_err(|reason| ("credential", reason))?;
+            let name = match &connection.authentication {
+                Authentication::Header { name } => Some(name.as_str()),
+                _ => None,
+            };
+            let (name, value) = crate::auth::request_header(secret, name, None)
+                .map_err(|reason| ("credential", reason))?;
             send(request.header(name, value), "request", None).await
         }
         Authentication::Cookies { check } => {
@@ -495,15 +509,7 @@ fn client() -> Result<&'static Client, Failure> {
 }
 
 fn load_cookies(seed: &str, origin: &Url) -> Result<CookieStore, Failure> {
-    let invalid = ("credential", "invalid_cookie_store");
-    if let Ok(cookies) = serde_json::from_str::<Vec<String>>(seed) {
-        let mut jar = CookieStore::default();
-        for cookie in cookies {
-            jar.parse(&cookie, origin).map_err(|_| invalid)?;
-        }
-        return Ok(jar);
-    }
-    cookie_store::serde::json::load(seed.as_bytes()).map_err(|_| invalid)
+    crate::auth::cookie_store(seed, origin).map_err(|reason| ("credential", reason))
 }
 
 fn serialize_cookies(jar: &CookieStore) -> Result<String, Failure> {

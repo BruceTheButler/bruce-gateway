@@ -229,6 +229,25 @@ pub async fn redeem(
 
 static REFRESH: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+pub fn eligible_accounts(
+    db: &rusqlite::Connection,
+    service: &str,
+    endpoint: &str,
+    agent: &str,
+    profile: &Profile,
+) -> rusqlite::Result<Vec<(String, bool)>> {
+    let mut matching = Vec::new();
+    for (account, default) in auth::eligible_accounts(db, service, endpoint, agent)? {
+        if matches!(
+            auth::account_secret(db, service, endpoint, agent, &account)?,
+            Some(AccountSecret::OAuth(grant)) if &grant.profile == profile
+        ) {
+            matching.push((account, default));
+        }
+    }
+    Ok(matching)
+}
+
 pub async fn access_token(
     db: &crate::Db,
     client: &Client,
@@ -391,17 +410,42 @@ mod tests {
                     agents: vec![crate::agents::id()], defaults: vec![crate::agents::id()],
                 }, Some(&secret)).unwrap();
             }
+            {
+                let mut db = db.lock().unwrap();
+                let agent = crate::agents::id();
+                save_account(&mut db, "reports", endpoint, &AccountAccess {
+                    account: "legacy".into(), label: None, all_agents: false,
+                    agents: vec![agent.clone()], defaults: vec![agent.clone()],
+                }, Some(&AccountSecret::Bearer { token: "old".into() })).unwrap();
+                assert_eq!(
+                    eligible_accounts(&db, "reports", endpoint, &agent, &profile).unwrap(),
+                    [("fixture".into(), false)]
+                );
+            }
             for _ in 0..2 {
                 assert_eq!(access_token(&db, &client, "reports", endpoint, &profile, "fixture").await.unwrap(), "second");
             }
             let db = db.lock().unwrap();
             let accounts = account_access(&db, "reports", endpoint).unwrap();
-            assert_eq!(accounts[0].defaults, [crate::agents::id()]);
+            assert_eq!(accounts[1].defaults, [crate::agents::id()]);
             let Some(AccountSecret::OAuth(grant)) = auth::account_secret(&db, "reports", endpoint,
                 &crate::agents::id(), "fixture").unwrap() else { panic!("missing grant") };
             assert_eq!(grant.refresh_token.as_deref(), Some("keep"));
             task.abort();
         });
+    }
+
+    #[test]
+    fn consent_omits_scope_for_apps_with_provider_defined_permissions() {
+        let profile: Profile = serde_json::from_value(serde_json::json!({
+            "authorization_url":"https://login.example/authorize",
+            "token_url":"https://login.example/token",
+            "client_id":"fixture", "scopes":[]
+        }))
+        .unwrap();
+        assert_eq!(profile.validate(), Ok(()));
+        let url = profile.consent_url("https://settings.example/callback", "state", "challenge");
+        assert!(!url.query_pairs().any(|(key, _)| key == "scope"));
     }
 
     fn url_pairs(body: &[u8]) -> BTreeMap<String, String> {

@@ -19,6 +19,97 @@ pub enum AccountSecret {
     OAuth(crate::oauth::Grant),
 }
 
+/// Resolve the grant into the credential used on the wire.
+pub async fn request_secret(
+    db: &crate::Db,
+    service_name: &str,
+    service: &crate::credential_services::Service,
+    agent: &str,
+    account: &str,
+) -> Result<AccountSecret, &'static str> {
+    if let Some(profile) = &service.oauth {
+        let client = crate::oauth::client().map_err(|_| "oauth_client_setup_failed")?;
+        return crate::oauth::access_token(
+            db,
+            &client,
+            service_name,
+            &service.endpoint,
+            profile,
+            account,
+        )
+        .await
+        .map(|token| AccountSecret::Bearer { token });
+    }
+    account_secret(
+        &db.lock().expect("db lock"),
+        service_name,
+        &service.endpoint,
+        agent,
+        account,
+    )
+    .map_err(|_| "credential_lookup_failed")?
+    .ok_or("credential_unavailable")
+}
+
+/// Translate a credential into a standard HTTP authorization header or an
+/// explicitly configured header. Cookie sessions are handled by the transport.
+pub fn request_header(
+    secret: AccountSecret,
+    name: Option<&str>,
+    token_username: Option<&str>,
+) -> Result<(reqwest::header::HeaderName, reqwest::header::HeaderValue), &'static str> {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    use reqwest::header::{AUTHORIZATION, HeaderValue};
+    let (name, value) = match (secret, name, token_username) {
+        (AccountSecret::Bearer { token }, None, None) => (AUTHORIZATION, format!("Bearer {token}")),
+        (AccountSecret::Bearer { token }, None, Some(username)) => (
+            AUTHORIZATION,
+            format!("Basic {}", STANDARD.encode(format!("{username}:{token}"))),
+        ),
+        (AccountSecret::Password { username, password }, None, None) => (
+            AUTHORIZATION,
+            format!(
+                "Basic {}",
+                STANDARD.encode(format!("{username}:{password}"))
+            ),
+        ),
+        (AccountSecret::Header { value }, Some(name), None) => {
+            (request_header_name(name)?, value.trim().to_owned())
+        }
+        _ => return Err("credential_header_mismatch"),
+    };
+    let mut value = HeaderValue::from_str(&value).map_err(|_| "invalid_credential_header")?;
+    if value.is_empty() {
+        return Err("invalid_credential_header");
+    }
+    value.set_sensitive(true);
+    Ok((name, value))
+}
+
+pub fn cookie_store(
+    seed: &str,
+    origin: &reqwest::Url,
+) -> Result<cookie_store::CookieStore, &'static str> {
+    let invalid = "invalid_cookie_store";
+    if let Ok(cookies) = serde_json::from_str::<Vec<String>>(seed) {
+        let mut jar = cookie_store::CookieStore::default();
+        for cookie in cookies {
+            jar.parse(&cookie, origin).map_err(|_| invalid)?;
+        }
+        return Ok(jar);
+    }
+    cookie_store::serde::json::load(seed.as_bytes()).map_err(|_| invalid)
+}
+
+pub fn request_header_name(name: &str) -> Result<reqwest::header::HeaderName, &'static str> {
+    let name = reqwest::header::HeaderName::from_bytes(name.as_bytes())
+        .map_err(|_| "invalid_credential_header_name")?;
+    if name != reqwest::header::AUTHORIZATION && !name.as_str().starts_with("x-") {
+        return Err("invalid_credential_header_name");
+    }
+    Ok(name)
+}
+
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AccountAccess {
@@ -216,6 +307,39 @@ pub fn oauth_client_secret(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn request_headers_support_token_password_and_custom_header_credentials() {
+        let bearer = || AccountSecret::Bearer {
+            token: "fixture".into(),
+        };
+        let (_, header) = request_header(bearer(), None, None).unwrap();
+        assert_eq!(header, "Bearer fixture");
+        assert!(header.is_sensitive());
+        let (_, header) = request_header(bearer(), None, Some("user")).unwrap();
+        assert_eq!(header, "Basic dXNlcjpmaXh0dXJl");
+        let (_, header) = request_header(
+            AccountSecret::Password {
+                username: "user".into(),
+                password: "fixture".into(),
+            },
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(header, "Basic dXNlcjpmaXh0dXJl");
+        let (name, header) = request_header(
+            AccountSecret::Header {
+                value: "key".into(),
+            },
+            Some("X-Api-Key"),
+            None,
+        )
+        .unwrap();
+        assert_eq!(name, "x-api-key");
+        assert_eq!(header, "key");
+        assert!(request_header_name("Host").is_err());
+    }
 
     #[test]
     fn grants_and_defaults_follow_the_agent_and_endpoint() {

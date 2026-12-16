@@ -17,6 +17,11 @@ the answer.
 Implement clear instructions directly. Add settings, special cases, approval
 steps, or other requirements only when a concrete need justifies them.
 
+For example, requiring every OAuth profile to request at least one scope
+rejected valid applications whose permissions are set by their provider.
+Accept an empty list and omit the optional parameter. Add validation when a
+protocol or a concrete application constraint requires it.
+
 ## Keep identity and runtime permissions with the agent
 
 The agent is the execution identity. Resolve tools, sandbox access,

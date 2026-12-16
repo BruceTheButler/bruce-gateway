@@ -1100,17 +1100,13 @@ struct StdioSession {
 impl Connection {
     async fn initialize(server: &Server, db: &crate::Db, account: Option<&str>) -> Option<Self> {
         let transport = if let Some(url) = &server.remote_url {
-            let token = if let Some(service) = &server.service
-                && let Some(profile) = &service.oauth
-            {
-                let client = crate::oauth::client().ok()?;
-                Some(
-                    crate::oauth::access_token(
+            let secret = match &server.service {
+                Some(service) if service.oauth.is_some() => Some(
+                    crate::auth::request_secret(
                         db,
-                        &client,
                         server.account_owner(),
-                        &service.endpoint,
-                        profile,
+                        service,
+                        &crate::agents::id(),
                         account?,
                     )
                     .await
@@ -1118,12 +1114,12 @@ impl Connection {
                         crate::diagnostics::event(&server.name, "oauth_access_token", reason)
                     })
                     .ok()?,
-                )
-            } else {
-                match server.credential(db, account).ok()? {
-                    Some(crate::auth::AccountSecret::Bearer { token }) => Some(token),
-                    _ => None,
-                }
+                ),
+                _ => server.credential(db, account).ok()?,
+            };
+            let token = match secret {
+                Some(crate::auth::AccountSecret::Bearer { token }) => Some(token),
+                _ => None,
             };
             Transport::Http(Box::new(
                 http::Session::new(url.clone(), token)

@@ -1,5 +1,4 @@
 //! Transfer Git bundles between offline checkouts and trusted remote operations.
-use base64::{Engine as _, engine::general_purpose::STANDARD};
 use std::{fs, io, process::Stdio, time::Duration};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
@@ -17,6 +16,12 @@ use std::collections::BTreeMap;
 pub struct Registration {
     pub remote: String,
     pub branch: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential_service: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential_header: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_username: Option<String>,
     #[serde(default = "require_approval")]
     pub require_push_approval: bool,
 }
@@ -42,6 +47,9 @@ pub fn schema(_: &[String]) -> Value {
     json!({"type":"object","additionalProperties":{
         "type":"object","required":["remote","branch"],"additionalProperties":false,
         "properties":{"remote":{"type":"string"},"branch":{"type":"string"},
+        "credential_service":{"type":"string","description":"Named credential service for the registered HTTPS remote"},
+        "credential_header":{"type":"string","description":"Header name for a header credential"},
+        "token_username":{"type":"string","description":"Basic authentication username for token-based Git servers"},
         "require_push_approval":{"type":"boolean","default":true}}
     }})
 }
@@ -104,6 +112,29 @@ pub fn encode(value: Value, _: &[String]) -> std::result::Result<String, &'stati
             return Err(
                 "provide a lowercase repository name, a valid branch, and a Git, HTTPS or SSH URL without credentials or an absolute local repository path",
             );
+        }
+    }
+    if repos.values().any(|entry| {
+        entry.credential_service.as_ref().is_some_and(|name| {
+            !crate::credential_services::valid_name(name) || https_origin(&entry.remote).is_none()
+        })
+    }) {
+        return Err("Git credential services require a valid service name and HTTPS remote");
+    }
+    for entry in repos.values() {
+        if entry.credential_header.is_some() && entry.token_username.is_some()
+            || entry.credential_service.is_none()
+                && (entry.credential_header.is_some() || entry.token_username.is_some())
+            || entry
+                .credential_header
+                .as_deref()
+                .is_some_and(|name| crate::auth::request_header_name(name).is_err())
+            || entry
+                .token_username
+                .as_deref()
+                .is_some_and(|value| !crate::oauth::credential(value) || value.contains(':'))
+        {
+            return Err("invalid Git credential header or token username");
         }
     }
     serde_json::to_string(&repos).map_err(|_| "could not encode Git repositories")
@@ -333,26 +364,27 @@ fn https_origin(remote: &str) -> Option<String> {
         .then(|| url.origin().ascii_serialization())
 }
 
-async fn git_oauth(
+async fn git_credential(
     db: &crate::Db,
+    name: &str,
     origin: &str,
-) -> std::result::Result<Option<String>, &'static str> {
+) -> std::result::Result<crate::auth::AccountSecret, &'static str> {
     let agent = crate::agents::id();
-    let (name, service, account) = {
+    let (service, account) = {
         let conn = db.lock().expect("db lock");
-        let services = crate::credential_services::runtime_services(&conn, &agent)
-            .map_err(|_| "credential_service_lookup_failed")?;
-        let mut matches = services.into_iter().filter(|(_, service)| {
-            service.oauth.is_some() && service.endpoint.trim_end_matches('/') == origin
-        });
-        let Some((name, service)) = matches.next() else {
-            return Ok(None);
-        };
-        if matches.next().is_some() {
-            return Err("ambiguous_git_credential_service");
+        let service = crate::credential_services::lookup(&conn, &agent, name)
+            .map_err(|_| "credential_service_lookup_failed")?
+            .ok_or("git_credential_service_unavailable")?;
+        if !service.endpoint.is_empty() && service.endpoint.trim_end_matches('/') != origin {
+            return Err("git_credential_endpoint_mismatch");
         }
-        let accounts = crate::auth::eligible_accounts(&conn, &name, &service.endpoint, &agent)
-            .map_err(|_| "git_account_lookup_failed")?;
+        let accounts = match &service.oauth {
+            Some(profile) => {
+                crate::oauth::eligible_accounts(&conn, name, &service.endpoint, &agent, profile)
+            }
+            None => crate::auth::eligible_accounts(&conn, name, &service.endpoint, &agent),
+        }
+        .map_err(|_| "git_account_lookup_failed")?;
         let account = accounts
             .iter()
             .find(|(_, default)| *default)
@@ -363,19 +395,40 @@ async fn git_oauth(
             .ok_or("git_oauth_account_selection_required")?
             .0
             .clone();
-        (name, service, account)
+        (service, account)
     };
-    let client = crate::oauth::client().map_err(|_| "oauth_client_setup_failed")?;
-    crate::oauth::access_token(
-        db,
-        &client,
-        &name,
-        &service.endpoint,
-        service.oauth.as_ref().expect("OAuth service"),
-        &account,
-    )
-    .await
-    .map(Some)
+    crate::auth::request_secret(db, name, &service, &agent, &account).await
+}
+
+fn git_cookie_file(seed: &str, origin: &str) -> std::result::Result<String, &'static str> {
+    let url = reqwest::Url::parse(origin).map_err(|_| "invalid_git_cookie_origin")?;
+    let host = url.host_str().ok_or("invalid_git_cookie_origin")?;
+    let mut file = String::from("# Netscape HTTP Cookie File\n");
+    for cookie in crate::auth::cookie_store(seed, &url)?.iter_unexpired() {
+        if !cookie.domain.matches(&url) {
+            continue;
+        }
+        let path: &str = cookie.path.as_ref();
+        if [path, cookie.name(), cookie.value()]
+            .iter()
+            .any(|field| field.contains(['\t', '\r', '\n']))
+        {
+            return Err("invalid_git_cookie");
+        }
+        let expires = match cookie.expires {
+            cookie_store::CookieExpiration::AtUtc(time) => time.unix_timestamp(),
+            cookie_store::CookieExpiration::SessionEnd => 0,
+        };
+        use std::fmt::Write as _;
+        writeln!(
+            file,
+            "{host}\tFALSE\t{path}\tTRUE\t{expires}\t{}\t{}",
+            cookie.name(),
+            cookie.value()
+        )
+        .expect("write to string");
+    }
+    Ok(file)
 }
 
 async fn remote(
@@ -396,22 +449,42 @@ async fn remote(
         commit,
         base,
     ]);
-    if let Some(origin) = https_origin(&repo.registration.remote)
-        && let Some(token) = git_oauth(db, &origin).await.inspect_err(|reason| {
-            crate::diagnostics::event("git", action, reason);
-        })?
-    {
-        let credentials = STANDARD.encode(format!("x-access-token:{token}"));
-        cmd.env("GIT_CONFIG_COUNT", "3")
-            .env("GIT_CONFIG_KEY_0", format!("http.{origin}/.extraHeader"))
-            .env("GIT_CONFIG_VALUE_0", "")
-            .env("GIT_CONFIG_KEY_1", format!("http.{origin}/.extraHeader"))
-            .env(
-                "GIT_CONFIG_VALUE_1",
-                format!("Authorization: Basic {credentials}"),
-            )
-            .env("GIT_CONFIG_KEY_2", "http.followRedirects")
-            .env("GIT_CONFIG_VALUE_2", "false");
+    if let Some(service) = &repo.registration.credential_service {
+        let origin =
+            https_origin(&repo.registration.remote).ok_or("git_credentials_require_https")?;
+        let credential = git_credential(db, service, &origin).await;
+        let prepare = || -> std::result::Result<(), &'static str> {
+            match credential? {
+                crate::auth::AccountSecret::Cookies { value }
+                    if repo.registration.credential_header.is_none()
+                        && repo.registration.token_username.is_none() =>
+                {
+                    cmd.env("BRUCE_GIT_COOKIES", git_cookie_file(&value, &origin)?)
+                        .env("GIT_CONFIG_COUNT", "1")
+                        .env("GIT_CONFIG_KEY_0", "http.followRedirects")
+                        .env("GIT_CONFIG_VALUE_0", "false");
+                }
+                secret => {
+                    let (name, value) = crate::auth::request_header(
+                        secret,
+                        repo.registration.credential_header.as_deref(),
+                        repo.registration.token_username.as_deref(),
+                    )?;
+                    let value = value
+                        .to_str()
+                        .map_err(|_| "invalid_git_credential_header")?;
+                    cmd.env("GIT_CONFIG_COUNT", "3")
+                        .env("GIT_CONFIG_KEY_0", format!("http.{origin}/.extraHeader"))
+                        .env("GIT_CONFIG_VALUE_0", "")
+                        .env("GIT_CONFIG_KEY_1", format!("http.{origin}/.extraHeader"))
+                        .env("GIT_CONFIG_VALUE_1", format!("{name}: {value}"))
+                        .env("GIT_CONFIG_KEY_2", "http.followRedirects")
+                        .env("GIT_CONFIG_VALUE_2", "false");
+                }
+            }
+            Ok(())
+        };
+        prepare().inspect_err(|reason| crate::diagnostics::event("git", action, reason))?;
     }
     execute(cmd, action, input).await
 }
@@ -477,6 +550,23 @@ mod tests {
         );
         assert!(https_origin("ssh://git@git.example/owner/repo.git").is_none());
         assert!(https_origin("https://git.example@other.example/owner/repo.git").is_none());
+    }
+
+    #[test]
+    fn git_cookie_file_preserves_paths_and_limits_cookies_to_remote_host() {
+        let file = git_cookie_file(
+            r#"["session=fixture; Domain=example.net; Path=/group; Secure"]"#,
+            "https://git.example.net",
+        )
+        .unwrap();
+        assert!(file.contains("git.example.net\tFALSE\t/group\tTRUE\t0\tsession\tfixture"));
+        assert!(
+            git_cookie_file(
+                r#"["session=fixture; Domain=other.net; Path=/"]"#,
+                "https://git.example.net",
+            )
+            .is_err()
+        );
     }
 
     #[test]
