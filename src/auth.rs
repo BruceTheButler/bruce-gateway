@@ -19,6 +19,40 @@ pub enum AccountSecret {
     OAuth(crate::oauth::Grant),
 }
 
+impl AccountSecret {
+    pub fn matches_kind(&self, kind: &crate::credential_services::Kind) -> bool {
+        use crate::credential_services::Kind;
+        matches!(
+            (kind, self),
+            (Kind::Bearer, Self::Bearer { .. })
+                | (Kind::Password, Self::Password { .. })
+                | (Kind::Header, Self::Header { .. })
+                | (Kind::Cookies, Self::Cookies { .. })
+                | (Kind::OAuth, Self::OAuth(_))
+        )
+    }
+}
+
+pub fn service_accounts(
+    db: &rusqlite::Connection,
+    name: &str,
+    service: &crate::credential_services::Service,
+    agent: &str,
+) -> rusqlite::Result<Vec<(String, bool)>> {
+    if let Some(profile) = &service.oauth {
+        return crate::oauth::eligible_accounts(db, name, "", agent, profile);
+    }
+    let mut compatible = Vec::new();
+    for (account, is_default) in eligible_accounts(db, name, "", agent)? {
+        if account_secret(db, name, "", agent, &account)?
+            .is_some_and(|secret| secret.matches_kind(&service.kind))
+        {
+            compatible.push((account, is_default));
+        }
+    }
+    Ok(compatible)
+}
+
 /// Resolve the grant into the credential used on the wire.
 pub async fn request_secret(
     db: &crate::Db,
@@ -33,7 +67,7 @@ pub async fn request_secret(
             .await
             .map(|token| AccountSecret::Bearer { token });
     }
-    account_secret(
+    let secret = account_secret(
         &db.lock().expect("db lock"),
         service_name,
         "",
@@ -41,7 +75,11 @@ pub async fn request_secret(
         account,
     )
     .map_err(|_| "credential_lookup_failed")?
-    .ok_or("credential_unavailable")
+    .ok_or("credential_unavailable")?;
+    if !secret.matches_kind(&service.kind) {
+        return Err("credential_service_kind_mismatch");
+    }
+    Ok(secret)
 }
 
 /// Translate a credential into a standard HTTP authorization header or an
@@ -332,6 +370,43 @@ mod tests {
         assert_eq!(name, "x-api-key");
         assert_eq!(header, "key");
         assert!(request_header_name("Host").is_err());
+    }
+
+    #[tokio::test]
+    async fn stale_default_is_excluded_and_cannot_be_resolved_with_the_wrong_scheme() {
+        let mut db = rusqlite::Connection::open_in_memory().unwrap();
+        crate::init(&db).unwrap();
+        let mut access = AccountAccess {
+            account: "old".into(),
+            label: None,
+            all_agents: true,
+            agents: vec![],
+            defaults: vec!["primary".into()],
+        };
+        let password = AccountSecret::Password {
+            username: "fixture".into(),
+            password: "fixture".into(),
+        };
+        save_account(&mut db, "fixture", "", &access, Some(&password)).unwrap();
+        access.account = "current".into();
+        access.defaults.clear();
+        let bearer = AccountSecret::Bearer {
+            token: "fixture".into(),
+        };
+        save_account(&mut db, "fixture", "", &access, Some(&bearer)).unwrap();
+        let service = crate::credential_services::Service {
+            kind: crate::credential_services::Kind::Bearer,
+            oauth: None,
+        };
+        assert_eq!(
+            service_accounts(&db, "fixture", &service, "primary").unwrap(),
+            vec![("current".into(), false)]
+        );
+        let db = crate::Db::new(std::sync::Mutex::new(db));
+        assert!(matches!(
+            request_secret(&db, "fixture", &service, "primary", "old").await,
+            Err("credential_service_kind_mismatch")
+        ));
     }
 
     #[test]

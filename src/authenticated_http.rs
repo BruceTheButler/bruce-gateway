@@ -253,14 +253,7 @@ fn account_for_agent<'a>(
     let Some(secret) = secret else {
         return Ok(None);
     };
-    if !matches!(
-        (&service.kind, secret),
-        (Kind::Bearer, AccountSecret::Bearer { .. })
-            | (Kind::Password, AccountSecret::Password { .. })
-            | (Kind::Header, AccountSecret::Header { .. })
-            | (Kind::Cookies, AccountSecret::Cookies { .. })
-            | (Kind::OAuth, AccountSecret::OAuth(_))
-    ) {
+    if !secret.matches_kind(&service.kind) {
         crate::diagnostics::event(
             "authenticated_http",
             "credential_binding",

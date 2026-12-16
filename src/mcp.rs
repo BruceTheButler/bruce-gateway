@@ -511,11 +511,11 @@ async fn catalog_in(db: &crate::Db, connector_dir: &str) -> Vec<Server> {
             }
             server.service = Some(service.clone());
         }
-        if let Some((endpoint, _)) = server.managed_target() {
-            let accounts = crate::auth::eligible_accounts(
+        if let Some(service) = &server.service {
+            let accounts = crate::auth::service_accounts(
                 &db.lock().expect("db lock"),
                 server.account_owner(),
-                &endpoint,
+                service,
                 &crate::agents::id(),
             );
             match accounts {
@@ -879,11 +879,11 @@ impl Server {
         if !args.is_object() || args.to_string().len() > 256 * 1024 {
             return fail("invalid_arguments", "Invalid or oversized MCP arguments.");
         }
-        if let Some((endpoint, _)) = self.managed_target() {
-            let current = crate::auth::eligible_accounts(
+        if let Some(service) = &self.service {
+            let current = crate::auth::service_accounts(
                 &db.lock().expect("db lock"),
                 self.account_owner(),
-                &endpoint,
+                service,
                 &crate::agents::id(),
             );
             if !matches!(current, Ok(accounts) if accounts == self.accounts) {

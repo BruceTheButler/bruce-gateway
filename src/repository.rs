@@ -378,11 +378,8 @@ async fn git_credential(
         let service = crate::credential_services::lookup(&conn, &agent, name)
             .map_err(|_| "credential_service_lookup_failed")?
             .ok_or("git_credential_service_unavailable")?;
-        let accounts = match &service.oauth {
-            Some(profile) => crate::oauth::eligible_accounts(&conn, name, "", &agent, profile),
-            None => crate::auth::eligible_accounts(&conn, name, "", &agent),
-        }
-        .map_err(|_| "git_account_lookup_failed")?;
+        let accounts = crate::auth::service_accounts(&conn, name, &service, &agent)
+            .map_err(|_| "git_account_lookup_failed")?;
         let account = accounts
             .iter()
             .find(|(_, default)| *default)
