@@ -96,11 +96,14 @@ with tempfile.TemporaryDirectory() as tmp:
                     conn.execute("INSERT INTO automation_jobs"
                                  "(agent_id,definition,channel,thread,enabled,next_due) "
                                  "VALUES ('bruce','invalid definition','D1','1.0',1,0)")
+                    conn.execute("INSERT INTO outbox(agent_id,channel,thread,text,slack_post_params) "
+                                 "VALUES ('bruce','D1','1.0','invalid stored post','[]')")
                 deadline = time.monotonic() + 5
                 while True:
                     with opener.open(base + "/metrics", timeout=2) as response:
                         metrics = response.read().decode()
-                    if 'bruce_gateway_automation_dispatch_total{outcome="failure"} 1' in metrics:
+                    if ('bruce_gateway_automation_dispatch_total{outcome="failure"} 1' in metrics
+                            and 'bruce_gateway_outbox_messages{state="failed"} 1' in metrics):
                         break
                     assert time.monotonic() < deadline, metrics
                     time.sleep(.05)

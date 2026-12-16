@@ -418,7 +418,20 @@ async fn worker(
         {
             let mut body = json!({"channel":channel,"thread_ts":thread,"text":text,"mrkdwn":false,"unfurl_links":false,"unfurl_media":false});
             if let Some(slack_post_params) = slack_post_params {
-                body = serde_json::from_str(&slack_post_params)?;
+                let Ok(Value::Object(params)) = serde_json::from_str(&slack_post_params) else {
+                    diagnostics::detail(
+                        "outbox",
+                        "decode_post",
+                        "invalid_slack_post_params",
+                        format_args!("id={id} turn={automation_run:?}"),
+                    );
+                    db.lock().expect("db lock").execute(
+                        "UPDATE outbox SET state='failed' WHERE agent_id=gateway_agent() AND id=?1",
+                        [id],
+                    )?;
+                    continue;
+                };
+                body = Value::Object(params);
                 body["channel"] = json!(channel);
                 if !thread.is_empty() {
                     body["thread_ts"] = json!(thread);
@@ -635,7 +648,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             r=async { match socket_token { Some(token)=>socket::run(app,token).await, None=>std::future::pending().await } }=>diagnostics::check("gateway","socket",r)?,
             r=github::run(db.clone())=>diagnostics::check("gateway","github",r)?,
             _=automations::run(db.clone())=>{},
-            r=turns::run(db.clone(),user,&identity,&slack_api)=>diagnostics::check("gateway","turns",r)?,
+            r=turns::run(db.clone(),&identity,&slack_api)=>diagnostics::check("gateway","turns",r)?,
             r=async { if secondary { std::future::pending().await } else { approvals::run_pushes(db.clone()).await } }=>diagnostics::check("gateway","pushes",r)?,
             r=tokio::signal::ctrl_c()=>r?,
             _=terminate.recv()=>{},

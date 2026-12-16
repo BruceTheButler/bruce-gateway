@@ -12,7 +12,6 @@ pub(super) fn advertises(tools: &Value, name: &str) -> bool {
 pub(super) struct ToolDispatcher<'a> {
     pub db: &'a crate::Db,
     pub origin: (&'a str, &'a str),
-    pub sender: &'a str,
     pub slack: &'a crate::behavior::SlackTurn<'a>,
     pub connectors: &'a [crate::mcp::Server],
     pub models: &'a [String],
@@ -49,9 +48,14 @@ impl ToolDispatcher<'_> {
                     .await;
             }
             match tool {
-                "github_sign_in" => {
-                    crate::github::sign_in_tool(self.db, self.sender, self.origin, args)
-                }
+                "github_sign_in" => match self.slack.requester {
+                    Some(requester) => {
+                        crate::github::sign_in_tool(self.db, requester, self.origin, args)
+                    }
+                    None => {
+                        json!({"error":"GitHub sign-in must be requested by a person in Slack."})
+                    }
+                },
                 "integration_credentials" => {
                     crate::settings::credential_call(self.db, private_requester, self.origin, args)
                         .await

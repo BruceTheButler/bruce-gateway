@@ -215,6 +215,8 @@ def serve():
                 post = call("slack_api", {"method": "chat.postMessage",
                                            "params": {"text": "Scheduled check started."}})
                 assert post["ok"] and post["channel"] == "C3", post
+                signin = call("github_sign_in", {})
+                assert signin.get("error") == "GitHub sign-in must be requested by a person in Slack.", signin
                 answer = "Scheduled check complete."
             elif prompt == "Set Slack allowed users":
                 result = call("configuration", {"action": "get", "key": "slack_allowed_users"})

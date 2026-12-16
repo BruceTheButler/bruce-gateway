@@ -155,22 +155,20 @@ fn claim(c: &mut Connection) -> rusqlite::Result<Option<Job>> {
 
 pub async fn run(
     db: super::Db,
-    bootstrap_user: String,
     identity: &crate::behavior::SlackIdentity,
     slack_api: &crate::slack_api::SlackApi,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     tokio::try_join!(
-        worker(db.clone(), &bootstrap_user, identity, slack_api),
-        worker(db.clone(), &bootstrap_user, identity, slack_api),
-        worker(db.clone(), &bootstrap_user, identity, slack_api),
-        worker(db, &bootstrap_user, identity, slack_api),
+        worker(db.clone(), identity, slack_api),
+        worker(db.clone(), identity, slack_api),
+        worker(db.clone(), identity, slack_api),
+        worker(db, identity, slack_api),
     )?;
     Ok(())
 }
 
 async fn worker(
     db: super::Db,
-    bootstrap_user: &str,
     identity: &crate::behavior::SlackIdentity,
     slack_api: &crate::slack_api::SlackApi,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
@@ -252,7 +250,6 @@ async fn worker(
                     &task,
                     history,
                     db.clone(),
-                    sender.as_deref().unwrap_or(bootstrap_user),
                     (&channel, &thread),
                     crate::behavior::SlackTurn { identity, tagged, scheduled, api: Some(slack_api), requester: sender.as_deref() },
                 )) => Some(reply),

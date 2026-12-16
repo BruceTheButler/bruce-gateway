@@ -396,11 +396,10 @@ pub async fn turn(
     request: &str,
     history: Vec<Value>,
     db: crate::Db,
-    sender: &str,
     origin: (&str, &str),
     slack: crate::behavior::SlackTurn<'_>,
 ) -> Result<crate::behavior::TurnReply> {
-    run(name, request, history, db, sender, origin, slack).await
+    run(name, request, history, db, origin, slack).await
 }
 
 async fn run(
@@ -408,7 +407,6 @@ async fn run(
     request: &str,
     history: Vec<Value>,
     db: crate::Db,
-    sender: &str,
     origin: (&str, &str),
     slack: crate::behavior::SlackTurn<'_>,
 ) -> Result<crate::behavior::TurnReply> {
@@ -588,7 +586,6 @@ async fn run(
     let mut dispatcher = ToolDispatcher {
         db: &db,
         origin,
-        sender,
         slack: &slack,
         connectors: &connectors,
         models: &models,
