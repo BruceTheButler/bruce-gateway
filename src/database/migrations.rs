@@ -20,8 +20,41 @@ fn version_012(db: &Connection) -> rusqlite::Result<()> {
     // A legacy service can own multiple independent account namespaces.
     // Do not silently make accounts from those namespaces interchangeable.
     let ambiguous: bool = db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM integration_accounts
-                        GROUP BY service HAVING COUNT(DISTINCT endpoint)>1)",
+        "WITH services AS (
+             SELECT settings.agent_id, entry.key AS service,
+                    COALESCE(json_extract(entry.value,'$.endpoint'),'') AS endpoint,
+                    json_extract(entry.value,'$.kind') AS kind
+               FROM agent_settings settings, json_each(settings.value) entry
+              WHERE settings.key='credential_services' AND json_valid(settings.value)
+         ), bindings AS (
+             SELECT service, endpoint FROM integration_accounts
+             UNION ALL
+             SELECT service, endpoint FROM services
+         ), destinations AS (
+             SELECT service.service, service.endpoint,
+                    COALESCE(json_extract(entry.value,'$.origin'),
+                             json_extract(entry.value,'$.url')) AS destination,
+                    settings.key AS setting_key, service.kind
+               FROM agent_settings settings, json_each(settings.value) entry
+               JOIN services service ON service.agent_id=settings.agent_id
+                 AND service.service=json_extract(entry.value,'$.credential_service')
+              WHERE settings.key IN ('mcp_servers','http_connections')
+                AND json_valid(settings.value)
+                AND COALESCE(json_extract(entry.value,'$.enabled'),1)
+         )
+         SELECT EXISTS(
+             SELECT 1 FROM bindings
+              WHERE service IN (SELECT service FROM integration_accounts)
+              GROUP BY service HAVING COUNT(DISTINCT endpoint)>1
+         ) OR EXISTS(
+             SELECT 1 FROM destinations
+              WHERE service IN (SELECT service FROM integration_accounts)
+                AND destination IS NOT NULL
+                AND ((setting_key='http_connections' AND NOT (kind='oauth' AND endpoint='')
+                      AND endpoint<>destination)
+                     OR (setting_key='mcp_servers' AND kind<>'oauth'
+                         AND rtrim(endpoint,'/')<>rtrim(destination,'/')))
+         )",
         [],
         |row| row.get(0),
     )?;

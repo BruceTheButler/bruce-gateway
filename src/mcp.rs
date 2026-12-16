@@ -520,12 +520,8 @@ async fn catalog_in(db: &crate::Db, connector_dir: &str) -> Vec<Server> {
             );
             match accounts {
                 Ok(accounts) => server.accounts = accounts,
-                Err(_) => {
-                    crate::diagnostics::event(
-                        &server.name,
-                        "mcp_credential",
-                        "account_lookup_failed",
-                    );
+                Err(error) => {
+                    log_account_lookup_failure(&server.name, &error);
                     continue;
                 }
             }
@@ -588,6 +584,20 @@ async fn catalog_in(db: &crate::Db, connector_dir: &str) -> Vec<Server> {
         }
     }
     available
+}
+
+fn log_account_lookup_failure(server: &str, error: &rusqlite::Error) {
+    let reason = if matches!(error, rusqlite::Error::FromSqlConversionFailure(..)) {
+        "account_decode_failed"
+    } else {
+        "account_lookup_failed"
+    };
+    crate::diagnostics::detail(
+        server,
+        "mcp_credential",
+        reason,
+        format_args!("sqlite_code={:?}", error.sqlite_error_code()),
+    );
 }
 
 impl Server {
@@ -682,8 +692,8 @@ impl Server {
                 &crate::agents::id(),
                 account,
             )
-            .map_err(|_| {
-                crate::diagnostics::event(&self.name, "mcp_credential", "account_lookup_failed");
+            .map_err(|error| {
+                log_account_lookup_failure(&self.name, &error);
                 std::io::Error::other("Connector account lookup failed")
             })?
         } else if self.remote_url.is_none() || self.bearer.is_none() {
@@ -889,12 +899,7 @@ impl Server {
             let accounts = match current {
                 Ok(accounts) => accounts,
                 Err(error) => {
-                    crate::diagnostics::detail(
-                        &self.name,
-                        "mcp_credential",
-                        "account_lookup_failed",
-                        format_args!("sqlite_code={:?}", error.sqlite_error_code()),
-                    );
+                    log_account_lookup_failure(&self.name, &error);
                     return fail(
                         "account_lookup_failed",
                         "Could not read the integration accounts.",

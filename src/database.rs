@@ -315,6 +315,26 @@ mod tests {
     }
 
     #[test]
+    fn migration_keeps_unpopulated_legacy_namespaces_separate() {
+        let db = Connection::open_in_memory().unwrap();
+        configure(&db, "primary").unwrap();
+        run_migrations(&db, &migrations::ALL[..11]).unwrap();
+        db.execute_batch(
+            r#"INSERT INTO integration_accounts VALUES
+               ('fixture','https://first.example','first','{}',1,NULL);
+               INSERT INTO agent_settings VALUES
+               ('primary','credential_services','{"fixture":{"kind":"bearer","endpoint":"https://first.example"}}'),
+               ('secondary','credential_services','{"fixture":{"kind":"bearer","endpoint":"https://second.example"}}');"#,
+        ).unwrap();
+        assert!(migrate(&db).is_err());
+        assert!(
+            crate::auth::eligible_accounts(&db, "fixture", "https://second.example", "secondary")
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
     fn adopts_the_previous_unversioned_agent_schema() {
         let db = Connection::open_in_memory().unwrap();
         configure(&db, "primary").unwrap();
