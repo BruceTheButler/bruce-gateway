@@ -1,4 +1,5 @@
 use super::*;
+use crate::auth::delete_account;
 use crate::auth::{AccountAccess, AccountSecret};
 use axum::extract::Query;
 
@@ -276,18 +277,6 @@ pub(super) async fn delete(
             Ok(Json(json!({"deleted":true})).into_response())
         }
         .await,
-    )
-}
-
-fn delete_account(
-    db: &Connection,
-    connector: &str,
-    endpoint: &str,
-    account: &str,
-) -> rusqlite::Result<usize> {
-    db.execute(
-        "DELETE FROM integration_accounts WHERE service=?1 AND endpoint=?2 AND account=?3",
-        [connector, endpoint, account],
     )
 }
 

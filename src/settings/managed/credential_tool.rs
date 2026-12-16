@@ -3,7 +3,7 @@ use super::*;
 pub fn spec() -> Value {
     json!({
         "type":"function","name":"integration_credentials",
-        "description":"List managed credentials, edit labels and agent access, or delete credentials. Use in a private Slack DM with a linked Settings administrator. Changes require Slack approval. Never pass secrets. For manual secret entry use connect_integration.",
+        "description":"List managed credentials, edit labels and agent access, or delete credentials. Use in a private Slack DM with a linked Settings administrator. Changes require Slack approval. Never pass secrets. Agents may create new credentials with create_workspace_token. For manual secret entry use connect_integration.",
         "inputSchema":{"type":"object","additionalProperties":false,"required":["action"],"properties":{
             "action":{"type":"string","enum":["list","update","delete"]},
             "connector":{"type":"string"},

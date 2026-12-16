@@ -477,6 +477,14 @@ Other signed-in users can see their own link status.
 
 Use Settings to assign integration accounts to agents. Connector credentials
 come from the agent's configured service and account grants for every turn.
+Agents may create new credentials with `create_workspace_token`. It generates a
+256-bit bearer token, saves it as a managed account granted to the calling agent,
+and writes the same token to a new private file beneath that agent's
+`/workspace`. Pass the service name and the file path. The parent directory
+must exist. The tool returns the account ID and path. To use the account through
+an integration, configure its named bearer service and select the account ID.
+The primary `/metrics` listener reports creation attempts in
+`bruce_gateway_credential_requests_total{transport="create_workspace_token"}`.
 
 ## Native voice
 

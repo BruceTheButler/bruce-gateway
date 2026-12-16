@@ -50,6 +50,9 @@ impl ToolDispatcher<'_> {
                     crate::settings::credential_call(self.db, private_requester, self.origin, args)
                         .await
                 }
+                "create_workspace_token" => {
+                    crate::workspace_token::call(self.db, args, self.gateway_turn).await
+                }
                 "connect_integration" => {
                     crate::settings::connect_integration(self.db, args["connector"].as_str())
                 }

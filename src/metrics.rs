@@ -277,12 +277,12 @@ fn credential_request_metrics(db: &Connection, registry: &Registry) -> rusqlite:
     let counter = prometheus::IntCounterVec::new(
         Opts::new(
             "bruce_gateway_credential_requests_total",
-            "Managed credential request outcomes across gateway workers.",
+            "Managed credential operation outcomes across gateway workers.",
         ),
         &["transport", "outcome"],
     )
     .unwrap();
-    for transport in ["http", "https_git"] {
+    for transport in ["http", "https_git", "create_workspace_token"] {
         for outcome in ["success", "failure"] {
             let count = db.query_row(
                 "SELECT COALESCE((SELECT count FROM credential_request_metrics WHERE transport=?1 AND outcome=?2),0)",

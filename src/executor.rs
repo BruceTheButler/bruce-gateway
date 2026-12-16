@@ -57,11 +57,7 @@ fn failure_class(stderr: &[u8]) -> &'static str {
 }
 
 fn log_io(stage: &str, error: &io::Error) {
-    eprintln!(
-        "sandbox_exec outcome=io_error stage={stage} kind={:?} errno={:?}",
-        error.kind(),
-        error.raw_os_error()
-    );
+    crate::diagnostics::io_error("sandbox_exec", stage, error);
 }
 
 pub async fn execute(
@@ -137,7 +133,9 @@ async fn run(
     } else {
         tokio::time::timeout(Duration::from_secs(u64::from(seconds) + 15), collect)
             .await
-            .inspect_err(|_| eprintln!("sandbox_exec outcome=timeout stage=docker_cli_wait"))?
+            .inspect_err(|_| {
+                crate::diagnostics::event("sandbox_exec", "docker_cli_wait", "timeout")
+            })?
     }
     .inspect_err(|error| log_io("docker_cli_wait_or_capture", error))?;
     Ok((status, (stdout, out_cut), (stderr, err_cut)))
@@ -169,6 +167,187 @@ ln -T -- "$tmp" "$1""#,
         return Err("could not save the generated image in the workspace".into());
     }
     Ok(())
+}
+
+pub fn token_input(token: &str) -> io::Result<std::fs::File> {
+    use std::{io::Write, os::fd::OwnedFd, os::unix::net::UnixStream};
+    let (mut writer, reader) = UnixStream::pair()?;
+    writer.write_all(token.as_bytes())?;
+    Ok(std::fs::File::from(OwnedFd::from(reader)))
+}
+
+// The token enters the sandbox only via stdin. Link the completed temporary
+// file into place atomically without replacing an existing destination.
+pub async fn save_workspace_token(
+    stdin: std::fs::File,
+    path: &str,
+    turn: i64,
+) -> std::result::Result<(), Option<&'static str>> {
+    let (status, _, (stderr, _)) = crate::diagnostics::TURN
+        .scope(
+            turn,
+            run(
+                &[
+                    "/usr/bin/python3",
+                    "-I",
+                    "-c",
+                    r#"
+import errno
+import os
+import secrets
+import stat
+import sys
+
+def mount_id(fd):
+    with open(f"/proc/self/fdinfo/{fd}") as info:
+        return next(line for line in info if line.startswith("mnt_id:"))
+
+flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+stage = "open_directory"
+try:
+    directory = os.open("/workspace", flags)
+    workspace_mount = mount_id(directory)
+    parents = sys.argv[1].split("/")
+    name = parents.pop()
+    for part in parents:
+        if stat.S_ISLNK(os.stat(part, dir_fd=directory, follow_symlinks=False).st_mode):
+            sys.exit(23)
+        child = os.open(part, flags, dir_fd=directory)
+        os.close(directory)
+        directory = child
+        if mount_id(directory) != workspace_mount:
+            sys.exit(24)
+    token = sys.stdin.buffer.read(44)
+    if len(token) != 43:
+        sys.exit(25)
+    temporary = ".bruce-token-" + secrets.token_hex(16)
+    stage = "create_temporary"
+    fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=directory)
+    committed = False
+    try:
+        stage = "write_temporary"
+        with os.fdopen(fd, "wb") as output:
+            output.write(token)
+            output.flush()
+            stage = "sync_temporary"
+            os.fsync(output.fileno())
+        stage = "link_destination"
+        os.link(temporary, name, src_dir_fd=directory, dst_dir_fd=directory, follow_symlinks=False)
+        committed = True
+    finally:
+        try:
+            os.unlink(temporary, dir_fd=directory)
+        except OSError as error:
+            print(f"cleanup {error.errno} {int(committed)}", file=sys.stderr)
+except OSError as error:
+    print(f"filesystem {stage} {error.errno}", file=sys.stderr)
+    sys.exit({
+        errno.EEXIST: 21,
+        errno.ENOENT: 26,
+        errno.ENOTDIR: 27,
+        errno.ELOOP: 23,
+        errno.EACCES: 28,
+        errno.EPERM: 28,
+        errno.EROFS: 28,
+    }.get(error.errno, 22))
+"#,
+                    path,
+                ],
+                None,
+                Some(15),
+                0,
+                Some(stdin),
+            ),
+        )
+        .await
+        .map_err(|_| {
+            crate::diagnostics::detail(
+                "credentials",
+                "workspace_token_writer",
+                "sandbox_execution_failed",
+                format_args!("gateway_turn={turn}"),
+            );
+            None
+        })?;
+    for line in String::from_utf8_lossy(&stderr).lines() {
+        log_workspace_writer_report(line, turn);
+    }
+    if !status.success() {
+        crate::diagnostics::detail(
+            "credentials",
+            "workspace_token_sandbox_exit",
+            failure_class(&stderr),
+            format_args!("gateway_turn={turn} exit_code={:?}", status.code()),
+        );
+    }
+    workspace_token_exit(status.code(), turn)
+}
+
+fn log_workspace_writer_report(line: &str, turn: i64) {
+    let mut fields = line.split_ascii_whitespace();
+    match (fields.next(), fields.next(), fields.next(), fields.next()) {
+        (Some("cleanup"), Some(errno), Some(committed @ ("0" | "1")), None) => {
+            if let Ok(errno) = errno.parse::<i32>() {
+                crate::diagnostics::detail(
+                    "credentials",
+                    "workspace_token_cleanup",
+                    "temporary_file_unlink_failed",
+                    format_args!(
+                        "gateway_turn={turn} errno={errno} destination_committed={}",
+                        committed == "1"
+                    ),
+                );
+            }
+        }
+        (
+            Some("filesystem"),
+            Some(
+                stage @ ("open_directory" | "create_temporary" | "write_temporary"
+                | "sync_temporary" | "link_destination"),
+            ),
+            Some(errno),
+            None,
+        ) => {
+            if let Ok(errno) = errno.parse::<i32>() {
+                crate::diagnostics::detail(
+                    "credentials",
+                    "workspace_token_writer",
+                    "filesystem_operation_failed",
+                    format_args!("gateway_turn={turn} operation={stage} errno={errno}"),
+                );
+            }
+        }
+        _ => {}
+    }
+}
+
+fn workspace_token_exit(
+    code: Option<i32>,
+    turn: i64,
+) -> std::result::Result<(), Option<&'static str>> {
+    let reason = match code {
+        Some(0) => return Ok(()),
+        Some(21) => Some("workspace_file_exists"),
+        Some(22) => Some("workspace_filesystem_error"),
+        Some(23) => Some("workspace_symlink_parent"),
+        Some(24) => Some("workspace_mount_boundary"),
+        Some(25) => Some("workspace_token_input_incomplete"),
+        Some(26) => Some("workspace_parent_missing"),
+        Some(27) => Some("workspace_parent_not_directory"),
+        Some(28) => Some("workspace_permission_denied"),
+        _ => None,
+    };
+    crate::diagnostics::detail(
+        "credentials",
+        "workspace_token_writer",
+        reason.unwrap_or(if matches!(code, Some(124 | 137)) {
+            "workspace_writer_timeout_or_killed"
+        } else {
+            "workspace_writer_exit_unknown"
+        }),
+        format_args!("gateway_turn={turn} exit_code={code:?}"),
+    );
+    Err(reason)
 }
 
 pub async fn read_upload(path: &str) -> Result<Vec<u8>> {
@@ -203,6 +382,21 @@ pub async fn read_upload(path: &str) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn workspace_writer_reports_cleanup_and_write_errors() {
+        log_workspace_writer_report("cleanup 13 1", 728);
+        log_workspace_writer_report("filesystem sync_temporary 5", 728);
+    }
+
+    #[test]
+    fn workspace_writer_reports_destination_collision() {
+        assert_eq!(
+            workspace_token_exit(Some(21), 727),
+            Err(Some("workspace_file_exists"))
+        );
+    }
+
     #[test]
     fn failure_classes_do_not_return_stderr() {
         assert_eq!(

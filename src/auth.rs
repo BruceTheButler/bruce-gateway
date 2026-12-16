@@ -214,6 +214,18 @@ pub fn save_account(
     tx.commit()
 }
 
+pub fn delete_account(
+    db: &rusqlite::Connection,
+    connector: &str,
+    endpoint: &str,
+    account: &str,
+) -> rusqlite::Result<usize> {
+    db.execute(
+        "DELETE FROM integration_accounts WHERE service=?1 AND endpoint=?2 AND account=?3",
+        [connector, endpoint, account],
+    )
+}
+
 pub fn account_access(
     db: &rusqlite::Connection,
     service: &str,

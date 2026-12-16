@@ -41,6 +41,7 @@ mod slack_format;
 mod socket;
 mod turns;
 mod working;
+mod workspace_token;
 
 type Db = Arc<Mutex<Connection>>;
 struct App {
