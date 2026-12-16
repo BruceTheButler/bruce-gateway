@@ -17,12 +17,11 @@ shell running Cargo. The GitHub connector and workspace shell have separate
 network access. If the shell cannot reach crates.io, open a pull request and
 use the hosted regression suite before reporting that Rust tests are blocked.
 
-GitHub Actions runs the full regression suite alongside the Linux AMD64 image
-build. The image job runs HTTP and Socket Mode startup checks inside the
-container as its configured user. After both jobs pass on a push to main, CI
-verifies and publishes the tested image from the workflow artifact to GitHub
-Container Registry as `<repository>-gateway:<commit>`. The job summary records
-the immutable deployment reference.
+GitHub Actions runs the full regression suite before building the Linux AMD64
+image. The build job runs HTTP and Socket Mode startup checks inside the
+container as its configured user. On a push to main, that job publishes the
+same tested image to GitHub Container Registry as `<repository>-gateway:<commit>`
+and records the immutable deployment reference in the job summary.
 
 
 During an active reply, Bruce can take the next message from the same sender

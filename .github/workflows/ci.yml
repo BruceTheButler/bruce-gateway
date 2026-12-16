@@ -30,89 +30,16 @@ jobs:
           cache-to: type=gha,scope=gateway-test-amd64,mode=max,ignore-error=true,timeout=2m
 
   build:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 20
-    outputs:
-      image-id: ${{ steps.smoke.outputs.image-id }}
-      artifact-attempt: ${{ steps.smoke.outputs.artifact-attempt }}
-    steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
-        with:
-          persist-credentials: false
-      - uses: docker/setup-buildx-action@e468171a9de216ec08956ac3ada2f0791b6bd435 # v3.11.1
-      - name: Name the release image
-        id: image
-        run: echo "tag=ghcr.io/${GITHUB_REPOSITORY,,}-gateway:$GITHUB_SHA" >> "$GITHUB_OUTPUT"
-      - name: Build the Linux AMD64 gateway image
-        uses: docker/build-push-action@263435318d21b8e681c14492fe198d362a7d2c83 # v6.18.0
-        with:
-          context: .
-          platforms: linux/amd64
-          target: gateway
-          load: true
-          tags: ${{ steps.image.outputs.tag }}
-          labels: |
-            org.opencontainers.image.source=https://github.com/${{ github.repository }}
-            org.opencontainers.image.revision=${{ github.sha }}
-          cache-from: type=gha,scope=gateway-release-amd64
-          cache-to: type=gha,scope=gateway-release-amd64,mode=max,ignore-error=true,timeout=2m
-      - name: Smoke test and export the release image
-        id: smoke
-        shell: bash
-        env:
-          IMAGE: ${{ steps.image.outputs.tag }}
-        run: |
-          image_id=$(docker image inspect --format '{{.Id}}' "$IMAGE")
-          docker run --rm --network none \
-            --mount "type=bind,src=$PWD/tests,dst=/tests,readonly" \
-            --entrypoint /bin/sh "$image_id" -ec '
-              test "$(id -u):$(id -g)" = 1000:1000
-              python3 -B /tests/http_smoke.py /opt/bruce-gateway
-              python3 -B /tests/socket_smoke.py /opt/bruce-gateway --startup-only
-            '
-          docker save "$IMAGE" | gzip -1 > "$RUNNER_TEMP/gateway.tar.gz"
-          echo "image-id=$image_id" >> "$GITHUB_OUTPUT"
-          echo "artifact-attempt=$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: gateway-image-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/gateway.tar.gz
-          if-no-files-found: error
-          compression-level: 0
-          retention-days: 1
+    if: github.event_name != 'push' || github.ref != 'refs/heads/main'
+    needs: test
+    uses: ./.github/workflows/gateway-image.yml
 
-  publish:
+  release:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    needs: [test, build]
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    needs: test
     permissions:
+      contents: read
       packages: write
-    steps:
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        with:
-          name: gateway-image-${{ needs.build.outputs.artifact-attempt }}
-          path: ${{ runner.temp }}
-      - name: Load and verify the tested image
-        shell: bash
-        env:
-          EXPECTED_IMAGE_ID: ${{ needs.build.outputs.image-id }}
-        run: |
-          docker load --input "$RUNNER_TEMP/gateway.tar.gz"
-          image="ghcr.io/${GITHUB_REPOSITORY,,}-gateway:$GITHUB_SHA"
-          actual=$(docker image inspect --format '{{.Id}}' "$image")
-          if [[ -z "$EXPECTED_IMAGE_ID" || "$actual" != "$EXPECTED_IMAGE_ID" ]]; then
-            echo "Release image ID mismatch: expected $EXPECTED_IMAGE_ID, loaded $actual" >&2
-            exit 1
-          fi
-      - name: Publish and record deployable digest
-        shell: bash
-        env:
-          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
-          trap 'docker logout ghcr.io' EXIT
-          image="ghcr.io/${GITHUB_REPOSITORY,,}-gateway:$GITHUB_SHA"
-          docker push "$image"
-          digest=$(docker image inspect --format '{{index .RepoDigests 0}}' "$image")
-          printf '\x60\x60\x60\nBRUCE_GATEWAY_IMAGE=%s\n\x60\x60\x60\n' "$digest" >> "$GITHUB_STEP_SUMMARY"
+    uses: ./.github/workflows/gateway-image.yml
+    with:
+      publish: true

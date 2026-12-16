@@ -151,13 +151,14 @@ fn parse(value: Value) -> Result<Connections, &'static str> {
             || !crate::credential_services::valid_name(&connection.credential_service)
             || connection.routes.iter().any(|r| {
                 (r.method != "*" && !method_valid(&r.method))
-                    || !path_valid(
-                        r.path
-                            .strip_suffix("/{id}")
-                            .or_else(|| r.path.strip_suffix("/*"))
-                            .or_else(|| r.path.strip_suffix("/**"))
-                            .unwrap_or(&r.path),
-                    )
+                    || (r.path != "/**"
+                        && !path_valid(
+                            r.path
+                                .strip_suffix("/{id}")
+                                .or_else(|| r.path.strip_suffix("/*"))
+                                .or_else(|| r.path.strip_suffix("/**"))
+                                .unwrap_or(&r.path),
+                        ))
             })
         {
             return Err("invalid HTTP connection, origin, routes or account binding");
@@ -199,7 +200,7 @@ pub fn schema(_: &[String]) -> Value {
             "origin":{"type":"string","description":"Canonical HTTP or HTTPS origin, without a trailing slash"},
             "routes":{"type":"array","items":{"type":"object","required":["method","path"],"properties":{
                 "method":{"enum":["GET","HEAD","POST","PUT","PATCH","DELETE","*"]},
-                "path":{"type":"string","description":"Exact path, /* for one nonempty segment, /** for a subtree, or /{id} for one numeric segment"}
+                "path":{"type":"string","description":"Exact path, /* for one nonempty segment, /** for a subtree, /** alone for every path, or /{id} for one numeric segment"}
             },"additionalProperties":false}},
             "credential_service":{"type":"string","description":"Named credential service"},
             "websocket":websocket::config_schema(),
@@ -742,6 +743,19 @@ mod tests {
             .await;
         server.abort();
         assert_eq!(result, Err(("request", "timeout")));
+    }
+
+    #[test]
+    fn root_subtree_matches_all_supported_routes() {
+        let connections = parse(json!({"api":{
+            "origin":"https://api.example", "credential_service":"api",
+            "routes":[{"method":"*","path":"/**"}]
+        }}))
+        .unwrap();
+        let route = &connections["api"].routes[0];
+        assert!(route.permits("GET", "/"));
+        assert!(route.permits("PATCH", "/other/nested/resource"));
+        assert!(!route.permits("CONNECT", "/"));
     }
 
     #[test]
