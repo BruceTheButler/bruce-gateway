@@ -61,7 +61,7 @@ const MCP_SERVERS: Setting = Setting {
 const CREDENTIAL_SERVICES: Setting = Setting {
     key: crate::credential_services::KEY,
     label: "credential services",
-    description: "Name credential services independently from their connections. Define the credential kind, destination binding where applicable, and OAuth profile for browser consent. Enter secrets through Settings.",
+    description: "Name credential services independently from their connections. Define the credential kind and any OAuth profile for browser consent. The MCP, HTTP or Git registration supplies the destination. Enter secrets through Settings.",
     value_schema: crate::credential_services::schema,
     default_raw: "{}",
     decode: |raw| serde_json::from_str(&raw),
@@ -151,7 +151,7 @@ const SANDBOX: Setting = Setting {
 const HTTP_CONNECTIONS: Setting = Setting {
     key: "http_connections",
     label: "authenticated HTTP connections",
-    description: "Allowed HTTPS routes and agent-to-account bindings. Supply credential names only. An empty object removes all connections.",
+    description: "Allowed HTTPS routes and named credential services. The gateway selects the credential from agent access grants. An empty object removes all connections.",
     value_schema: crate::authenticated_http::schema,
     default_raw: "{}",
     decode: |raw| serde_json::from_str(&raw),

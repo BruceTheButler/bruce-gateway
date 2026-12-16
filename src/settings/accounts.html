@@ -32,10 +32,10 @@
 <label id="cookie-label" hidden>Session cookies (JSON array) <textarea id="cookies" rows="5" maxlength="32768" autocomplete="off"></textarea></label>
 </div>
 <fieldset><legend>Agent access</legend>
-<label class="account-choice"><input id="all" type="checkbox"> All agents with this connection enabled</label>
+<label class="account-choice"><input id="all" type="checkbox"> All agents with a connection using this service</label>
 <div id="grants"></div>
+<p>An agent’s explicit grant takes precedence over all-agents access. A call fails if two credentials are granted directly to the agent, or if the agent has no direct grant and two credentials are available to all agents.</p>
 </fieldset>
-<fieldset><legend>Use this account by default</legend><div id="defaults"></div></fieldset>
 <div class="account-actions">
 <button type="submit" id="save-account">Save account</button>
 <button type="button" id="connect-oauth" hidden>Authorise account</button>

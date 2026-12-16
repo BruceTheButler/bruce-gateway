@@ -24,11 +24,7 @@ function list(container, agents) {
 function refreshScope() {
   const all = node('all').checked;
   node('grants').hidden = all;
-  const eligible = all ? model.agents : choices('grants');
-  for (const input of node('defaults').querySelectorAll('input')) {
-    input.disabled = !eligible.includes(input.value);
-    if (input.disabled) input.checked = false;
-  }
+
 }
 function selectAccount() {
   const account = model.accounts.find(item => item.account === saved.value);
@@ -59,8 +55,9 @@ function selectAccount() {
     node('change-credential').textContent = 'Change OAuth client secret';
   }
   node('username').required = !account && model.kind === 'password';
-  for (const [container, selected] of [['grants', account?.agents ?? (oauth ? [model.agent] : [])], ['defaults', account?.defaults]]) {
-    for (const input of node(container).querySelectorAll('input')) input.checked = Boolean(selected?.includes(input.value));
+  const selected = account?.agents ?? (oauth ? [model.agent] : []);
+  for (const input of node('grants').querySelectorAll('input')) {
+    input.checked = selected.includes(input.value);
   }
   refreshScope();
 }
@@ -84,7 +81,6 @@ async function load(selection) {
   saved.replaceChildren(new Option('New account',''), ...model.accounts.map(item => new Option(item.label ?? item.account,item.account)));
   saved.value = selection ?? model.accounts[0]?.account ?? '';
   list('grants',model.agents);
-  list('defaults',model.agents);
   const password = model.kind === 'password';
   node('username-label').hidden = !password;
   node('username').required = password;
@@ -98,7 +94,7 @@ saved.addEventListener('change',selectAccount);
 node('all').addEventListener('change',refreshScope);
 node('grants').addEventListener('change',refreshScope);
 function access() {
-  return {account:saved.value,label:node('label').value,all_agents:node('all').checked,agents:choices('grants'),defaults:choices('defaults')};
+  return {account:saved.value,label:node('label').value,all_agents:node('all').checked,agents:choices('grants')};
 }
 async function connectOAuth() {
   if (!form.reportValidity()) return;

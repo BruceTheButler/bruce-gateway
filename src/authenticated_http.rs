@@ -18,7 +18,6 @@ type Failure = (&'static str, &'static str);
 struct Connection {
     origin: String,
     routes: Vec<Route>,
-    account: String,
     credential_service: String,
     credential_header: Option<String>,
     session_check: Option<SessionCheck>,
@@ -113,6 +112,7 @@ fn normalize_legacy_connections(value: &mut Value) {
         return;
     };
     for connection in connections.values_mut().filter_map(Value::as_object_mut) {
+        connection.remove("account");
         let Some(mut authentication) = connection.remove("authentication") else {
             continue;
         };
@@ -143,7 +143,6 @@ fn parse(value: Value) -> Result<Connections, &'static str> {
         if !identifier(name)
             || origin(&connection.origin).is_none()
             || (connection.routes.is_empty() && connection.websocket.is_none())
-            || !identifier(&connection.account)
             || !crate::credential_services::valid_name(&connection.credential_service)
             || connection.routes.iter().any(|r| {
                 (r.method != "*" && !method_valid(&r.method))
@@ -187,14 +186,13 @@ pub fn encode(mut value: Value, _: &[String]) -> Result<String, &'static str> {
 
 pub fn schema(_: &[String]) -> Value {
     json!({"type":"object","additionalProperties":{"type":"object","additionalProperties":false,
-        "required":["origin","routes","account","credential_service"],
+        "required":["origin","routes","credential_service"],
         "properties":{
             "origin":{"type":"string","description":"Canonical HTTPS origin, without a trailing slash"},
             "routes":{"type":"array","items":{"type":"object","required":["method","path"],"properties":{
                 "method":{"enum":["GET","HEAD","POST","PUT","PATCH","DELETE","*"]},
                 "path":{"type":"string","description":"Exact path, /* for one nonempty segment, /** for a subtree, or /{id} for one numeric segment"}
             },"additionalProperties":false}},
-            "account":{"type":"string","description":"Account ID within the named credential service"},
             "credential_service":{"type":"string","description":"Named credential service"},
             "websocket":websocket::config_schema(),
             "credential_header":{"type":"string","description":"Header name for a custom header credential"},
@@ -229,39 +227,13 @@ pub fn credential_service_for_connector(
         .map(|(_, connection)| connection.credential_service)
 }
 
-fn account_for_agent<'a>(
+fn account_for_agent(
     db: &rusqlite::Connection,
-    connection: &'a Connection,
+    connection: &Connection,
     agent: &str,
-) -> Result<Option<&'a str>, Failure> {
-    let account = connection.account.as_str();
-    let services = crate::credential_services::runtime_services(db, &crate::agents::id())
-        .map_err(|_| ("credential", "service_settings_lookup_failed"))?;
-    let service = services.get(&connection.credential_service);
-    let reason = match service {
-        None => Some("credential_service_missing"),
-        Some(_) => None,
-    };
-    if let Some(reason) = reason {
-        crate::diagnostics::event("authenticated_http", "credential_binding", reason);
-        return Ok(None);
-    }
-    let service = service.expect("validated credential service");
-    let secret =
-        crate::auth::account_secret(db, &connection.credential_service, "", agent, account)
-            .map_err(|_| ("credential", "credential_lookup_failed"))?;
-    let Some(secret) = secret else {
-        return Ok(None);
-    };
-    if !secret.matches_kind(&service.kind) {
-        crate::diagnostics::event(
-            "authenticated_http",
-            "credential_binding",
-            "credential_service_kind_mismatch",
-        );
-        return Ok(None);
-    }
-    Ok(Some(account))
+) -> Result<String, Failure> {
+    crate::auth::select_account(db, &connection.credential_service, agent)
+        .map_err(|error| ("credential", error.reason()))
 }
 
 pub fn valid_cookie_seed(value: &str) -> bool {
@@ -328,7 +300,8 @@ async fn execute(
         let db = db.lock().expect("db lock");
         let mut list = Vec::new();
         for (name, connection) in &config {
-            if account_for_agent(&db, connection, agent)?.is_none() {
+            if let Err((stage, reason)) = account_for_agent(&db, connection, agent) {
+                crate::diagnostics::event("authenticated_http", stage, reason);
                 continue;
             }
             let mut entry =
@@ -343,13 +316,12 @@ async fn execute(
     let connection = config
         .get(&name)
         .ok_or(("authorize", "connection_unavailable"))?;
-    let account = account_for_agent(&db.lock().expect("db lock"), connection, agent)?
-        .ok_or(("authorize", "connection_unavailable"))?;
+    let account = account_for_agent(&db.lock().expect("db lock"), connection, agent)?;
     let provider = &connection.credential_service;
     let selected_service = || -> Result<Service, Failure> {
         let db = db.lock().expect("db lock");
         if configured_connections(&db)?.get(&name) != Some(connection)
-            || account_for_agent(&db, connection, agent)? != Some(account)
+            || account_for_agent(&db, connection, agent)? != account
         {
             return Err(("authorize", "connection_configuration_changed"));
         }
@@ -359,13 +331,18 @@ async fn execute(
     };
     let credential = || {
         let db = db.lock().expect("db lock");
-        crate::auth::account_secret(&db, provider, "", agent, account)
+        crate::auth::account_secret(&db, provider, "", agent, &account)
             .map_err(|_| ("credential", "credential_lookup_failed"))?
             .ok_or(("credential", "credential_unavailable"))
     };
-    let managed_bearer = || match credential()? {
-        AccountSecret::Bearer { token } => Ok(token),
-        _ => Err(("credential", "invalid_bearer_credential")),
+    let managed_bearer = || {
+        if selected_service()?.kind != Kind::Bearer {
+            return Err(("credential", "invalid_bearer_credential"));
+        }
+        match credential()? {
+            AccountSecret::Bearer { token } => Ok(token),
+            _ => Err(("credential", "invalid_bearer_credential")),
+        }
     };
     if let Some(operation) = websocket {
         if method.is_some() || path.is_some() || query.is_some() || body.is_some() {
@@ -377,7 +354,7 @@ async fn execute(
             origin,
             connection: &name,
             endpoint: &connection.origin,
-            account,
+            account: &account,
         };
         return websocket::run(
             db,
@@ -427,7 +404,9 @@ async fn execute(
         Kind::Cookies => {
             // Serialize cookie reads, renewal and persistence within this agent worker.
             let _session = SESSION.lock().await;
-            selected_service()?;
+            if selected_service()?.kind != Kind::Cookies {
+                return Err(("authorize", "connection_configuration_changed"));
+            }
             let previous = credential()?;
             let check = &connection.session_check;
             let AccountSecret::Cookies { value } = &previous else {
@@ -440,12 +419,12 @@ async fn execute(
                 };
                 let mut db = db.lock().expect("db lock");
                 if configured_connections(&db)?.get(&name) != Some(connection)
-                    || account_for_agent(&db, connection, agent)? != Some(account)
+                    || account_for_agent(&db, connection, agent)? != account
                 {
                     return Err(("authorize", "connection_configuration_changed"));
                 }
                 if !crate::auth::replace_account_secret(
-                    &mut db, provider, "", agent, account, &previous, &updated,
+                    &mut db, provider, "", agent, &account, &previous, &updated,
                 )
                 .map_err(|_| ("credential", "cookie_store_write_failed"))?
                 {
@@ -468,7 +447,7 @@ async fn execute(
             Ok(result)
         }
         _ => {
-            let secret = crate::auth::request_secret(db, provider, &service, agent, account)
+            let secret = crate::auth::request_secret(db, provider, &service, agent, &account)
                 .await
                 .map_err(|reason| ("credential", reason))?;
             let header = match secret {
@@ -652,13 +631,11 @@ mod tests {
             "shop": {
                 "origin": "https://shop.example",
                 "routes": [{"method":"GET","path":"/products/{id}"}],
-                "account": "household",
                 "credential_service": "shop"
             },
             "catalog": {
                 "origin": "https://catalog.example",
                 "routes": [{"method":"GET","path":"/products"}],
-                "account": "reader",
                 "credential_service": "catalog"
             }
         })
@@ -721,7 +698,6 @@ mod tests {
                 label: None,
                 all_agents: false,
                 agents: vec!["family".into()],
-                defaults: vec![],
             },
             Some(&AccountSecret::Cookies { value: "[]".into() }),
         )
@@ -747,7 +723,7 @@ mod tests {
             json!({"action":"request","connection":"shop","method":"GET","path":"/products/42"});
         assert_eq!(
             execute(&db, "unbound", Some("U1"), ("C1", "1"), &request).await,
-            Err(("authorize", "connection_unavailable"))
+            Err(("credential", "credential_account_unavailable"))
         );
         let mut request = request;
         request["path"] = json!("/products/42%2fcheckout");
@@ -765,7 +741,10 @@ mod tests {
     #[test]
     fn http_connections_require_a_managed_credential() {
         let mut config = fixtures();
-        config["catalog"].as_object_mut().unwrap().remove("account");
+        config["catalog"]
+            .as_object_mut()
+            .unwrap()
+            .remove("credential_service");
         assert!(parse(config).is_err());
     }
 
@@ -812,7 +791,6 @@ mod tests {
             label: None,
             all_agents: false,
             agents: vec!["family".into()],
-            defaults: vec![],
         };
         let provider = "shop";
         let endpoint = "https://shop.example";
@@ -908,7 +886,6 @@ mod tests {
                 label: None,
                 all_agents: false,
                 agents: vec!["family".into()],
-                defaults: vec![],
             },
             Some(&AccountSecret::Header {
                 value: "fixture".into(),
@@ -917,19 +894,12 @@ mod tests {
         .unwrap();
         assert_eq!(
             account_for_agent(&db, catalog, "family"),
-            Ok(Some("reader"))
+            Ok("reader".into())
         );
-        assert_eq!(account_for_agent(&db, catalog, "adrian"), Ok(None));
-        crate::credential_services::seed(
-            &db,
-            &crate::agents::id(),
-            json!({"catalog":{"kind":"bearer"}}),
+        assert_eq!(
+            account_for_agent(&db, catalog, "adrian"),
+            Err(("credential", "credential_account_unavailable"))
         );
-        crate::diagnostics::TURN
-            .scope(723, async {
-                assert_eq!(account_for_agent(&db, catalog, "family"), Ok(None));
-            })
-            .await;
     }
 
     #[tokio::test]
@@ -964,7 +934,6 @@ mod tests {
                 label: None,
                 all_agents: false,
                 agents: vec!["family".into()],
-                defaults: vec![],
             },
             Some(&AccountSecret::Bearer {
                 token: "fixture-token".into(),
@@ -975,7 +944,7 @@ mod tests {
         let request = json!({"action":"request","connection":"catalog","websocket":{"action":"connect","duration_ms":0}});
         assert_eq!(
             execute(&db, "adrian", Some("U1"), ("C1", "1"), &request).await,
-            Err(("authorize", "connection_unavailable"))
+            Err(("credential", "credential_account_unavailable"))
         );
         db.lock()
             .unwrap()

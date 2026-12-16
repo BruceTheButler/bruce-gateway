@@ -18,7 +18,6 @@ const MAX_FRAME: u64 = 512 * 1024;
 const MAX_TOOLS_LIST_FRAME: u64 = 8 * 1024 * 1024;
 
 const CREDENTIAL_LABEL: &str = "_bruce_credential_label";
-const ACCOUNT_ARGUMENT: &str = "_bruce_account";
 
 const CONNECTOR_DIR: &str = "/opt/bruce-mcp";
 #[derive(Default)]
@@ -39,7 +38,7 @@ pub struct Server {
     bearer: Option<BearerSetup>,
     credential_output: Option<CredentialOutput>,
     password_auth: Option<PasswordSetup>,
-    accounts: Vec<(String, bool)>,
+    account: Option<String>,
     tools: BTreeMap<String, Tool>,
     stateful_connection: Option<tokio::sync::Mutex<Option<Connection>>>,
 }
@@ -511,41 +510,28 @@ async fn catalog_in(db: &crate::Db, connector_dir: &str) -> Vec<Server> {
             }
             server.service = Some(service.clone());
         }
-        if let Some(service) = &server.service {
-            let accounts = crate::auth::service_accounts(
-                &db.lock().expect("db lock"),
-                server.account_owner(),
-                service,
-                &crate::agents::id(),
-            );
-            match accounts {
-                Ok(accounts) => server.accounts = accounts,
-                Err(error) => {
-                    log_account_lookup_failure(&server.name, &error);
+        if server.service.is_some() {
+            match server.selected_account(db) {
+                Ok(account) => server.account = Some(account),
+                Err(reason) => {
+                    crate::diagnostics::event(&server.name, "mcp_credential", reason);
                     continue;
                 }
             }
-            if !server.accounts.is_empty() {
-                if let Some(setup) = &server.bearer {
-                    server
-                        .secret_files
-                        .remove(&format!("{}_FILE", setup.token_env));
-                }
-                if let Some(setup) = &server.password_auth {
-                    server
-                        .secret_files
-                        .remove(&format!("{}_FILE", setup.username_env));
-                    server
-                        .secret_files
-                        .remove(&format!("{}_FILE", setup.password_env));
-                }
-                server.stateful_connection = None;
-            } else if (server.password_auth.is_some() || server.remote_url.is_some())
-                && server.secret_files.is_empty()
-            {
-                crate::diagnostics::event(&server.name, "mcp_credential", "account_unavailable");
-                continue;
+            if let Some(setup) = &server.bearer {
+                server
+                    .secret_files
+                    .remove(&format!("{}_FILE", setup.token_env));
             }
+            if let Some(setup) = &server.password_auth {
+                server
+                    .secret_files
+                    .remove(&format!("{}_FILE", setup.username_env));
+                server
+                    .secret_files
+                    .remove(&format!("{}_FILE", setup.password_env));
+            }
+            server.stateful_connection = None;
         }
         let problem = server.secret_files.values().find_map(|path| {
             use std::io::ErrorKind;
@@ -644,28 +630,27 @@ impl Server {
             .filter(|output| output.tool == tool.name)
     }
 
-    fn select_account(&self, args: &Value) -> Result<Option<&str>, &'static str> {
-        if let Some(requested) = args
-            .get(ACCOUNT_ARGUMENT)
-            .filter(|_| self.managed_target().is_some())
+    fn selected_account(&self, db: &crate::Db) -> Result<String, &'static str> {
+        crate::auth::select_account(
+            &db.lock().expect("db lock"),
+            self.account_owner(),
+            &crate::agents::id(),
+        )
+        .map_err(|error| {
+            if let crate::auth::SelectionError::Lookup(cause) = &error {
+                log_account_lookup_failure(&self.name, cause);
+            }
+            error.reason()
+        })
+    }
+
+    fn check_selected_account(&self, db: &crate::Db) -> Result<(), &'static str> {
+        if let Some(account) = &self.account
+            && self.selected_account(db)? != *account
         {
-            return self
-                .accounts
-                .iter()
-                .find(|(account, _)| requested.as_str() == Some(account))
-                .map(|(account, _)| Some(account.as_str()))
-                .ok_or("Requested account is unavailable for this agent.");
+            return Err("account_access_changed");
         }
-        if self.accounts.is_empty() {
-            return Ok(None);
-        }
-        if let Some((account, _)) = self.accounts.iter().find(|(_, default)| *default) {
-            return Ok(Some(account));
-        }
-        if let [(account, _)] = self.accounts.as_slice() {
-            return Ok(Some(account));
-        }
-        Err("Multiple accounts are available. Ask the user which account to use.")
+        Ok(())
     }
 
     fn tool_policy(&self, name: &str) -> ToolPolicy {
@@ -722,16 +707,7 @@ impl Server {
     }
 
     async fn discover(&self, db: &crate::Db) -> Option<BTreeMap<String, Tool>> {
-        let mut conn = Connection::initialize(
-            self,
-            db,
-            self.accounts
-                .iter()
-                .find(|(_, default)| *default)
-                .or_else(|| self.accounts.first())
-                .map(|(account, _)| account.as_str()),
-        )
-        .await?;
+        let mut conn = Connection::initialize(self, db, self.account.as_deref()).await?;
         let mut tools = BTreeMap::new();
         let mut params = json!({});
         let mut seen = BTreeSet::new();
@@ -743,20 +719,6 @@ impl Server {
                     continue;
                 }
                 let tool: Tool = serde_json::from_value(entry.clone()).ok()?;
-                if !self.accounts.is_empty()
-                    && ((!tool.input_schema["properties"].is_object()
-                        && !tool.input_schema["properties"].is_null())
-                        || tool.input_schema["properties"]
-                            .get(ACCOUNT_ARGUMENT)
-                            .is_some())
-                {
-                    crate::diagnostics::event(
-                        &self.name,
-                        "mcp_discovery",
-                        "reserved_account_argument",
-                    );
-                    continue;
-                }
                 if self.credential_output(&tool).is_some()
                     && ((!tool.input_schema["properties"].is_object()
                         && !tool.input_schema["properties"].is_null())
@@ -801,13 +763,6 @@ impl Server {
                 tool.description.clone()
             };
             let mut input_schema = tool.input_schema.clone();
-            if !self.accounts.is_empty() {
-                let accounts: Vec<_> = self.accounts.iter().map(|(name, _)| name).collect();
-                input_schema["properties"][ACCOUNT_ARGUMENT] = json!({
-                    "type":"string","enum":accounts,
-                    "description":"Integration account explicitly selected by the user. If several are available, omit to use the configured default. If there is no default, ask the user which account to use."
-                });
-            }
             if self.credential_output(tool).is_some() {
                 input_schema["properties"][CREDENTIAL_LABEL] = json!({
                     "type":"string","description":"Label for the new saved credential in Settings"
@@ -889,41 +844,14 @@ impl Server {
         if !args.is_object() || args.to_string().len() > 256 * 1024 {
             return fail("invalid_arguments", "Invalid or oversized MCP arguments.");
         }
-        if let Some(service) = &self.service {
-            let current = crate::auth::service_accounts(
-                &db.lock().expect("db lock"),
-                self.account_owner(),
-                service,
-                &crate::agents::id(),
+        if let Err(reason) = self.check_selected_account(db) {
+            return fail(
+                reason,
+                "Could not select a single integration credential for this agent.",
             );
-            let accounts = match current {
-                Ok(accounts) => accounts,
-                Err(error) => {
-                    log_account_lookup_failure(&self.name, &error);
-                    return fail(
-                        "account_lookup_failed",
-                        "Could not read the integration accounts.",
-                    );
-                }
-            };
-            if accounts != self.accounts {
-                return fail(
-                    "account_access_changed",
-                    "Integration accounts changed. Start a new turn.",
-                );
-            }
         }
-        let account = match self.select_account(args) {
-            Ok(account) => account,
-            Err(message) => return fail("account_selection_required", message),
-        };
+        let account = self.account.as_deref();
         let mut upstream_args = args.clone();
-        if account.is_some() {
-            upstream_args
-                .as_object_mut()
-                .expect("validated args")
-                .remove(ACCOUNT_ARGUMENT);
-        }
         if output.is_some() {
             upstream_args
                 .as_object_mut()
@@ -954,6 +882,12 @@ impl Server {
             return fail(
                 "account_admin_required",
                 "Settings administrator access changed during approval.",
+            );
+        }
+        if let Err(reason) = self.check_selected_account(db) {
+            return fail(
+                reason,
+                "Could not select a single integration credential for this agent.",
             );
         }
         self.call_upstream(db, tool, &upstream_args, account, output.zip(label))
@@ -1067,7 +1001,6 @@ impl Server {
                 label: Some(label.into()),
                 all_agents: false,
                 agents: vec![agent],
-                defaults: vec![],
             };
             let secret = crate::auth::AccountSecret::Bearer {
                 token: token.into(),
@@ -1684,7 +1617,6 @@ for line in sys.stdin:
                     label: None,
                     all_agents: true,
                     agents: vec![],
-                    defaults: vec![],
                 },
                 Some(&crate::auth::AccountSecret::Bearer {
                     token: format!("fixture-{name}"),
@@ -1692,22 +1624,22 @@ for line in sys.stdin:
             )
             .unwrap();
         }
+        assert!(
+            rt.block_on(catalog_in(&db, directory.to_str().unwrap()))
+                .is_empty()
+        );
+        db.lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO integration_account_grants VALUES ('fixture','','work',?1)",
+                [crate::agents::id()],
+            )
+            .unwrap();
         let servers = rt.block_on(catalog_in(&db, directory.to_str().unwrap()));
         let server = &servers[0];
         let tool = server.find("fixture__first").unwrap();
         let call = |args: Value| rt.block_on(server.call(&db, ("D1", "1.0"), None, tool, &args));
-        assert_eq!(
-            call(json!({}))["error"],
-            "Multiple accounts are available. Ask the user which account to use."
-        );
-        assert_eq!(
-            call(json!({"_bruce_account":"missing"}))["error"],
-            "Requested account is unavailable for this agent."
-        );
-        assert_eq!(
-            call(json!({"_bruce_account":"work"})),
-            json!({"untrusted_mcp_text":["work"]})
-        );
+        assert_eq!(call(json!({})), json!({"untrusted_mcp_text":["work"]}));
         db.lock()
             .unwrap()
             .execute(
@@ -1716,17 +1648,11 @@ for line in sys.stdin:
                 [],
             )
             .unwrap();
-        let failure = rt.block_on(crate::diagnostics::TURN.scope(
-            727,
-            server.call(
-                &db,
-                ("D1", "1.0"),
-                None,
-                tool,
-                &json!({"_bruce_account":"work"}),
-            ),
-        ));
-        assert_eq!(failure["error"], "Could not read the integration accounts.");
+        let failure = rt.block_on(
+            crate::diagnostics::TURN
+                .scope(727, server.call(&db, ("D1", "1.0"), None, tool, &json!({}))),
+        );
+        assert!(failure.get("error").is_some());
         db.lock().unwrap().execute(
             "UPDATE integration_accounts SET secret=json_object('kind','bearer','token','fixture-work')
               WHERE service='fixture' AND account='work'",
@@ -1796,7 +1722,7 @@ for line in sys.stdin:
             bearer: None,
             credential_output: None,
             password_auth: None,
-            accounts: Vec::new(),
+            account: None,
             tools: BTreeMap::new(),
             stateful_connection: None,
         };

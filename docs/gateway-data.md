@@ -40,7 +40,7 @@ the unversioned agent-scoping migration.
 | Verified browser identities and Slack identity links | Always global | These describe people and Slack workspace memberships. A link does not confer access to an agent. |
 | Existing Settings integration tokens | Managed account store | Migration 003 imports MCP bearer tokens as shared accounts for the original connector and endpoint. Linked HTTP bearer tokens retain their existing identity checks in the same store. |
 
-| Managed integration accounts | User-selected agent grants | Each account belongs to a named credential service. Agents can share it, use separate accounts, or have several eligible accounts with a per-agent default. |
+| Managed integration accounts | User-selected agent grants | Each account belongs to a named credential service. Agents can share it, use separate accounts, or restrict a credential to named agents. |
 
 ## Persistent data outside SQLite
 
@@ -58,13 +58,15 @@ the unversioned agent-scoping migration.
 Ask Bruce to connect the MCP integration and open the accounts link in
 Settings. A Settings administrator can save an account with access for all
 agents running the matching connection, or select specific agents. To change
-access or defaults for an existing account, leave the credential input blank.
+access for an existing account, leave the credential input blank.
 Clearing all agent access disables the account for gateway calls.
 
-With several eligible accounts, use an account named by the user or the
-agent's configured default. A sole eligible account is used automatically.
-If there is no default and no selection, the gateway requests a choice.
-The connector's tool and Slack approval policies still apply.
+MCP, authenticated HTTP and HTTPS Git registrations name a `credential_service`.
+The gateway uses the sole credential explicitly granted to the agent when
+one exists. If none exists, it uses the sole credential available to all
+agents. A tie at either applicable priority or the absence of an eligible
+credential causes the call to fail. Connector and Slack approval policies
+still apply.
 
 ### Named credential services
 
@@ -127,22 +129,21 @@ inline OAuth profiles and connector-to-connector OAuth aliases. If old
 protocol-specific credential names collide, the HTTP name receives a
 distinct suffix or prefix so the migration keeps the credentials separate.
 
-Migration 012 removes stored service destinations and moves credentials, grants
-and defaults into the service namespace. A legacy service with multiple account endpoints must be split into named
-services before migrating. The migration aborts on ambiguity and preserves
+Migration 012 removes stored service destinations and moves credentials and grants
+into the service namespace. Stored defaults have no effect on selection. Split
+a legacy service with multiple account endpoints into distinct named services
+before migrating. The migration aborts on ambiguity and preserves
 the existing credentials.
 
 For HTTPS Git, set `credential_service` on the repository registration. The
-registered remote supplies the destination. Git uses the agent's default
-account or its sole eligible account. OAuth and bearer credentials use a Bearer
-header by default. Set `token_username` if the server expects a token as the
+registered remote supplies the destination. OAuth and bearer credentials use
+a Bearer header by default. Set `token_username` if the server expects a token as the
 Basic password. Username/password credentials use Basic. A custom header
 credential uses the registration's `credential_header`. Cookie credentials
 use a temporary cookie jar scoped to the remote host, with cookie paths and
 expiry preserved.
 
-An authenticated HTTP connection names a `credential_service` and `account`.
-The selected credential determines how the gateway authenticates the request.
+For authenticated HTTP, the selected credential determines how the gateway authenticates the request.
 OAuth and stored tokens use Bearer, and username/password credentials use
 Basic. Custom header credentials use `credential_header` when supplied and
 default to `Authorization`. Cookie credentials use per-request cookie matching

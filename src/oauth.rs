@@ -229,25 +229,6 @@ pub async fn redeem(
 
 static REFRESH: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-pub fn eligible_accounts(
-    db: &rusqlite::Connection,
-    service: &str,
-    endpoint: &str,
-    agent: &str,
-    profile: &Profile,
-) -> rusqlite::Result<Vec<(String, bool)>> {
-    let mut matching = Vec::new();
-    for (account, default) in auth::eligible_accounts(db, service, endpoint, agent)? {
-        if matches!(
-            auth::account_secret(db, service, endpoint, agent, &account)?,
-            Some(AccountSecret::OAuth(grant)) if &grant.profile == profile
-        ) {
-            matching.push((account, default));
-        }
-    }
-    Ok(matching)
-}
-
 pub async fn access_token(
     db: &crate::Db,
     client: &Client,
@@ -407,27 +388,14 @@ mod tests {
                 crate::init(&db).unwrap();
                 save_account(&mut db, "reports", endpoint, &AccountAccess {
                     account: "fixture".into(), label: Some("Fixture".into()), all_agents: false,
-                    agents: vec![crate::agents::id()], defaults: vec![crate::agents::id()],
+                    agents: vec![crate::agents::id()],
                 }, Some(&secret)).unwrap();
-            }
-            {
-                let mut db = db.lock().unwrap();
-                let agent = crate::agents::id();
-                save_account(&mut db, "reports", endpoint, &AccountAccess {
-                    account: "legacy".into(), label: None, all_agents: false,
-                    agents: vec![agent.clone()], defaults: vec![agent.clone()],
-                }, Some(&AccountSecret::Bearer { token: "old".into() })).unwrap();
-                assert_eq!(
-                    eligible_accounts(&db, "reports", endpoint, &agent, &profile).unwrap(),
-                    [("fixture".into(), false)]
-                );
             }
             for _ in 0..2 {
                 assert_eq!(access_token(&db, &client, "reports", endpoint, &profile, "fixture").await.unwrap(), "second");
             }
             let db = db.lock().unwrap();
-            let accounts = account_access(&db, "reports", endpoint).unwrap();
-            assert_eq!(accounts[1].defaults, [crate::agents::id()]);
+            assert_eq!(account_access(&db, "reports", endpoint).unwrap().len(), 1);
             let Some(AccountSecret::OAuth(grant)) = auth::account_secret(&db, "reports", endpoint,
                 &crate::agents::id(), "fixture").unwrap() else { panic!("missing grant") };
             assert_eq!(grant.refresh_token.as_deref(), Some("keep"));

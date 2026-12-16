@@ -835,10 +835,13 @@ mod tests {
             "https://settings.example.com".parse().unwrap(),
         );
         let shared_payload = || {
-            Ok(Json(serde_json::from_value(json!({
-                "access":{"account":"","label":"Household","all_agents":true,"agents":[],"defaults":[]},
-                "secret":{"kind":"bearer","token":"fixture-shared-token"}
-            })).unwrap()))
+            Ok(Json(
+                serde_json::from_value(json!({
+                    "access":{"account":"","label":"Household","all_agents":true,"agents":[]},
+                    "secret":{"kind":"bearer","token":"fixture-shared-token"}
+                }))
+                .unwrap(),
+            ))
         };
         assert_eq!(
             managed::save(
@@ -876,7 +879,7 @@ mod tests {
         assert_eq!(
             managed::save(State(web.clone()), Path("fixture".into()), context(), headers.clone(),
                 Ok(Json(serde_json::from_value(json!({
-                    "access":{"account":account,"label":"Home metrics","all_agents":true,"agents":[],"defaults":[]}
+                    "access":{"account":account,"label":"Home metrics","all_agents":true,"agents":[]}
                 })).unwrap()))).await.status(), StatusCode::OK
         );
         {

@@ -14,21 +14,45 @@ local_remote = not offline and target.startswith('/')
 os.environ.update(GIT_TERMINAL_PROMPT='0', GIT_NO_REPLACE_OBJECTS='1',
                   GIT_LFS_SKIP_SMUDGE='1', GIT_OPTIONAL_LOCKS='0',
                   GIT_ALLOW_PROTOCOL='file' if offline or local_remote else 'https:ssh:git')
+managed_https = not offline and target.startswith('https://') and 'GIT_CONFIG_COUNT' in os.environ
 if offline:
     os.environ.update(HOME='/tmp', GIT_CONFIG_NOSYSTEM='1', GIT_CONFIG_GLOBAL='/dev/null')
 
 
 def git(*args, cwd=None, failure=32, bundle_transport=False, receiver_hooks=False):
     options = [] if receiver_hooks else ['-c', 'core.hooksPath=/dev/null']
-    result = subprocess.run(
-        ['git', '--no-pager', *options,
-         '-c', 'core.fsmonitor=false', *args],
-        cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=90,
-        env=dict(os.environ, GIT_ALLOW_PROTOCOL='file') if bundle_transport else None,
-    )
-    if result.returncode:
-        sys.exit(failure)
-    return result.stdout
+    classify = managed_https and failure in (28, 30)
+    with tempfile.TemporaryFile() as errors:
+        result = subprocess.run(
+            ['git', '--no-pager', *options,
+             '-c', 'core.fsmonitor=false', *args],
+            cwd=cwd, stdout=subprocess.PIPE,
+            stderr=errors if classify else subprocess.DEVNULL, timeout=90,
+            env=dict(os.environ, GIT_ALLOW_PROTOCOL='file', LC_ALL='C') if bundle_transport
+            else dict(os.environ, LC_ALL='C'),
+        )
+        if result.returncode:
+            if classify:
+                errors.seek(max(0, errors.tell() - 8192))
+                sys.exit(https_failure(errors.read().lower(), failure))
+            sys.exit(failure)
+        return result.stdout
+
+
+def https_failure(message, fallback):
+    if (re.search(rb'requested url returned error: (401|403)\b', message)
+            or b'authentication failed' in message
+            or b'could not read username' in message):
+        return 35
+    if b'could not resolve host' in message or b'could not resolve proxy' in message:
+        return 36
+    if any(marker in message for marker in (
+            b'ssl certificate', b'server certificate', b'ssl connect error',
+            b'gnutls_handshake', b'tls handshake')):
+        return 37
+    if b'failed to connect' in message or b'connection timed out' in message:
+        return 38
+    return fallback
 
 
 def sha(value):

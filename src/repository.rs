@@ -378,22 +378,8 @@ async fn git_credential(
         let service = crate::credential_services::lookup(&conn, &agent, name)
             .map_err(|_| "credential_service_lookup_failed")?
             .ok_or("git_credential_service_unavailable")?;
-        let accounts = crate::auth::service_accounts(&conn, name, &service, &agent)
-            .map_err(|_| "git_account_lookup_failed")?;
-        let account = accounts
-            .iter()
-            .find(|(_, default)| *default)
-            .or(match accounts.as_slice() {
-                [account] => Some(account),
-                _ => None,
-            })
-            .ok_or(if accounts.is_empty() {
-                "git_credential_account_unavailable"
-            } else {
-                "git_credential_default_required"
-            })?
-            .0
-            .clone();
+        let account =
+            crate::auth::select_account(&conn, name, &agent).map_err(|error| error.reason())?;
         (service, account)
     };
     crate::auth::request_secret(db, name, &service, &agent, &account).await

@@ -149,17 +149,12 @@ pub(super) fn validate_access(access: &mut AccountAccess) -> ResultWeb<()> {
     let agents = crate::agents::configured_ids().map_err(|_| CONNECTION_UNAVAILABLE)?;
     access.agents.sort_unstable();
     access.agents.dedup();
-    access.defaults.sort_unstable();
-    access.defaults.dedup();
     if (!access.account.is_empty() && !crate::auth::valid_account(&access.account))
         || access.label.as_mut().is_some_and(|label| {
             *label = label.trim().to_owned();
             label.is_empty() || label.chars().count() > 80 || label.chars().any(char::is_control)
         })
         || access.agents.iter().any(|agent| !agents.contains(agent))
-        || access.defaults.iter().any(|agent| {
-            !agents.contains(agent) || (!access.all_agents && !access.agents.contains(agent))
-        })
     {
         return Err(invalid);
     }

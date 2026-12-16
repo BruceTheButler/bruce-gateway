@@ -205,7 +205,6 @@ mod tests {
         assert_eq!(device_mcp.len(), 1);
         assert_eq!(device_mcp[0].label.as_deref(), Some("Device MCP"));
         assert_eq!(device_mcp[0].agents, ["primary"]);
-        assert_eq!(device_mcp[0].defaults, ["primary"]);
         assert_eq!(mcp["github-device"]["credential_service"], "github-device");
         let imported = mcp["github"]["credential_service"].as_str().unwrap();
         assert!(services.contains_key(imported));
@@ -241,7 +240,6 @@ mod tests {
         assert!(mcp["disabled"].get("credential_service").is_none());
         let accounts = crate::auth::account_access(&db, "shop", "").unwrap();
         assert_eq!(accounts[0].label.as_deref(), Some("Shop"));
-        assert_eq!(accounts[0].defaults, ["primary"]);
         assert!(matches!(
             crate::auth::account_secret(&db, "shop", "", "primary", "fixture").unwrap(),
             Some(crate::auth::AccountSecret::Bearer { token }) if token == "fixture-token"
@@ -368,7 +366,7 @@ mod tests {
                     "primary"
                 )
                 .unwrap(),
-                vec![("first".into(), false)]
+                vec![("first".into(), true)]
             );
         }
     }

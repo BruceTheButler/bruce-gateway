@@ -3,7 +3,7 @@ use super::*;
 pub fn spec() -> Value {
     json!({
         "type":"function","name":"integration_credentials",
-        "description":"List managed credentials, edit labels, agent access and defaults, or delete credentials. Use in a private Slack DM with a linked Settings administrator. Changes require Slack approval. Never pass secrets. For manual secret entry use connect_integration.",
+        "description":"List managed credentials, edit labels and agent access, or delete credentials. Use in a private Slack DM with a linked Settings administrator. Changes require Slack approval. Never pass secrets. For manual secret entry use connect_integration.",
         "inputSchema":{"type":"object","additionalProperties":false,"required":["action"],"properties":{
             "action":{"type":"string","enum":["list","update","delete"]},
             "connector":{"type":"string"},
@@ -11,8 +11,7 @@ pub fn spec() -> Value {
             "account":{"type":"string","description":"Stable account ID from list"},
             "label":{"type":"string"},
             "all_agents":{"type":"boolean"},
-            "agents":{"type":"array","items":{"type":"string"}},
-            "defaults":{"type":"array","items":{"type":"string"}}
+            "agents":{"type":"array","items":{"type":"string"}}
         }}
     })
 }
@@ -27,7 +26,6 @@ struct Input {
     label: Option<String>,
     all_agents: Option<bool>,
     agents: Option<Vec<String>>,
-    defaults: Option<Vec<String>>,
 }
 
 pub fn authorized(db: &Connection, sender: &str) -> bool {
@@ -109,7 +107,6 @@ pub async fn call(
                         label: input.label.or_else(|| current.label.clone()),
                         all_agents: input.all_agents.unwrap_or(current.all_agents),
                         agents: input.agents.unwrap_or_else(|| current.agents.clone()),
-                        defaults: input.defaults.unwrap_or_else(|| current.defaults.clone()),
                     };
                     validate_access(&mut next)?;
                     Some(next)

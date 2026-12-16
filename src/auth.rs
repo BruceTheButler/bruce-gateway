@@ -33,24 +33,38 @@ impl AccountSecret {
     }
 }
 
-pub fn service_accounts(
-    db: &rusqlite::Connection,
-    name: &str,
-    service: &crate::credential_services::Service,
-    agent: &str,
-) -> rusqlite::Result<Vec<(String, bool)>> {
-    if let Some(profile) = &service.oauth {
-        return crate::oauth::eligible_accounts(db, name, "", agent, profile);
-    }
-    let mut compatible = Vec::new();
-    for (account, is_default) in eligible_accounts(db, name, "", agent)? {
-        if account_secret(db, name, "", agent, &account)?
-            .is_some_and(|secret| secret.matches_kind(&service.kind))
-        {
-            compatible.push((account, is_default));
+#[derive(Debug)]
+pub enum SelectionError {
+    Lookup(rusqlite::Error),
+    Unavailable,
+    Ambiguous,
+}
+
+impl SelectionError {
+    pub fn reason(&self) -> &'static str {
+        match self {
+            Self::Lookup(_) => "credential_account_lookup_failed",
+            Self::Unavailable => "credential_account_unavailable",
+            Self::Ambiguous => "credential_accounts_ambiguous",
         }
     }
-    Ok(compatible)
+}
+
+pub fn select_account(
+    db: &rusqlite::Connection,
+    service: &str,
+    agent: &str,
+) -> Result<String, SelectionError> {
+    let accounts = eligible_accounts(db, service, "", agent).map_err(SelectionError::Lookup)?;
+    let has_specific = accounts.iter().any(|(_, specific)| *specific);
+    let mut candidates = accounts
+        .into_iter()
+        .filter(|(_, specific)| *specific == has_specific);
+    let (account, _) = candidates.next().ok_or(SelectionError::Unavailable)?;
+    if candidates.next().is_some() {
+        return Err(SelectionError::Ambiguous);
+    }
+    Ok(account)
 }
 
 /// Resolve the grant into the credential used on the wire.
@@ -149,7 +163,6 @@ pub struct AccountAccess {
     pub label: Option<String>,
     pub all_agents: bool,
     pub agents: Vec<String>,
-    pub defaults: Vec<String>,
 }
 
 pub fn valid_account(name: &str) -> bool {
@@ -188,23 +201,14 @@ pub fn save_account(
     )? == 0 {
         return Err(rusqlite::Error::QueryReturnedNoRows);
     }
-    for table in ["integration_account_grants", "integration_account_defaults"] {
-        tx.execute(
-            &format!("DELETE FROM {table} WHERE service=?1 AND endpoint=?2 AND account=?3"),
-            params![service, endpoint, access.account],
-        )?;
-    }
+    tx.execute(
+        "DELETE FROM integration_account_grants WHERE service=?1 AND endpoint=?2 AND account=?3",
+        params![service, endpoint, access.account],
+    )?;
     for agent in &access.agents {
         tx.execute(
             "INSERT INTO integration_account_grants VALUES (?1,?2,?3,?4)",
             params![service, endpoint, access.account, agent],
-        )?;
-    }
-    for agent in &access.defaults {
-        tx.execute(
-            "INSERT INTO integration_account_defaults VALUES (?1,?2,?3,?4)
-             ON CONFLICT(service,endpoint,agent_id) DO UPDATE SET account=excluded.account",
-            params![service, endpoint, agent, access.account],
         )?;
     }
     tx.commit()
@@ -222,16 +226,10 @@ pub fn account_access(
     let mut grants = db.prepare(
         "SELECT agent_id FROM integration_account_grants WHERE service=?1 AND endpoint=?2 AND account=?3 ORDER BY agent_id",
     )?;
-    let mut defaults = db.prepare(
-        "SELECT agent_id FROM integration_account_defaults WHERE service=?1 AND endpoint=?2 AND account=?3 ORDER BY agent_id",
-    )?;
     statement
         .query_map([service, endpoint], |row| {
             let account: String = row.get(0)?;
             let agents = grants
-                .query_map([service, endpoint, &account], |r| r.get(0))?
-                .collect::<rusqlite::Result<_>>()?;
-            let defaults = defaults
                 .query_map([service, endpoint, &account], |r| r.get(0))?
                 .collect::<rusqlite::Result<_>>()?;
             Ok(AccountAccess {
@@ -239,7 +237,6 @@ pub fn account_access(
                 all_agents: row.get(1)?,
                 label: row.get(2)?,
                 agents,
-                defaults,
             })
         })?
         .filter(|row| {
@@ -256,13 +253,11 @@ pub fn eligible_accounts(
     agent: &str,
 ) -> rusqlite::Result<Vec<(String, bool)>> {
     let mut statement = db.prepare(
-        "SELECT a.account,COALESCE(d.account=a.account,0)
+        "SELECT a.account,g.agent_id IS NOT NULL
          FROM integration_accounts a
-         LEFT JOIN integration_account_defaults d
-           ON d.service=a.service AND d.endpoint=a.endpoint AND d.agent_id=?3
-         WHERE a.service=?1 AND a.endpoint=?2 AND
-           (a.all_agents OR EXISTS(SELECT 1 FROM integration_account_grants g
-             WHERE g.service=a.service AND g.endpoint=a.endpoint AND g.account=a.account AND g.agent_id=?3))
+         LEFT JOIN integration_account_grants g
+           ON g.service=a.service AND g.endpoint=a.endpoint AND g.account=a.account AND g.agent_id=?3
+         WHERE a.service=?1 AND a.endpoint=?2 AND (a.all_agents OR g.agent_id IS NOT NULL)
          ORDER BY a.account",
     )?;
     statement
@@ -372,45 +367,64 @@ mod tests {
         assert!(request_header_name("Host").is_err());
     }
 
-    #[tokio::test]
-    async fn stale_default_is_excluded_and_cannot_be_resolved_with_the_wrong_scheme() {
+    #[test]
+    fn selection_prefers_one_explicit_grant_and_rejects_ties() {
         let mut db = rusqlite::Connection::open_in_memory().unwrap();
         crate::init(&db).unwrap();
-        let mut access = AccountAccess {
-            account: "old".into(),
-            label: None,
-            all_agents: true,
-            agents: vec![],
-            defaults: vec!["primary".into()],
-        };
-        let password = AccountSecret::Password {
-            username: "fixture".into(),
-            password: "fixture".into(),
-        };
-        save_account(&mut db, "fixture", "", &access, Some(&password)).unwrap();
-        access.account = "current".into();
-        access.defaults.clear();
-        let bearer = AccountSecret::Bearer {
+        assert!(matches!(
+            select_account(&db, "fixture", "primary"),
+            Err(SelectionError::Unavailable)
+        ));
+        let secret = AccountSecret::Bearer {
             token: "fixture".into(),
         };
-        save_account(&mut db, "fixture", "", &access, Some(&bearer)).unwrap();
-        let service = crate::credential_services::Service {
-            kind: crate::credential_services::Kind::Bearer,
-            oauth: None,
-        };
-        assert_eq!(
-            service_accounts(&db, "fixture", &service, "primary").unwrap(),
-            vec![("current".into(), false)]
-        );
-        let db = crate::Db::new(std::sync::Mutex::new(db));
-        assert!(matches!(
-            request_secret(&db, "fixture", &service, "primary", "old").await,
-            Err("credential_service_kind_mismatch")
-        ));
+        for (account, all_agents, agents) in [
+            ("global", true, vec![]),
+            ("explicit", false, vec!["primary".into()]),
+            ("second-global", true, vec![]),
+            ("second-explicit", false, vec!["primary".into()]),
+        ] {
+            save_account(
+                &mut db,
+                "fixture",
+                "",
+                &AccountAccess {
+                    account: account.into(),
+                    label: None,
+                    all_agents,
+                    agents,
+                },
+                Some(&secret),
+            )
+            .unwrap();
+            match account {
+                "global" => {
+                    assert_eq!(select_account(&db, "fixture", "primary").unwrap(), "global")
+                }
+                "explicit" => assert_eq!(
+                    select_account(&db, "fixture", "primary").unwrap(),
+                    "explicit"
+                ),
+                "second-global" => {
+                    assert_eq!(
+                        select_account(&db, "fixture", "primary").unwrap(),
+                        "explicit"
+                    );
+                    assert!(matches!(
+                        select_account(&db, "fixture", "secondary"),
+                        Err(SelectionError::Ambiguous)
+                    ));
+                }
+                _ => assert!(matches!(
+                    select_account(&db, "fixture", "primary"),
+                    Err(SelectionError::Ambiguous)
+                )),
+            }
+        }
     }
 
     #[test]
-    fn grants_and_defaults_follow_the_agent_and_endpoint() {
+    fn explicit_grants_follow_the_agent_and_endpoint() {
         let mut db = rusqlite::Connection::open_in_memory().unwrap();
         crate::init(&db).unwrap();
         let endpoint = "https://metrics.example/";
@@ -422,14 +436,12 @@ mod tests {
             label: None,
             all_agents: true,
             agents: vec![],
-            defaults: vec![],
         };
         let mut private = AccountAccess {
             account: "work".into(),
             label: None,
             all_agents: false,
             agents: vec!["primary".into()],
-            defaults: vec!["primary".into()],
         };
         save_account(&mut db, "fixture", endpoint, &global, Some(&token)).unwrap();
         save_account(&mut db, "fixture", endpoint, &private, Some(&token)).unwrap();
@@ -453,7 +465,6 @@ mod tests {
         );
 
         private.agents.clear();
-        private.defaults.clear();
         save_account(&mut db, "fixture", endpoint, &private, None).unwrap();
         assert!(
             account_secret(&db, "fixture", endpoint, "primary", "work")
