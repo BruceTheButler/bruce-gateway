@@ -120,7 +120,10 @@ pub struct Grant {
 
 impl Grant {
     pub fn client_secret_for(self, profile: &Profile) -> Option<String> {
-        (&self.profile == profile).then_some(self.client_secret)
+        (self.profile.client_id == profile.client_id
+            && self.profile.token_url == profile.token_url
+            && self.profile.authorization_url == profile.authorization_url)
+            .then_some(self.client_secret)
     }
 }
 
@@ -386,6 +389,32 @@ mod tests {
     use super::*;
     use crate::auth::{AccountAccess, account_access, save_account};
     use axum::{Json, Router, body::Bytes, routing::post};
+
+    #[test]
+    fn reconnect_reuses_client_secret_after_scope_change() {
+        let profile = Profile {
+            authorization_url: "https://login.example/authorize".into(),
+            token_url: "https://login.example/token".into(),
+            client_id: "fixture-client".into(),
+            scopes: vec!["repo".into()],
+            authorization_params: BTreeMap::new(),
+        };
+        let saved_grant = || Grant {
+            profile: profile.clone(),
+            client_secret: "fixture-secret".into(),
+            access_token: "fixture-token".into(),
+            refresh_token: None,
+            expires_at: None,
+        };
+        let mut updated = profile.clone();
+        updated.scopes.push("read:packages".into());
+        assert_eq!(
+            saved_grant().client_secret_for(&updated).as_deref(),
+            Some("fixture-secret")
+        );
+        updated.token_url = "https://other.example/token".into();
+        assert!(saved_grant().client_secret_for(&updated).is_none());
+    }
 
     #[test]
     fn code_exchange_and_refresh_preserve_the_account() {

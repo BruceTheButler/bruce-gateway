@@ -99,9 +99,12 @@ async function connectOAuth() {
     });
     const result = await response.json();
     if (!response.ok) {
-      throw new Error(result.error === 'oauth_client_secret_required'
-        ? 'Enter the OAuth client secret to authorise this account.'
-        : 'Could not start sign-in. Check the account settings and try again.');
+      if (result.error === 'oauth_client_secret_required') {
+        node('credential-fields').hidden = false;
+        node('secret').focus();
+        throw new Error('Enter the OAuth client secret to authorise this account.');
+      }
+      throw new Error('Could not start sign-in. Check the account settings and try again.');
     }
     node('secret').value = '';
     location.assign(result.authorization_url);
