@@ -6,7 +6,10 @@ use std::{
     io,
     os::unix::fs::DirBuilderExt,
     path::{Path, PathBuf},
-    sync::{Arc, LazyLock, Mutex},
+    sync::{
+        Arc, LazyLock, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 use tokio::{
@@ -16,6 +19,7 @@ use tokio::{
 
 pub const ORIGIN: &str = "voice";
 pub const LIMIT: usize = 64 * 1024;
+static NEXT_CALL: AtomicU64 = AtomicU64::new(1);
 const START_TIMEOUT: Duration = Duration::from_secs(30);
 static ACTIVE: LazyLock<prometheus::IntGauge> = LazyLock::new(|| {
     prometheus::register_int_gauge!(
@@ -121,9 +125,12 @@ pub async fn bridge(
     owner: String,
     expires: Duration,
 ) {
-    ACTIVE.inc();
-    let started = Instant::now();
-    let result = tokio::time::timeout(expires, async {
+    let call = NEXT_CALL.fetch_add(1, Ordering::Relaxed);
+    crate::diagnostics::VOICE_CALL
+        .scope(call, async move {
+            ACTIVE.inc();
+            let started = Instant::now();
+            let result = tokio::time::timeout(expires, async {
         let (mut worker, answer) = match tokio::time::timeout(START_TIMEOUT, async {
             let Some(Message::Text(text)) = control_message(&mut socket).await else {
                 return Err("missing_start");
@@ -140,7 +147,7 @@ pub async fn bridge(
             );
             write_message(
                 worker.get_mut(),
-                json!({"owner":owner,"offer":request.offer}),
+                json!({"call":call,"owner":owner,"offer":request.offer}),
             )
             .await
             .map_err(|_| "worker_write_failed")?;
@@ -210,10 +217,12 @@ pub async fn bridge(
         }
     })
     .await;
-    if result.is_err() {
-        crate::diagnostics::event("voice", "control", "access_expired");
-    }
-    ACTIVE.dec();
+            if result.is_err() {
+                crate::diagnostics::event("voice", "control", "access_expired");
+            }
+            ACTIVE.dec();
+        })
+        .await;
 }
 
 pub async fn serve(
@@ -238,26 +247,41 @@ pub async fn serve(
                 crate::diagnostics::event("voice", "worker_request", "invalid_or_timed_out");
                 return;
             };
-            let Some(owner) = request["owner"].as_str() else {
-                crate::diagnostics::event("voice", "worker_request", "missing_owner");
+            let Some(call) = request["call"].as_u64() else {
+                crate::diagnostics::event("voice", "worker_request", "missing_call");
                 return;
             };
-            let Some(offer) = request["offer"].as_str() else {
-                crate::diagnostics::event("voice", "worker_request", "missing_offer");
-                return;
-            };
-            let acquired = calls
-                .lock()
-                .expect("voice calls lock")
-                .insert(owner.to_owned());
-            if !acquired {
-                let _ = write_message(stream.get_mut(), json!({"error":"call_active"})).await;
-                return;
-            }
-            let _ =
-                crate::codex::voice_call(db, &identity, &slack, owner, offer, stream.into_inner())
+            crate::diagnostics::VOICE_CALL
+                .scope(call, async {
+                    let Some(owner) = request["owner"].as_str() else {
+                        crate::diagnostics::event("voice", "worker_request", "missing_owner");
+                        return;
+                    };
+                    let Some(offer) = request["offer"].as_str() else {
+                        crate::diagnostics::event("voice", "worker_request", "missing_offer");
+                        return;
+                    };
+                    let acquired = calls
+                        .lock()
+                        .expect("voice calls lock")
+                        .insert(owner.to_owned());
+                    if !acquired {
+                        let _ =
+                            write_message(stream.get_mut(), json!({"error":"call_active"})).await;
+                        return;
+                    }
+                    let _ = crate::codex::voice_call(
+                        db,
+                        &identity,
+                        &slack,
+                        owner,
+                        offer,
+                        stream.into_inner(),
+                    )
                     .await;
-            calls.lock().expect("voice calls lock").remove(owner);
+                    calls.lock().expect("voice calls lock").remove(owner);
+                })
+                .await;
         });
     }
 }

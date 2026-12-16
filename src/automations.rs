@@ -301,15 +301,13 @@ fn apply(
             if let Err(error) = definition.validate() {
                 return Ok(json!({"error":error}));
             }
-            if use_current_thread && origin.0 == crate::voice::ORIGIN {
-                crate::diagnostics::event("automation", "update", "voice_delivery_unavailable");
-                return Ok(
-                    json!({"error":"Choose an explicit Slack destination for scheduled delivery."}),
-                );
-            }
             if use_current_thread {
                 job.channel = origin.0.into();
                 job.thread = origin.1.into();
+            }
+            if job.channel == crate::voice::ORIGIN && definition.delivery.channel().is_none() {
+                crate::diagnostics::event("automation", "update", "voice_delivery_unavailable");
+                return Ok(json!({"error":"Choose a Slack destination for scheduled delivery."}));
             }
             tx.execute("UPDATE automation_jobs SET definition=?2,next_due=?3,channel=?4,thread=?5,schedule_error=?6 WHERE agent_id=gateway_agent() AND id=?1",
                 params![id,json!(job.definition).to_string(),job.next_due,job.channel,job.thread,job.schedule_error])?;

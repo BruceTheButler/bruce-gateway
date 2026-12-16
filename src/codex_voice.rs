@@ -25,11 +25,15 @@ pub async fn voice_call(
     let origin = (voice::ORIGIN, owner);
     let (name, call) = {
         let db = db.lock().expect("db lock");
-        let name = crate::model::selected(&db)?;
-        db.execute(
-            "INSERT INTO updates(agent_id,channel,thread,request,state)
+        let name = crate::diagnostics::check("voice", "select_model", crate::model::selected(&db))?;
+        crate::diagnostics::check(
+            "voice",
+            "record_call",
+            db.execute(
+                "INSERT INTO updates(agent_id,channel,thread,request,state)
              VALUES (gateway_agent(),?1,?2,'[Voice call]','voice_running')",
-            params![origin.0, origin.1],
+                params![origin.0, origin.1],
+            ),
         )?;
         (name, db.last_insert_rowid())
     };
@@ -137,6 +141,20 @@ async fn stop(server: &mut Server, thread: &str) -> Result<u64> {
         Ok(result) => crate::diagnostics::check("voice", "codex_stop_send", result),
         Err(error) => {
             crate::diagnostics::event("voice", "codex_stop_send", "timeout");
+            Err(error.into())
+        }
+    }
+}
+
+async fn write_codex(
+    deadline: Option<Instant>,
+    write: impl std::future::Future<Output = Result<()>>,
+) -> Result<()> {
+    let deadline = deadline.unwrap_or_else(|| Instant::now() + Duration::from_secs(10));
+    match tokio::time::timeout_at(deadline, write).await {
+        Ok(result) => crate::diagnostics::check("voice", "codex_write", result),
+        Err(error) => {
+            crate::diagnostics::event("voice", "codex_write", "timeout");
             Err(error.into())
         }
     }
@@ -278,7 +296,7 @@ async fn run(
                 || !seen.insert(call_id.unwrap_or_default().to_owned())
             {
                 crate::diagnostics::event("voice", "codex_request", "unexpected_or_duplicate");
-                server.reject(&frame).await?;
+                write_codex(deadline, server.reject(&frame)).await?;
                 continue;
             }
             bind_turn(&mut active_turn, &p["turnId"])?;
@@ -299,9 +317,9 @@ async fn run(
                 }
             };
             let success = result.get("error").is_none() && result["ok"] != false;
-            server.send(json!({"id":id,"result":{
+            write_codex(deadline, server.send(json!({"id":id,"result":{
                 "success":success,"contentItems":[{"type":"inputText","text":result.to_string()}]
-            }})).await?;
+            }}))).await?;
             continue;
         }
         if p["threadId"] != thread {
@@ -344,6 +362,30 @@ mod tests {
     use super::*;
     use std::process::Stdio;
     use tokio::{io::BufReader, process::Command};
+
+    #[tokio::test]
+    async fn stalled_codex_write_respects_shutdown_deadline() {
+        let mut child = Command::new("sleep")
+            .arg("30")
+            .stdin(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let mut input = child.stdin.take().unwrap();
+        use tokio::io::AsyncWriteExt;
+        crate::diagnostics::VOICE_CALL
+            .scope(42, async {
+                assert!(
+                    write_codex(Some(Instant::now() + Duration::from_millis(50)), async {
+                        input.write_all(&vec![0; 1024 * 1024]).await?;
+                        Ok(())
+                    })
+                    .await
+                    .is_err()
+                );
+            })
+            .await;
+    }
 
     #[tokio::test]
     async fn negotiation_ignores_foreign_sdp_and_accepts_answer_before_ack() {
