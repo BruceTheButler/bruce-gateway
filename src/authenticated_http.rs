@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, sync::OnceLock, time::Duration};
 
+const DEFAULT_TIMEOUT_SECONDS: u64 = 20;
 const LIMIT: usize = 2_000_000;
 static SESSION: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 type Connections = BTreeMap<String, Connection>;
@@ -20,6 +21,7 @@ struct Connection {
     routes: Vec<Route>,
     credential_service: String,
     credential_header: Option<String>,
+    timeout_seconds: Option<u64>,
     session_check: Option<SessionCheck>,
     websocket: Option<websocket::Config>,
 }
@@ -99,7 +101,7 @@ impl Route {
 
 fn origin(value: &str) -> Option<Url> {
     let url = Url::parse(value).ok()?;
-    (url.scheme() == "https"
+    (matches!(url.scheme(), "http" | "https")
         && url.origin().ascii_serialization() == value
         && url
             .host_str()
@@ -142,6 +144,9 @@ fn parse(value: Value) -> Result<Connections, &'static str> {
     for (name, connection) in &connections {
         if !identifier(name)
             || origin(&connection.origin).is_none()
+            || connection
+                .timeout_seconds
+                .is_some_and(|seconds| !(1..=600).contains(&seconds))
             || (connection.routes.is_empty() && connection.websocket.is_none())
             || !crate::credential_services::valid_name(&connection.credential_service)
             || connection.routes.iter().any(|r| {
@@ -158,6 +163,9 @@ fn parse(value: Value) -> Result<Connections, &'static str> {
             return Err("invalid HTTP connection, origin, routes or account binding");
         }
         if let Some(websocket) = &connection.websocket {
+            if !connection.origin.starts_with("https://") {
+                return Err("WebSocket connections require an HTTPS origin");
+            }
             websocket.validate()?;
         }
         if connection
@@ -188,13 +196,14 @@ pub fn schema(_: &[String]) -> Value {
     json!({"type":"object","additionalProperties":{"type":"object","additionalProperties":false,
         "required":["origin","routes","credential_service"],
         "properties":{
-            "origin":{"type":"string","description":"Canonical HTTPS origin, without a trailing slash"},
+            "origin":{"type":"string","description":"Canonical HTTP or HTTPS origin, without a trailing slash"},
             "routes":{"type":"array","items":{"type":"object","required":["method","path"],"properties":{
                 "method":{"enum":["GET","HEAD","POST","PUT","PATCH","DELETE","*"]},
                 "path":{"type":"string","description":"Exact path, /* for one nonempty segment, /** for a subtree, or /{id} for one numeric segment"}
             },"additionalProperties":false}},
             "credential_service":{"type":"string","description":"Named credential service"},
             "websocket":websocket::config_schema(),
+            "timeout_seconds":{"type":"integer","minimum":1,"maximum":600,"description":"HTTP request deadline in seconds, default 20"},
             "credential_header":{"type":"string","description":"Header name for a custom header credential"},
             "session_check":{
                 "type":"object","required":["path","pointer","equals","renew_path"],"additionalProperties":false,
@@ -396,6 +405,9 @@ async fn execute(
     let method =
         Method::from_bytes(method.as_bytes()).map_err(|_| ("arguments", "invalid_method"))?;
     let mut request = client.request(method, url.clone());
+    let timeout_seconds = connection
+        .timeout_seconds
+        .unwrap_or(DEFAULT_TIMEOUT_SECONDS);
     if let Some(body) = body {
         request = request.json(&body);
     }
@@ -439,6 +451,7 @@ async fn execute(
                 cookie_request(request, &jar, &url)?,
                 "request",
                 Some((&mut jar, &url)),
+                timeout_seconds,
             )
             .await?;
             if check.is_none() {
@@ -461,7 +474,13 @@ async fn execute(
             };
             let (name, value) = crate::auth::request_header(secret, header, None)
                 .map_err(|reason| ("credential", reason))?;
-            send(request.header(name, value), "request", None).await
+            send(
+                request.header(name, value),
+                "request",
+                None,
+                timeout_seconds,
+            )
+            .await
         }
     }
 }
@@ -477,11 +496,9 @@ fn client() -> Result<&'static Client, Failure> {
     CLIENT
         .get_or_init(|| {
             Client::builder()
-                .https_only(true)
                 .no_proxy()
                 .redirect(reqwest::redirect::Policy::none())
                 .retry(reqwest::retry::never())
-                .timeout(Duration::from_secs(20))
                 .user_agent("Mozilla/5.0")
                 .build()
                 .ok()
@@ -540,7 +557,13 @@ async fn ensure_session(
     }
     let renew_url = endpoint(connection, &check.renew_path);
     let renew = cookie_request(client.get(renew_url.clone()), jar, &renew_url)?;
-    send(renew, "renew", Some((jar, &renew_url))).await?;
+    send(
+        renew,
+        "renew",
+        Some((jar, &renew_url)),
+        DEFAULT_TIMEOUT_SECONDS,
+    )
+    .await?;
     persist(jar)?;
     if !session_valid(client, &check_url, check, &mut jar.clone()).await? {
         return Err(("session_check", "session_unauthenticated"));
@@ -555,7 +578,14 @@ async fn session_valid(
     jar: &mut CookieStore,
 ) -> Result<bool, Failure> {
     let request = cookie_request(client.get(url.clone()), jar, url)?;
-    match send(request, "session_check", Some((jar, url))).await {
+    match send(
+        request,
+        "session_check",
+        Some((jar, url)),
+        DEFAULT_TIMEOUT_SECONDS,
+    )
+    .await
+    {
         Ok(result) => result["body"]
             .pointer(&check.pointer)
             .map(|value| value == &check.equals)
@@ -569,12 +599,26 @@ async fn send(
     request: reqwest::RequestBuilder,
     stage: &'static str,
     cookies: Option<(&mut CookieStore, &Url)>,
+    timeout_seconds: u64,
 ) -> Result<Value, Failure> {
+    let classify = |error: reqwest::Error| {
+        let reason = crate::diagnostics::http_class(&error);
+        if reason == "timeout" {
+            crate::diagnostics::detail(
+                "authenticated_http",
+                stage,
+                reason,
+                format_args!("timeout_seconds={timeout_seconds}"),
+            );
+        }
+        (stage, reason)
+    };
     let mut response = request
+        .timeout(Duration::from_secs(timeout_seconds))
         .header(reqwest::header::ACCEPT, "application/json")
         .send()
         .await
-        .map_err(|e| (stage, crate::diagnostics::http_class(&e)))?;
+        .map_err(classify)?;
     let status = response.status();
     if !status.is_success() {
         let reason = if status.is_redirection() {
@@ -603,11 +647,7 @@ async fn send(
         }
     }
     let mut raw = Vec::new();
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .map_err(|e| (stage, crate::diagnostics::http_class(&e)))?
-    {
+    while let Some(chunk) = response.chunk().await.map_err(classify)? {
         if raw.len() + chunk.len() > LIMIT {
             return Err((stage, "response_too_large"));
         }
@@ -639,6 +679,69 @@ mod tests {
                 "credential_service": "catalog"
             }
         })
+    }
+
+    #[tokio::test]
+    async fn configured_private_http_origin_accepts_requests() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let config = json!({"private-api":{
+            "origin":origin, "routes":[{"method":"POST","path":"/v1/items"}],
+            "credential_service":"private-api"
+        }});
+        let connections = parse(config).unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                request.push(stream.read_u8().await.unwrap());
+            }
+            assert!(request.starts_with(b"POST /v1/items HTTP/1.1\r\n"));
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
+                .await
+                .unwrap();
+        });
+
+        let request = client()
+            .unwrap()
+            .post(endpoint(&connections["private-api"], "/v1/items"));
+        assert_eq!(
+            send(request, "request", None, DEFAULT_TIMEOUT_SECONDS)
+                .await
+                .unwrap()["status"],
+            200
+        );
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn request_deadline_also_covers_the_response_body() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                request.push(stream.read_u8().await.unwrap());
+            }
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nfixture-private-payload")
+                .await
+                .unwrap();
+            std::future::pending::<()>().await;
+        });
+
+        let request = client().unwrap().get(endpoint);
+        let result = crate::diagnostics::TURN
+            .scope(42, send(request, "request", None, 1))
+            .await;
+        server.abort();
+        assert_eq!(result, Err(("request", "timeout")));
     }
 
     #[test]

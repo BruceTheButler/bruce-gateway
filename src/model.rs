@@ -151,7 +151,7 @@ const SANDBOX: Setting = Setting {
 const HTTP_CONNECTIONS: Setting = Setting {
     key: "http_connections",
     label: "authenticated HTTP connections",
-    description: "Allowed HTTPS routes and named credential services. The gateway selects the credential from agent access grants. An empty object removes all connections.",
+    description: "Allowed HTTP and HTTPS routes and named credential services. The gateway selects the credential from agent access grants. An empty object removes all connections.",
     value_schema: crate::authenticated_http::schema,
     default_raw: "{}",
     decode: |raw| serde_json::from_str(&raw),

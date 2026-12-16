@@ -387,6 +387,9 @@ same managed account. For checked sessions the gateway treats checks as
 read-only and persists renewal updates. Existing file-backed connections
 need a credential provisioned through Settings.
 
+HTTP requests support explicitly configured HTTP and HTTPS origins. Use HTTP
+for endpoints on trusted private networks.
+
 ### WebSocket sessions
 
 An authenticated HTTP connection can opt in to a WebSocket on the same
