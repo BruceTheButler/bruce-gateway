@@ -340,6 +340,22 @@ async fn execute(mut cmd: Command, action: &'static str, input: Vec<u8>) -> Resu
             "cookie_file_creation_failed",
             "The Git worker could not prepare its credential file.",
         ),
+        Some(35) => (
+            "remote_authentication_rejected",
+            "The Git remote rejected authentication.",
+        ),
+        Some(36) => (
+            "remote_dns_failed",
+            "Git could not resolve the remote host.",
+        ),
+        Some(37) => (
+            "remote_tls_failed",
+            "Git could not establish TLS with the remote.",
+        ),
+        Some(38) => (
+            "remote_connection_failed",
+            "Git could not connect to the remote.",
+        ),
         Some(31) => (
             "timeout",
             "Git timed out. Check the remote before retrying a push.",
@@ -558,6 +574,10 @@ mod tests {
                     error.to_string(),
                     "The Git worker could not prepare its credential file."
                 );
+                let mut command = Command::new("sh");
+                command.args(["-c", "exit 35"]);
+                let error = execute(command, "head", vec![]).await.unwrap_err();
+                assert_eq!(error.to_string(), "The Git remote rejected authentication.");
             })
             .await;
         let primary = crate::Db::new(std::sync::Mutex::new(

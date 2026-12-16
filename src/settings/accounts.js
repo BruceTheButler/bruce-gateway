@@ -21,11 +21,6 @@ function list(container, agents) {
     return label;
   }));
 }
-function refreshScope() {
-  const all = node('all').checked;
-  node('grants').hidden = all;
-
-}
 function selectAccount() {
   const account = model.accounts.find(item => item.account === saved.value);
   node('label').value = account?.label ?? account?.account ?? '';
@@ -59,7 +54,6 @@ function selectAccount() {
   for (const input of node('grants').querySelectorAll('input')) {
     input.checked = selected.includes(input.value);
   }
-  refreshScope();
 }
 async function request(options) {
   const response = await fetch(url,options);
@@ -91,8 +85,6 @@ async function load(selection) {
   node('accounts').hidden = false;
 }
 saved.addEventListener('change',selectAccount);
-node('all').addEventListener('change',refreshScope);
-node('grants').addEventListener('change',refreshScope);
 function access() {
   return {account:saved.value,label:node('label').value,all_agents:node('all').checked,agents:choices('grants')};
 }

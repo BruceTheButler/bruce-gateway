@@ -158,9 +158,6 @@ pub(super) fn validate_access(access: &mut AccountAccess) -> ResultWeb<()> {
     {
         return Err(invalid);
     }
-    if access.all_agents {
-        access.agents.clear();
-    }
     Ok(())
 }
 
