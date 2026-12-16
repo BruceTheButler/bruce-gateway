@@ -30,35 +30,16 @@ fn version_012(db: &Connection) -> rusqlite::Result<()> {
              SELECT service, endpoint FROM integration_accounts
              UNION ALL
              SELECT service, endpoint FROM services
-         ), destinations AS (
-             SELECT service.service, service.endpoint,
-                    COALESCE(json_extract(entry.value,'$.origin'),
-                             json_extract(entry.value,'$.url')) AS destination,
-                    settings.key AS setting_key, service.kind
-               FROM agent_settings settings, json_each(settings.value) entry
-               JOIN services service ON service.agent_id=settings.agent_id
-                 AND service.service=json_extract(entry.value,'$.credential_service')
-              WHERE settings.key IN ('mcp_servers','http_connections')
-                AND json_valid(settings.value)
-                AND COALESCE(json_extract(entry.value,'$.enabled'),1)
          )
          SELECT EXISTS(
              SELECT 1 FROM bindings
               WHERE service IN (SELECT service FROM integration_accounts)
               GROUP BY service HAVING COUNT(DISTINCT endpoint)>1
-         ) OR EXISTS(
-             SELECT 1 FROM destinations
-              WHERE service IN (SELECT service FROM integration_accounts)
-                AND destination IS NOT NULL
-                AND ((setting_key='http_connections' AND NOT (kind='oauth' AND endpoint='')
-                      AND endpoint<>destination)
-                     OR (setting_key='mcp_servers' AND kind<>'oauth'
-                         AND rtrim(endpoint,'/')<>rtrim(destination,'/')))
          )",
         [],
         |row| row.get(0),
     )?;
-    if ambiguous {
+    if ambiguous || legacy_destination_mismatch(db)? {
         crate::diagnostics::event("credentials", "migration", "ambiguous_legacy_service");
         return Err(rusqlite::Error::InvalidQuery);
     }
@@ -78,6 +59,48 @@ fn version_012(db: &Connection) -> rusqlite::Result<()> {
                          FROM json_each(settings.value))
           WHERE key='credential_services' AND json_valid(value);",
     )
+}
+
+fn legacy_destination_mismatch(db: &Connection) -> rusqlite::Result<bool> {
+    let mut statement = db.prepare(
+        "SELECT settings.key, json_extract(service.value,'$.kind'),
+                COALESCE(json_extract(service.value,'$.endpoint'),''),
+                json_extract(entry.value,'$.origin'), json_extract(entry.value,'$.url')
+           FROM agent_settings settings, json_each(settings.value) entry
+           JOIN agent_settings credentials
+             ON credentials.agent_id=settings.agent_id AND credentials.key='credential_services'
+           JOIN json_each(credentials.value) service
+             ON service.key=json_extract(entry.value,'$.credential_service')
+          WHERE settings.key IN ('mcp_servers','http_connections')
+            AND json_valid(settings.value) AND json_valid(credentials.value)
+            AND COALESCE(json_extract(entry.value,'$.enabled'),1)
+            AND EXISTS(SELECT 1 FROM integration_accounts a WHERE a.service=service.key)",
+    )?;
+    let mut rows = statement.query([])?;
+    while let Some(row) = rows.next()? {
+        let setting: String = row.get(0)?;
+        let kind: String = row.get(1)?;
+        let endpoint: String = row.get(2)?;
+        let matches = if setting == "http_connections" {
+            let origin: Option<String> = row.get(3)?;
+            (kind == "oauth" && endpoint.is_empty()) || origin.as_ref() == Some(&endpoint)
+        } else if kind == "oauth" {
+            true
+        } else {
+            let destination: Option<String> = row.get(4)?;
+            let destination = destination
+                .as_deref()
+                .and_then(|url| reqwest::Url::parse(url).ok())
+                .map(String::from)
+                .unwrap_or_default();
+            endpoint == destination
+                || reqwest::Url::parse(&endpoint).is_ok_and(|url| url.as_str() == destination)
+        };
+        if !matches {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn version_011(db: &Connection) -> rusqlite::Result<()> {

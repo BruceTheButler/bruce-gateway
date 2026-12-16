@@ -335,6 +335,45 @@ mod tests {
     }
 
     #[test]
+    fn migration_preserves_prior_mcp_destination_rejections() {
+        for destination in [
+            serde_json::json!("https://first.example/mcp/"),
+            serde_json::Value::Null,
+        ] {
+            let db = Connection::open_in_memory().unwrap();
+            configure(&db, "primary").unwrap();
+            run_migrations(&db, &migrations::ALL[..11]).unwrap();
+            db.execute_batch(
+                r#"INSERT INTO integration_accounts VALUES
+                   ('fixture','https://first.example/mcp','first','{}',0,NULL);
+                   INSERT INTO integration_account_grants VALUES
+                   ('fixture','https://first.example/mcp','first','primary');
+                   INSERT INTO agent_settings VALUES
+                   ('primary','credential_services','{"fixture":{"kind":"bearer","endpoint":"https://first.example/mcp"}}');"#,
+            ).unwrap();
+            db.execute(
+                "INSERT INTO agent_settings VALUES ('primary','mcp_servers',?1)",
+                [serde_json::json!({"fixture":{
+                    "credential_service":"fixture", "executable":"fixture", "url":destination
+                }})
+                .to_string()],
+            )
+            .unwrap();
+            assert!(migrate(&db).is_err());
+            assert_eq!(
+                crate::auth::eligible_accounts(
+                    &db,
+                    "fixture",
+                    "https://first.example/mcp",
+                    "primary"
+                )
+                .unwrap(),
+                vec![("first".into(), false)]
+            );
+        }
+    }
+
+    #[test]
     fn adopts_the_previous_unversioned_agent_schema() {
         let db = Connection::open_in_memory().unwrap();
         configure(&db, "primary").unwrap();
