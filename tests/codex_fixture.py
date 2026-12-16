@@ -220,6 +220,11 @@ def serve():
                 assert post["ok"] and post["channel"] == "C3", post
                 signin = call("github_sign_in", {})
                 assert signin.get("error") == "GitHub sign-in must be requested by a person in Slack.", signin
+                release = Path(os.environ["FIXTURE_CODEX_LOG"]).with_name("automation-finish")
+                deadline = time.monotonic() + 8
+                while not release.exists():
+                    assert time.monotonic() < deadline, "test did not release scheduled turn"
+                    time.sleep(.02)
                 answer = "Scheduled check complete."
             elif prompt == "Set Slack allowed users":
                 result = call("configuration", {"action": "get", "key": "slack_allowed_users"})

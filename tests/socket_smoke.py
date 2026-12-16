@@ -29,7 +29,6 @@ from docker_fixture import install_fake_docker
 sent = queue.Queue()
 working_statuses = queue.Queue()
 finish_first_reply = threading.Event()
-finish_automation_root = threading.Event()
 frames = queue.Queue()
 acks = queue.Queue()
 connections = queue.Queue()
@@ -104,8 +103,6 @@ class Fixture(http.server.BaseHTTPRequestHandler):
         (secondary_sent if auth == "Bearer secondary-bot" else sent).put(data)
         if data["text"] == "echo: <@U98> Tagged public post":
             assert finish_first_reply.wait(timeout=8), "test did not release reply"
-        if data["text"] == "Scheduled check started.":
-            assert finish_automation_root.wait(timeout=8), "test did not release automation root"
         if self.path == "/api/chat.postMessage" and data.get("thread_ts") == "31.0":
             self.server.progress_posts = getattr(self.server, "progress_posts", 0) + 1
             self.reply({"ok": True, "ts": f"31.{self.server.progress_posts}"})
@@ -544,7 +541,7 @@ time.sleep(30)
                         break
                     assert time.monotonic() < deadline, "follow-up was not queued"
                     time.sleep(.03)
-                finish_automation_root.set()
+                (state / "automation-finish").touch()
                 final = sent.get(timeout=8)
                 assert (final["channel"], final["thread_ts"], final["text"]) == (
                     "C3", "10.1", "Scheduled check complete."), final
