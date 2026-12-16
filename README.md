@@ -41,13 +41,14 @@ length limit. The completed reply is posted separately.
 
 Ask Bruce to create, list, edit, pause, resume or remove a scheduled job.
 Jobs accept a one-off time or a recurring five-field cron schedule with an IANA
-timezone. The gateway starts an ordinary turn with the owning agent’s
-permissions. It queues one catch-up per overdue job on startup and resumes
+timezone. You can manage the agent’s jobs from any conversation admitted to it.
+The gateway starts an ordinary turn with the owning agent’s permissions. It queues one catch-up per overdue job on startup and resumes
 interrupted turns through the normal turn recovery path.
 
 Output defaults to the saved Slack thread. You can choose a new message in a
 Slack channel or DM, and its progress, approvals and results share the new
-thread. Editing the saved conversation or destination applies to future runs.
+thread. In new-message mode, uploads go directly to the selected channel or
+DM. Editing the saved conversation or destination applies to future runs.
 Pausing or removing a job stops future dispatch. A queued or running turn
 keeps the schedule and delivery context captured at dispatch.
 

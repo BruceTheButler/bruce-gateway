@@ -137,7 +137,7 @@ pub fn tool() -> Value {
         {"type":"object","required":["kind","channel"],"additionalProperties":false,"properties":{"kind":{"const":"new_message"},"channel":{"type":"string","description":"Slack channel or DM conversation ID"}}}
     ]});
     json!({"type":"function","name":"automation",
-        "description":"Manage this agent's scheduled turns. Interpret natural-language requests. For a new destination or saved thread, proceed only when the user authorised that audience to receive the content. Use Slack to resolve a requested DM to its conversation ID. Delivery defaults to the saved thread.",
+        "description":"Manage this agent's scheduled turns from any admitted conversation. The agent owns the jobs. Interpret natural-language requests. Honour the current reply audience when summarising stored job details. Apply the delivery destination the user authorises, including delivery of approval cards. Use Slack to resolve a requested DM to its conversation ID. Delivery defaults to the saved thread.",
         "inputSchema":{"type":"object","required":["action"],"additionalProperties":false,
         "properties":{"action":{"enum":["list","get","create","update","pause","resume","remove"]},
         "id":{"type":"integer"},"outbox_id":{"type":"integer","description":"For get, look up a specific delivery from this job"},"name":{"type":"string"},"prompt":{"type":"string"},
@@ -556,6 +556,23 @@ mod tests {
             },
             Delivery::Thread,
         );
+        let listed = apply(&mut c, ("C3", "3.0"), Action::List, 0).unwrap();
+        assert_eq!(listed["automations"][0]["id"], id);
+        let inspected = apply(
+            &mut c,
+            ("C3", "3.0"),
+            Action::Get {
+                id,
+                outbox_id: None,
+            },
+            0,
+        )
+        .unwrap();
+        assert_eq!(inspected["id"], id);
+        crate::database::configure(&c, "another-agent").unwrap();
+        let isolated = apply(&mut c, ("C3", "3.0"), Action::List, 0).unwrap();
+        assert_eq!(isolated["automations"], json!([]));
+        crate::database::configure(&c, &crate::agents::id()).unwrap();
         let change = |c: &mut Connection, move_thread| {
             apply(
                 c,

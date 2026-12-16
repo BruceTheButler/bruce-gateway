@@ -29,7 +29,7 @@ pub fn tool() -> Value {
     json!({
         "type": "function",
         "name": "slack_api",
-        "description": "Use files.uploadWorkspace with params.path (a workspace file) and optional channel_id and thread_ts to upload a file. Call a Slack Web API method as this agent's installed Slack bot. Slack scopes and membership determine access. Use conversations.replies for live thread replies, conversations.history for channel history, conversations.open with a user ID to open a DM, and chat.postMessage or reactions.add for authorized Slack writes. Omitting channel defaults to the current channel for those reads and chat.postMessage. In that case, replies and chat.postMessage default to the current thread. For a top-level post, pass channel explicitly. For an implicit scheduled post, the response is the Slack receipt (channel and ts), or an outbox ID if delivery is still queued.",
+        "description": "Use files.uploadWorkspace with params.path (a workspace file) and optional channel_id and thread_ts to upload a file. Call a Slack Web API method as this agent's installed Slack bot. Slack scopes and membership determine access. Use conversations.replies for live thread replies, conversations.history for channel history, conversations.open with a user ID to open a DM, and chat.postMessage or reactions.add for authorized Slack writes. Omitting channel defaults to the current channel for those reads and chat.postMessage. In that case, replies and chat.postMessage default to the current thread. For a top-level post, pass channel explicitly. A scheduled upload to a new-message destination goes directly to its channel or DM. For an implicit scheduled post, the response is the Slack receipt (channel and ts), or an outbox ID if delivery is still queued.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -124,15 +124,28 @@ fn queue_scheduled_post(
     Ok(Some(id))
 }
 
-fn scheduled_upload_root(db: &crate::Db, turn: i64) -> rusqlite::Result<Option<i64>> {
-    db.lock().expect("db lock").query_row(
-        "SELECT min(o.id) FROM updates u
-         JOIN automation_runs r ON r.id=u.automation_run AND r.destination IS NOT NULL
-         JOIN outbox o ON o.automation_run=r.id AND o.progress_post IS NULL
+fn scheduled_upload_channel(db: &crate::Db, turn: i64) -> rusqlite::Result<Option<String>> {
+    db.lock()
+        .expect("db lock")
+        .query_row(
+            "SELECT r.destination FROM updates u JOIN automation_runs r ON r.id=u.automation_run
          WHERE u.agent_id=gateway_agent() AND u.id=?1",
-        [turn],
-        |row| row.get(0),
-    )
+            [turn],
+            |row| row.get::<_, Option<String>>(0),
+        )
+        .optional()
+        .map(Option::flatten)
+}
+
+fn apply_upload_origin(params: &mut Map<String, Value>, (channel, thread): (&str, &str)) {
+    if !params.contains_key("channel_id") && !channel.is_empty() {
+        params.insert("channel_id".into(), json!(channel));
+        if !thread.is_empty() {
+            params
+                .entry("thread_ts".to_owned())
+                .or_insert_with(|| json!(thread));
+        }
+    }
 }
 
 async fn wait_for_scheduled_post(db: &crate::Db, id: i64) -> Value {
@@ -227,16 +240,8 @@ impl SlackApi {
                 && !call.params.contains_key("thread_ts")
                 && let Ok(turn) = crate::diagnostics::TURN.try_with(|id| *id)
             {
-                match scheduled_upload_root(db, turn) {
-                    Ok(Some(root)) => {
-                        let delivery = wait_for_scheduled_post(db, root).await;
-                        return match (delivery["channel"].as_str(), delivery["ts"].as_str()) {
-                            (Some(channel), Some(thread)) => {
-                                self.upload((channel, thread), call.params).await
-                            }
-                            _ => delivery,
-                        };
-                    }
+                match scheduled_upload_channel(db, turn) {
+                    Ok(Some(channel)) => return self.upload((&channel, ""), call.params).await,
                     Ok(None) => {}
                     Err(_) => return failure("scheduled_slack_upload_origin_failed"),
                 }
@@ -324,14 +329,7 @@ impl SlackApi {
                 return json!({"ok":false,"error":"slack_upload_transport_error"});
             }
         }
-        if !params.contains_key("channel_id") && !channel.is_empty() {
-            params.insert("channel_id".into(), json!(channel));
-            if !thread.is_empty() {
-                params
-                    .entry("thread_ts".to_owned())
-                    .or_insert_with(|| json!(thread));
-            }
-        }
+        apply_upload_origin(&mut params, (channel, thread));
         params.insert("files".into(), json!([{ "id":file_id, "title":filename }]));
         self.request(&Call {
             method: COMPLETE_UPLOAD.into(),
@@ -467,6 +465,31 @@ mod tests {
             .await;
         assert_eq!(dm["channel"]["id"], "D123");
         server.abort();
+    }
+
+    #[test]
+    fn a_scheduled_upload_uses_the_target_channel_without_a_root_post() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        crate::init(&conn).unwrap();
+        crate::turns::enqueue(&conn, "D1", "1.0", "Upload a file", None, None).unwrap();
+        let turn = conn.last_insert_rowid();
+        conn.execute("INSERT INTO automation_runs VALUES (?1,1,'C2')", [turn])
+            .unwrap();
+        conn.execute("UPDATE updates SET automation_run=?1 WHERE id=?1", [turn])
+            .unwrap();
+        let db = std::sync::Arc::new(std::sync::Mutex::new(conn));
+        let channel = scheduled_upload_channel(&db, turn).unwrap().unwrap();
+        let mut params = Map::new();
+        apply_upload_origin(&mut params, (&channel, ""));
+        assert_eq!(json!(params), json!({"channel_id":"C2"}));
+        assert_eq!(
+            db.lock()
+                .unwrap()
+                .query_row("SELECT count(*) FROM outbox", [], |row| row
+                    .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
     }
 
     #[test]

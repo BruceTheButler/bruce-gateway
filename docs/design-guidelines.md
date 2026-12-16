@@ -32,6 +32,11 @@ message audiences. They do not confer the human's service credentials on the
 agent. Review changes to turn entry points, integrations and credential
 handling against this invariant.
 
+Agent-owned resources, including automation jobs, are available from every
+conversation admitted to that agent. Keep audience rules for what the agent
+discloses in messages and where it sends them. Do not turn those rules into
+channel-specific permissions to access or manage the agent's own resources.
+
 ## Build reusable integration components
 
 Use shared interfaces and workflows for capabilities such as connecting, authenticating, configuring, and invoking integrations. Design for new integrations to plug into existing mechanisms through configuration wherever practical. Keep any necessary provider-specific code focused on differences in the provider's protocol or behaviour.
