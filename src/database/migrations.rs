@@ -14,7 +14,14 @@ pub(super) const ALL: &[super::Migration] = &[
     version_010,
     version_011,
     version_012,
+    version_013,
 ];
+
+fn version_013(db: &Connection) -> rusqlite::Result<()> {
+    db.execute_batch(
+        "CREATE TABLE mcp_tool_result_metrics (outcome TEXT PRIMARY KEY, count INTEGER NOT NULL)",
+    )
+}
 
 fn version_012(db: &Connection) -> rusqlite::Result<()> {
     // A legacy service can own multiple independent account namespaces.

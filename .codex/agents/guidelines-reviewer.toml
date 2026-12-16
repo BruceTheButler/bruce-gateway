@@ -13,6 +13,13 @@ chat and natural-language workflows, deployment boundaries, failure diagnostics,
 and Prometheus metrics as applicable. Check the evidence for verification required
 by the guidelines. Ask for missing evidence when you cannot verify it directly.
 
+When the user explicitly removes a feature, review the deletion and the
+behavior of remaining callers. Do not require compatibility code, migrations,
+special diagnostics, or tests for the deleted feature without evidence of a
+real affected caller, saved configuration, or binding requirement. Do not
+block a change on unrelated pre-existing issues. Identify the concrete
+regression caused by the proposed change for each blocking finding.
+
 For turn entry points, integrations and credentials, verify that the agent's
 identity and grants alone determine its runtime permissions. Compare callers
 across senders, conversations and triggers. Flag sender or channel based

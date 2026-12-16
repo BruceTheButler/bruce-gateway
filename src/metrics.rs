@@ -191,6 +191,48 @@ fn subagent_metrics(db: &Connection, registry: &Registry) -> rusqlite::Result<()
     Ok(())
 }
 
+pub(crate) fn record_mcp_tool_result(db: &Db, outcome: &str) {
+    if db
+        .lock()
+        .expect("db lock")
+        .execute(
+            "INSERT INTO mcp_tool_result_metrics VALUES (?1, 1)
+         ON CONFLICT(outcome) DO UPDATE SET count=count+1",
+            [outcome],
+        )
+        .is_err()
+    {
+        diagnostics::event("metrics", "record_mcp_tool_result", "sqlite_error");
+    }
+}
+
+fn mcp_tool_result_metrics(db: &Connection, registry: &Registry) -> rusqlite::Result<()> {
+    let counter = prometheus::IntCounterVec::new(
+        Opts::new(
+            "bruce_gateway_mcp_tool_results_total",
+            "MCP tool call outcomes across agent workers",
+        ),
+        &["outcome"],
+    )
+    .unwrap();
+    for outcome in [
+        "completed",
+        "tool_error",
+        "invalid_response",
+        "upstream_failure",
+        "timeout_outcome_unknown",
+    ] {
+        let count = db.query_row(
+            "SELECT COALESCE((SELECT count FROM mcp_tool_result_metrics WHERE outcome=?1), 0)",
+            [outcome],
+            |row| row.get::<_, i64>(0),
+        )?;
+        counter.with_label_values(&[outcome]).inc_by(count as u64);
+    }
+    registry.register(Box::new(counter)).unwrap();
+    Ok(())
+}
+
 fn automation_metrics(db: &Connection, registry: &Registry) -> rusqlite::Result<()> {
     let counter = prometheus::IntCounterVec::new(
         Opts::new(
@@ -303,6 +345,7 @@ pub(crate) async fn scrape(State(db): State<Db>) -> Response {
         let db = db.lock().expect("db lock");
         let registry = queue_metrics(&db)?;
         subagent_metrics(&db, &registry)?;
+        mcp_tool_result_metrics(&db, &registry)?;
         credential_request_metrics(&db, &registry)?;
         automation_metrics(&db, &registry)?;
         if let Err(error) = credential_service_read_metrics(&db, &registry) {

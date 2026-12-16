@@ -171,19 +171,37 @@ async fn exchange(
         }
         body.extend_from_slice(&chunk);
     }
-    let value: Value = serde_json::from_slice(&body).map_err(|_| "oauth_invalid_token_response")?;
-    if let Some(error) = value.get("error") {
-        return Err(match error.as_str() {
-            Some("invalid_grant") => "oauth_reconnect_required",
-            Some("invalid_client") => "oauth_invalid_client",
-            _ => "oauth_token_rejected",
-        });
+    let value: Value = serde_json::from_slice(&body).map_err(|_| {
+        crate::diagnostics::detail(
+            "oauth",
+            "token_endpoint",
+            "invalid_json",
+            format_args!("http_status={}", status.as_u16()),
+        );
+        "oauth_invalid_token_response"
+    })?;
+    if value.get("error").is_some() || !status.is_success() {
+        let (provider_code, reason) = token_rejection(value["error"].as_str());
+        crate::diagnostics::detail(
+            "oauth",
+            "token_endpoint",
+            reason,
+            format_args!(
+                "http_status={} provider_error={provider_code}",
+                status.as_u16()
+            ),
+        );
+        return Err(reason);
     }
-    if !status.is_success() {
-        return Err("oauth_token_rejected");
-    }
-    let reply: TokenResponse =
-        serde_json::from_value(value).map_err(|_| "oauth_invalid_token_response")?;
+    let reply: TokenResponse = serde_json::from_value(value).map_err(|_| {
+        crate::diagnostics::detail(
+            "oauth",
+            "token_endpoint",
+            "invalid_token_schema",
+            format_args!("http_status={}", status.as_u16()),
+        );
+        "oauth_invalid_token_response"
+    })?;
     if !reply.token_type.eq_ignore_ascii_case("bearer")
         || !credential(&reply.access_token)
         || reply
@@ -191,9 +209,29 @@ async fn exchange(
             .as_deref()
             .is_some_and(|token| !credential(token))
     {
+        crate::diagnostics::detail(
+            "oauth",
+            "token_endpoint",
+            "invalid_token_fields",
+            format_args!("http_status={}", status.as_u16()),
+        );
         return Err("oauth_invalid_token_response");
     }
     Ok(reply)
+}
+
+fn token_rejection(error: Option<&str>) -> (&'static str, &'static str) {
+    match error {
+        Some("invalid_grant") => ("invalid_grant", "oauth_reconnect_required"),
+        Some("invalid_client") => ("invalid_client", "oauth_invalid_client"),
+        Some("incorrect_client_credentials") => {
+            ("incorrect_client_credentials", "oauth_invalid_client")
+        }
+        Some("redirect_uri_mismatch") => ("redirect_uri_mismatch", "oauth_redirect_uri_mismatch"),
+        Some("bad_verification_code") => ("bad_verification_code", "oauth_bad_verification_code"),
+        Some("unverified_user_email") => ("unverified_user_email", "oauth_unverified_user_email"),
+        _ => ("unknown", "oauth_token_rejected"),
+    }
 }
 
 pub async fn redeem(
@@ -401,6 +439,39 @@ mod tests {
             assert_eq!(grant.refresh_token.as_deref(), Some("keep"));
             task.abort();
         });
+    }
+
+    #[tokio::test]
+    async fn github_token_rejection_keeps_the_provider_code() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let token_url = format!("http://{}/token", listener.local_addr().unwrap());
+        let server = Router::new().route(
+            "/token",
+            post(|| async {
+                Json(json!({
+                    "error": "incorrect_client_credentials",
+                    "error_description": "fixture private response"
+                }))
+            }),
+        );
+        let task = tokio::spawn(async move { axum::serve(listener, server).await.unwrap() });
+        let profile = Profile {
+            authorization_url: "https://login.example/authorize".into(),
+            token_url,
+            client_id: "fixture-client".into(),
+            scopes: vec![],
+            authorization_params: BTreeMap::new(),
+        };
+        let client = Client::builder().no_proxy().build().unwrap();
+        let result = crate::diagnostics::TURN
+            .scope(42, exchange(&client, &profile, "fixture-secret", &[]))
+            .await;
+        assert_eq!(result.err(), Some("oauth_invalid_client"));
+        assert_eq!(
+            token_rejection(Some("fixture-secret")),
+            ("unknown", "oauth_token_rejected")
+        );
+        task.abort();
     }
 
     #[test]

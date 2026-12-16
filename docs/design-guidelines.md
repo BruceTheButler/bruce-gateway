@@ -22,6 +22,12 @@ rejected valid applications whose permissions are set by their provider.
 Accept an empty list and omit the optional parameter. Add validation when a
 protocol or a concrete application constraint requires it.
 
+When removing the unused MCP credential-output feature, we added a dedicated
+test for the deleted setting even though no configured connector used it.
+That gave a feature we were deleting more code and review time. Remove the
+implementation, configuration and documentation directly. Add transition
+work only when there is evidence of an affected caller or saved configuration.
+
 ## Keep identity and runtime permissions with the agent
 
 The agent is the execution identity. Resolve tools, sandbox access,

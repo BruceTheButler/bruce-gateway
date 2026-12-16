@@ -144,7 +144,12 @@ pub(super) struct Frames {
 }
 
 impl Frames {
-    pub(super) async fn next(&mut self, server: &str, method: &str, limit: u64) -> Option<Value> {
+    pub(super) async fn next(
+        &mut self,
+        server: &str,
+        method: &str,
+        limit: u64,
+    ) -> Result<Value, &'static str> {
         let mut data = Vec::new();
         let mut consumed = 0;
         let mut scanned = 0;
@@ -183,7 +188,7 @@ impl Frames {
             }
             if self.finished {
                 crate::diagnostics::event(server, method, "http_response_ended");
-                return None;
+                return Err("upstream_failure");
             }
             match self.response.chunk().await {
                 Ok(Some(bytes)) if bytes.len() as u64 <= limit => {
@@ -197,7 +202,7 @@ impl Frames {
                 Ok(None) => self.finished = true,
                 Err(_) => {
                     crate::diagnostics::event(server, method, "http_body_failed");
-                    return None;
+                    return Err("upstream_failure");
                 }
             }
         }
@@ -207,14 +212,14 @@ impl Frames {
             "frame_limit",
             format_args!("limit_bytes={limit}"),
         );
-        None
+        Err("upstream_failure")
     }
 }
 
-fn parse(server: &str, method: &str, bytes: &[u8]) -> Option<Value> {
+fn parse(server: &str, method: &str, bytes: &[u8]) -> Result<Value, &'static str> {
     serde_json::from_slice(bytes)
         .inspect_err(|_| crate::diagnostics::event(server, method, "invalid_json"))
-        .ok()
+        .map_err(|_| "invalid_response")
 }
 
 #[cfg(test)]

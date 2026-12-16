@@ -43,9 +43,7 @@ impl ToolDispatcher<'_> {
                 .iter()
                 .find_map(|server| server.find(tool).map(|entry| (server, entry)))
             {
-                return server
-                    .call(self.db, self.origin, private_requester, entry, args)
-                    .await;
+                return server.call(self.db, self.origin, entry, args).await;
             }
             match tool {
                 "integration_credentials" => {

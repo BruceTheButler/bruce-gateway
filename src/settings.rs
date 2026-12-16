@@ -9,7 +9,7 @@ use axum::{
     routing::get,
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-pub use managed::{credential_admin, credential_call, credential_spec};
+pub use managed::{credential_call, credential_spec};
 use ring::signature::{RSA_PKCS1_2048_8192_SHA256, RsaPublicKeyComponents};
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};

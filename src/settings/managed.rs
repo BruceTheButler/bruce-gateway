@@ -292,9 +292,7 @@ fn delete_account(
 }
 
 mod credential_tool;
-pub use credential_tool::{
-    authorized as credential_admin, call as credential_call, spec as credential_spec,
-};
+pub use credential_tool::{call as credential_call, spec as credential_spec};
 
 #[cfg(test)]
 mod lookup_tests {

@@ -17,8 +17,6 @@ const MAX_FRAME: u64 = 512 * 1024;
 // Some MCP servers return several megabytes of tool schemas in one response.
 const MAX_TOOLS_LIST_FRAME: u64 = 8 * 1024 * 1024;
 
-const CREDENTIAL_LABEL: &str = "_bruce_credential_label";
-
 const CONNECTOR_DIR: &str = "/opt/bruce-mcp";
 #[derive(Default)]
 pub struct Server {
@@ -36,7 +34,6 @@ pub struct Server {
     registration: Option<Value>,
     stdio_url: Option<String>,
     bearer: Option<BearerSetup>,
-    credential_output: Option<CredentialOutput>,
     password_auth: Option<PasswordSetup>,
     account: Option<String>,
     tools: BTreeMap<String, Tool>,
@@ -50,13 +47,6 @@ pub struct BearerSetup {
     _legacy_validation_path: Option<String>,
     #[serde(default)]
     token_env: String,
-}
-
-#[derive(Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct CredentialOutput {
-    tool: String,
-    token_pointer: String,
 }
 
 #[derive(Clone, Deserialize)]
@@ -91,6 +81,7 @@ impl BearerSetup {
 #[serde(rename_all = "camelCase")]
 pub struct Tool {
     name: String,
+    #[serde(default)]
     description: String,
     input_schema: Value,
 }
@@ -119,7 +110,6 @@ struct Options {
     stateful: Option<bool>,
     timeout_seconds: Option<u64>,
     bearer: Option<BearerSetup>,
-    credential_output: Option<CredentialOutput>,
     password_auth: Option<PasswordSetup>,
     allow_tools: Option<BTreeSet<String>>,
     default_tool_policy: Option<ToolPolicy>,
@@ -141,10 +131,6 @@ pub fn settings_schema(_: &[String]) -> Value {
             "secret_files":{"type":"object","additionalProperties":{"type":"string","description":"Credential filename from the agent's MCP credential directory"}},
             "bearer":{"type":"object","additionalProperties":false,"properties":{
                 "token_env":{"type":"string","description":"Connector environment variable ending in _TOKEN"}
-            }},
-            "credential_output":{"type":"object","additionalProperties":false,"required":["tool","token_pointer"],"properties":{
-                "tool":{"type":"string","description":"Exact MCP tool whose successful result is stored as a managed bearer credential"},
-                "token_pointer":{"type":"string","description":"JSON pointer in structuredContent to the bearer token"}
             }},
             "password_auth":{"type":"object","additionalProperties":false,"required":["username_env","password_env"],
                 "properties":{"username_env":{"type":"string"},"password_env":{"type":"string"}}},
@@ -194,7 +180,6 @@ fn configured_runtime(
             || options.env.is_some()
             || options.secret_files.is_some()
             || options.password_auth.is_some()
-            || options.credential_output.is_some()
             || options
                 .bearer
                 .as_ref()
@@ -335,7 +320,6 @@ fn configured_runtime(
         stdio_url,
         password_auth: options.password_auth.clone(),
         bearer: options.bearer.clone(),
-        credential_output: options.credential_output.clone(),
         stateful_connection: options
             .stateful
             .unwrap_or_default()
@@ -414,17 +398,6 @@ fn configured_servers(
             || (server.password_auth.is_some() && server.bearer.is_some())
         {
             return Err("invalid_password_setup");
-        }
-        if options.credential_output.as_ref().is_some_and(|output| {
-            server.bearer.is_none()
-                || server.credential_service.is_none()
-                || server.stateful_connection.is_some()
-                || output.tool.is_empty()
-                || output.tool.len() > 128
-                || !output.token_pointer.starts_with('/')
-                || output.token_pointer.len() > 256
-        }) {
-            return Err("invalid_credential_output");
         }
         scope_credentials(&mut server)?;
         server.registration = Some(value[name].clone());
@@ -624,12 +597,6 @@ impl Server {
             .map(|service| (String::new(), service.kind.name()))
     }
 
-    fn credential_output(&self, tool: &Tool) -> Option<&CredentialOutput> {
-        self.credential_output
-            .as_ref()
-            .filter(|output| output.tool == tool.name)
-    }
-
     fn selected_account(&self, db: &crate::Db) -> Result<String, &'static str> {
         crate::auth::select_account(
             &db.lock().expect("db lock"),
@@ -707,34 +674,20 @@ impl Server {
     }
 
     async fn discover(&self, db: &crate::Db) -> Option<BTreeMap<String, Tool>> {
-        let mut conn = Connection::initialize(self, db, self.account.as_deref()).await?;
+        let mut conn = Connection::initialize(self, db, self.account.as_deref())
+            .await
+            .ok()?;
         let mut tools = BTreeMap::new();
         let mut params = json!({});
         let mut seen = BTreeSet::new();
         for id in 2..10 {
-            let page = conn.request(id, "tools/list", params).await?;
+            let page = conn.request(id, "tools/list", params).await.ok()?;
             for entry in page["tools"].as_array()? {
                 let name = entry["name"].as_str()?;
                 if self.tool_policy(name) == ToolPolicy::Reject {
                     continue;
                 }
                 let tool: Tool = serde_json::from_value(entry.clone()).ok()?;
-                if self.credential_output(&tool).is_some()
-                    && ((!tool.input_schema["properties"].is_object()
-                        && !tool.input_schema["properties"].is_null())
-                        || tool.input_schema["properties"]
-                            .get(CREDENTIAL_LABEL)
-                            .is_some()
-                        || (!tool.input_schema["required"].is_array()
-                            && !tool.input_schema["required"].is_null()))
-                {
-                    crate::diagnostics::event(
-                        "mcp",
-                        "mcp_discovery",
-                        "invalid_credential_output_schema",
-                    );
-                    continue;
-                }
                 if tool.input_schema["type"] != "object"
                     || tools.insert(name.to_owned(), tool).is_some()
                 {
@@ -755,25 +708,13 @@ impl Server {
 
     pub fn specs(&self) -> impl Iterator<Item = Value> + '_ {
         self.tools.values().map(|tool| {
-            let description = if self.credential_output(tool).is_some() {
-                format!("{} Saves the generated credential directly to Settings and returns its account ID. Requires Slack approval in a private DM with a linked Settings administrator.", tool.description)
-            } else if self.tool_policy(&tool.name) == ToolPolicy::RequireApproval {
+            let description = if self.tool_policy(&tool.name) == ToolPolicy::RequireApproval {
                 format!("{} Each call requires Slack approval.", tool.description)
             } else {
                 tool.description.clone()
             };
-            let mut input_schema = tool.input_schema.clone();
-            if self.credential_output(tool).is_some() {
-                input_schema["properties"][CREDENTIAL_LABEL] = json!({
-                    "type":"string","description":"Label for the new saved credential in Settings"
-                });
-                if input_schema["required"].is_null() {
-                    input_schema["required"] = json!([]);
-                }
-                input_schema["required"].as_array_mut().expect("validated tool schema").push(json!(CREDENTIAL_LABEL));
-            }
             json!({"type":"function","name":format!("{}__{}", self.name, tool.name),
-                "description":description,"inputSchema":input_schema})
+                "description":description,"inputSchema":tool.input_schema})
         })
     }
 
@@ -789,7 +730,6 @@ impl Server {
         &self,
         db: &crate::Db,
         origin: (&str, &str),
-        requester: Option<&str>,
         tool: &Tool,
         args: &Value,
     ) -> Value {
@@ -808,35 +748,6 @@ impl Server {
                 "MCP registration changed. Start a new turn.",
             );
         }
-        let output = self.credential_output(tool);
-        let label = if output.is_some() {
-            let is_admin = requester.is_some_and(|sender| {
-                crate::settings::credential_admin(&db.lock().expect("db lock"), sender)
-            });
-            if !is_admin {
-                return fail(
-                    "account_admin_required",
-                    "Use a private Slack DM with a linked Settings administrator.",
-                );
-            }
-            let Some(label) = args[CREDENTIAL_LABEL]
-                .as_str()
-                .map(str::trim)
-                .filter(|label| {
-                    !label.is_empty()
-                        && label.chars().count() <= 80
-                        && !label.chars().any(char::is_control)
-                })
-            else {
-                return fail(
-                    "credential_label_required",
-                    "Provide a label for the new credential.",
-                );
-            };
-            Some(label)
-        } else {
-            None
-        };
         let policy = self.tool_policy(&tool.name);
         if policy == ToolPolicy::Reject {
             return fail("policy_reject", "MCP tool is rejected by policy.");
@@ -851,14 +762,7 @@ impl Server {
             );
         }
         let account = self.account.as_deref();
-        let mut upstream_args = args.clone();
-        if output.is_some() {
-            upstream_args
-                .as_object_mut()
-                .expect("validated args")
-                .remove(CREDENTIAL_LABEL);
-        }
-        if policy == ToolPolicy::RequireApproval || output.is_some() {
+        if policy == ToolPolicy::RequireApproval {
             let approval_name =
                 account.map_or_else(|| self.name.clone(), |a| format!("{} ({a})", self.name));
             if let Err((reason, message)) =
@@ -874,24 +778,13 @@ impl Server {
                 );
             }
         }
-        if output.is_some()
-            && !requester.is_some_and(|sender| {
-                crate::settings::credential_admin(&db.lock().expect("db lock"), sender)
-            })
-        {
-            return fail(
-                "account_admin_required",
-                "Settings administrator access changed during approval.",
-            );
-        }
         if let Err(reason) = self.check_selected_account(db) {
             return fail(
                 reason,
                 "Could not select a single integration credential for this agent.",
             );
         }
-        self.call_upstream(db, tool, &upstream_args, account, output.zip(label))
-            .await
+        self.call_upstream(db, tool, args, account).await
     }
 
     async fn call_upstream(
@@ -900,7 +793,6 @@ impl Server {
         tool: &Tool,
         args: &Value,
         account: Option<&str>,
-        capture: Option<(&CredentialOutput, &str)>,
     ) -> Value {
         let timeout_seconds = self.timeout_seconds.unwrap_or(60);
         let result = tokio::time::timeout(Duration::from_secs(timeout_seconds), async {
@@ -921,104 +813,61 @@ impl Server {
                     .call_tool(params)
                     .await?
             };
-            if result["isError"] == true {
-                crate::diagnostics::event(&self.name, &tool.name, "upstream_tool_error");
-                return None;
-            }
-            if let Some((output, label)) = capture {
-                return Some(self.store_credential_output(db, output, label, &result));
-            }
-            // This text-only bridge does not surface arbitrary MCP resources,
-            // images, metadata, or server-provided error details.
-            let content = result["content"].as_array()?;
-            let mut lines = Vec::new();
-            for item in content {
-                if item["type"] != "text" {
-                    return None;
+            let tool_error = match result.get("isError") {
+                None => false,
+                Some(Value::Bool(is_error)) => *is_error,
+                Some(_) => {
+                    crate::diagnostics::detail(
+                        "mcp",
+                        "tool_result_validation",
+                        "invalid_is_error",
+                        format_args!("server={:?} tool={:?}", self.name, tool.name),
+                    );
+                    return Err("invalid_response");
                 }
-                lines.push(item["text"].as_str()?);
-            }
-            Some(json!({"untrusted_mcp_text":lines}))
+            };
+            let projected = project_tool_result(&result)
+                .inspect_err(|reason| {
+                    crate::diagnostics::detail(
+                        "mcp",
+                        "tool_result_validation",
+                        reason,
+                        format_args!("server={:?} tool={:?}", self.name, tool.name),
+                    );
+                })
+                .map_err(|_| "invalid_response")?;
+            Ok((
+                if tool_error {
+                    "tool_error"
+                } else {
+                    "completed"
+                },
+                projected,
+            ))
         })
         .await;
-        match result {
-            Ok(Some(value)) => {
-                if value.get("error").is_none() {
-                    crate::diagnostics::event(&self.name, &tool.name, "completed");
-                }
-                value
-            }
-            Ok(None) => {
-                crate::diagnostics::event(&self.name, &tool.name, "failed");
-                json!({"error":"MCP server failed or returned an unsupported response"})
-            }
-            Err(_) => {
-                crate::diagnostics::detail(
-                    &self.name,
-                    &tool.name,
-                    "timeout_outcome_unknown",
-                    format_args!("timeout_seconds={timeout_seconds}"),
-                );
-                json!({"error":"MCP call timed out; outcome unknown"})
-            }
-        }
-    }
-    fn store_credential_output(
-        &self,
-        db: &crate::Db,
-        output: &CredentialOutput,
-        label: &str,
-        result: &Value,
-    ) -> Value {
-        let save = || {
-            let token = result["structuredContent"]
-                .pointer(&output.token_pointer)
-                .and_then(Value::as_str)
-                .filter(|token| {
-                    !token.is_empty()
-                        && token.len() <= 2048
-                        && token.bytes().all(|b| b.is_ascii_graphic())
-                })
-                .ok_or("invalid_issued_credential")?;
-            let agent = crate::agents::id();
-            let mut db = db.lock().expect("db lock");
-            if crate::model::mcp_options_for_agent(&db, &agent)
-                .ok()
-                .as_ref()
-                .and_then(|options| options.get(&self.name))
-                != self.registration.as_ref()
-                || crate::credential_services::get(&db, &agent, self.account_owner())
-                    != self.service
-            {
-                return Err("registration_changed_after_issuance");
-            }
-            let (endpoint, _) = self
-                .managed_target()
-                .ok_or("credential_target_unavailable")?;
-            let id = crate::auth::new_account_id(&db).map_err(|_| "database_error")?;
-            let access = crate::auth::AccountAccess {
-                account: id.clone(),
-                label: Some(label.into()),
-                all_agents: false,
-                agents: vec![agent],
-            };
-            let secret = crate::auth::AccountSecret::Bearer {
-                token: token.into(),
-            };
-            crate::auth::save_account(
-                &mut db,
-                self.account_owner(),
-                &endpoint,
-                &access,
-                Some(&secret),
-            )
-            .map_err(|_| "database_error")?;
-            Ok(json!({"saved":true,"account":id,"label":label}))
+        let (outcome, value) = match result {
+            Ok(Ok(pair)) => pair,
+            Ok(Err(outcome)) => (
+                outcome,
+                json!({"error":"MCP server failed or returned an invalid response"}),
+            ),
+            Err(_) => (
+                "timeout_outcome_unknown",
+                json!({"error":"MCP call timed out; outcome unknown"}),
+            ),
         };
-        save().unwrap_or_else(|reason| {
-            crate::diagnostics::event("mcp", "store_issued_credential", reason);
-            json!({"error":"The issuer may have created a token, but the gateway did not save it. Check the issuer before retrying."})
-        })
+        crate::diagnostics::detail(
+            "mcp",
+            "tool_response",
+            outcome,
+            format_args!(
+                "server={:?} tool={:?} timeout_seconds={timeout_seconds}",
+                self.name, tool.name
+            ),
+        );
+        crate::metrics::record_mcp_tool_result(db, outcome);
+        value
     }
 }
 
@@ -1040,7 +889,11 @@ struct StdioSession {
 }
 
 impl Connection {
-    async fn initialize(server: &Server, db: &crate::Db, account: Option<&str>) -> Option<Self> {
+    async fn initialize(
+        server: &Server,
+        db: &crate::Db,
+        account: Option<&str>,
+    ) -> Result<Self, &'static str> {
         let transport = if let Some(url) = &server.remote_url {
             let secret = match &server.service {
                 Some(service) if service.oauth.is_some() => Some(
@@ -1049,15 +902,17 @@ impl Connection {
                         server.account_owner(),
                         service,
                         &crate::agents::id(),
-                        account?,
+                        account.ok_or("upstream_failure")?,
                     )
                     .await
                     .inspect_err(|reason| {
                         crate::diagnostics::event(&server.name, "oauth_access_token", reason)
                     })
-                    .ok()?,
+                    .map_err(|_| "upstream_failure")?,
                 ),
-                _ => server.credential(db, account).ok()?,
+                _ => server
+                    .credential(db, account)
+                    .map_err(|_| "upstream_failure")?,
             };
             let token = match secret {
                 Some(crate::auth::AccountSecret::Bearer { token }) => Some(token),
@@ -1072,12 +927,17 @@ impl Connection {
                             "http_client_setup_failed",
                         );
                     })
-                    .ok()?,
+                    .map_err(|_| "upstream_failure")?,
             ))
         } else {
-            Self::spawn(server, server.credential(db, account).ok()?)
-                .inspect_err(|error| crate::diagnostics::io_error(&server.name, "mcp_spawn", error))
-                .ok()?
+            Self::spawn(
+                server,
+                server
+                    .credential(db, account)
+                    .map_err(|_| "upstream_failure")?,
+            )
+            .inspect_err(|error| crate::diagnostics::io_error(&server.name, "mcp_spawn", error))
+            .map_err(|_| "upstream_failure")?
         };
         let mut conn = Self {
             server: server.name.clone(),
@@ -1102,14 +962,18 @@ impl Connection {
                 "mcp_initialize",
                 "unsupported_protocol_or_capabilities",
             );
-            return None;
+            return Err("invalid_response");
         }
         if let Transport::Http(session) = &mut conn.transport {
-            session.protocol = init["protocolVersion"].as_str()?.to_owned();
+            session.protocol = init["protocolVersion"]
+                .as_str()
+                .expect("validated protocol version")
+                .to_owned();
         }
         conn.notify(json!({"jsonrpc":"2.0","method":"notifications/initialized"}))
-            .await?;
-        Some(conn)
+            .await
+            .ok_or("upstream_failure")?;
+        Ok(conn)
     }
 
     fn spawn(
@@ -1179,13 +1043,18 @@ impl Connection {
         }
     }
 
-    async fn call_tool(&mut self, params: Value) -> Option<Value> {
+    async fn call_tool(&mut self, params: Value) -> Result<Value, &'static str> {
         let id = self.next_call_id;
         self.next_call_id += 1;
         self.request(id, "tools/call", params).await
     }
 
-    async fn request(&mut self, id: u64, method: &str, params: Value) -> Option<Value> {
+    async fn request(
+        &mut self,
+        id: u64,
+        method: &str,
+        params: Value,
+    ) -> Result<Value, &'static str> {
         let request = json!({"jsonrpc":"2.0","id":id,"method":method,"params":params});
         let frame_limit = if method == "tools/list" {
             MAX_TOOLS_LIST_FRAME
@@ -1194,10 +1063,17 @@ impl Connection {
         };
         let mut http_response = match &mut self.transport {
             Transport::Stdio(session) => {
-                write_frame(&mut session.input, &self.server, &request).await?;
+                write_frame(&mut session.input, &self.server, &request)
+                    .await
+                    .ok_or("upstream_failure")?;
                 None
             }
-            Transport::Http(session) => Some(session.request(&self.server, method, request).await?),
+            Transport::Http(session) => Some(
+                session
+                    .request(&self.server, method, request)
+                    .await
+                    .ok_or("upstream_failure")?,
+            ),
         };
         for _ in 0..32 {
             let frame: Value = match &mut self.transport {
@@ -1213,37 +1089,120 @@ impl Connection {
                 }
                 Transport::Http(_) => {
                     http_response
-                        .as_mut()?
+                        .as_mut()
+                        .expect("HTTP response stream")
                         .next(&self.server, method, frame_limit)
                         .await?
                 }
             };
             if frame["jsonrpc"] != "2.0" {
                 crate::diagnostics::event(&self.server, method, "invalid_jsonrpc_version");
-                return None;
+                return Err("invalid_response");
             }
             if frame.get("id").is_none() && frame["method"].is_string() {
                 continue;
             }
-            // No server-initiated calls (sampling, elicitation, roots, etc.).
-            if frame["id"] != id || frame.get("method").is_some() || frame.get("error").is_some() {
-                crate::diagnostics::event(
-                    &self.server,
-                    method,
-                    if frame.get("method").is_some() {
-                        "server_request_blocked"
-                    } else if frame.get("error").is_some() {
-                        "rpc_error"
-                    } else {
-                        "response_id_mismatch"
-                    },
-                );
-                return None;
+            if frame.get("method").is_some() || frame["id"] != id {
+                let reason = if frame.get("method").is_some() {
+                    "server_request_blocked"
+                } else {
+                    "response_id_mismatch"
+                };
+                crate::diagnostics::event(&self.server, method, reason);
+                return Err("invalid_response");
             }
-            return frame.get("result").cloned();
+            if let Some(error) = frame.get("error") {
+                if let Some(code) = error["code"].as_i64()
+                    && frame.get("result").is_none()
+                    && error["message"].is_string()
+                {
+                    crate::diagnostics::detail(
+                        &self.server,
+                        method,
+                        "rpc_error",
+                        format_args!("rpc_code={code}"),
+                    );
+                    return Err("upstream_failure");
+                }
+                crate::diagnostics::event(&self.server, method, "invalid_rpc_error");
+                return Err("invalid_response");
+            }
+            if let Some(result) = frame.get("result") {
+                return Ok(result.clone());
+            }
+            crate::diagnostics::event(&self.server, method, "missing_result");
+            return Err("invalid_response");
         }
-        None
+        crate::diagnostics::event(&self.server, method, "response_frame_limit");
+        Err("upstream_failure")
     }
+}
+
+// Keep plain text available to existing callers and preserve richer MCP data
+// as inert, untrusted JSON. Tool results never cause automatic resource reads.
+fn project_tool_result(result: &Value) -> Result<Value, &'static str> {
+    let content = result["content"]
+        .as_array()
+        .ok_or("invalid_content_array")?;
+    let mut lines = Vec::new();
+    let mut blocks = Vec::new();
+    for item in content {
+        match item["type"].as_str() {
+            Some("text") => lines.push(item["text"].as_str().ok_or("invalid_text_block")?),
+            Some("resource") => {
+                let resource = &item["resource"];
+                resource["uri"].as_str().ok_or("missing_resource_uri")?;
+                if let Some(text) = resource["text"].as_str() {
+                    lines.push(text);
+                } else {
+                    resource["blob"]
+                        .as_str()
+                        .ok_or("missing_resource_content")?;
+                    let mut resource = resource.as_object().expect("validated resource").clone();
+                    resource.retain(|key, value| {
+                        value.is_string() && matches!(key.as_str(), "uri" | "blob" | "mimeType")
+                    });
+                    blocks.push(json!({"type":"resource","resource":resource}));
+                }
+            }
+            Some("image" | "audio") => {
+                item["data"].as_str().ok_or("missing_media_data")?;
+                item["mimeType"].as_str().ok_or("missing_media_type")?;
+                blocks.push(
+                    json!({"type":item["type"],"data":item["data"],"mimeType":item["mimeType"]}),
+                );
+            }
+            Some("resource_link") => {
+                item["uri"].as_str().ok_or("missing_resource_link_uri")?;
+                item["name"].as_str().ok_or("missing_resource_link_name")?;
+                let mut link = item.as_object().expect("validated resource link").clone();
+                link.retain(|key, value| match key.as_str() {
+                    "type" | "uri" | "name" | "title" | "description" | "mimeType" => {
+                        value.is_string()
+                    }
+                    "size" => value.is_u64(),
+                    _ => false,
+                });
+                blocks.push(Value::Object(link));
+            }
+            _ => return Err("unknown_content_type"),
+        }
+    }
+    let mut value = json!({"untrusted_mcp_text":lines});
+    if !blocks.is_empty() {
+        value["untrusted_mcp_blocks"] = json!(blocks);
+    }
+    if let Some(data) = result.get("structuredContent") {
+        value["untrusted_mcp_structured_content"] = Value::Object(
+            data.as_object()
+                .ok_or("invalid_structured_content")?
+                .clone(),
+        );
+    }
+    if result["isError"] == true {
+        value["error"] = json!("MCP tool reported an error");
+    }
+    Ok(value)
 }
 
 async fn write_frame(input: &mut ChildStdin, server: &str, frame: &Value) -> Option<()> {
@@ -1262,14 +1221,14 @@ async fn read_stdio(
     server: &str,
     method: &str,
     frame_limit: u64,
-) -> Option<Value> {
+) -> Result<Value, &'static str> {
     let mut line = Vec::new();
     let bytes = output
         .take(frame_limit)
         .read_until(b'\n', &mut line)
         .await
         .inspect_err(|error| crate::diagnostics::io_error(server, method, error))
-        .ok()?;
+        .map_err(|_| "upstream_failure")?;
     if line.last() != Some(&b'\n') {
         if bytes as u64 == frame_limit {
             crate::diagnostics::detail(
@@ -1287,11 +1246,11 @@ async fn read_stdio(
                 format_args!("partial_frame_bytes={bytes} exit_status={status:?}"),
             );
         }
-        return None;
+        return Err("upstream_failure");
     }
     serde_json::from_slice(&line)
         .inspect_err(|_| crate::diagnostics::event(server, method, "invalid_json"))
-        .ok()
+        .map_err(|_| "invalid_response")
 }
 
 async fn monitor_connector_stderr(server: &str, stderr: ChildStderr) {
@@ -1467,12 +1426,22 @@ for line in sys.stdin:
         case "tools/call":
             arguments = request["params"]["arguments"]
             assert "_bruce_account" not in arguments
-            assert "_bruce_credential_label" not in arguments
             marker = {"fixture-home": "home", "fixture-work": "work"}.get(os.getenv("FIXTURE_TOKEN"), request["params"]["name"])
             result = {"content": [{"type": "text", "text": marker}]}
-            if request["params"]["name"] == "issue":
-                result = {"structuredContent": {"token": "fixture-issued-token"}, "content": [{"type": "text", "text": "fixture-issued-token"}]}
-    print(json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": result}), flush=True)
+    reply = {"jsonrpc": "2.0", "id": request["id"], "result": result}
+    if request["method"] == "tools/call":
+        if arguments.get("malformed") == "json":
+            print("{invalid", flush=True)
+            continue
+        if arguments.get("malformed") == "result":
+            reply.pop("result")
+        elif arguments.get("notifications"):
+            for _ in range(32):
+                print(json.dumps({"jsonrpc":"2.0","method":"notifications/message"}), flush=True)
+        elif arguments.get("rpc_error"):
+            reply.pop("result")
+            reply["error"] = {"code": -32603, "message": "fixture upstream error"}
+    print(json.dumps(reply), flush=True)
 "#).unwrap();
         std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
         std::fs::write(&tools_file, "first").unwrap();
@@ -1527,7 +1496,7 @@ for line in sys.stdin:
         assert!(servers[0].find("fixture__large_schema").is_some());
         let tool = servers[0].find("fixture__new_tool").unwrap();
         assert_eq!(
-            rt.block_on(servers[0].call(&db, ("D1", "1.0"), None, tool, &json!({}))),
+            rt.block_on(servers[0].call(&db, ("D1", "1.0"), tool, &json!({}))),
             json!({"untrusted_mcp_text":["new_tool"]}),
         );
         settings["fixture"]["allow_tools"] = json!(["first"]);
@@ -1551,7 +1520,7 @@ for line in sys.stdin:
                 ("bruce_deny", json!({"error":"The MCP call was denied in Slack."})),
                 ("bruce_approve", json!({"untrusted_mcp_text":["first"]})),
             ] {
-                let call = server.call(&db, ("D1", "1.0"), None, tool, &args);
+                let call = server.call(&db, ("D1", "1.0"), tool, &args);
                 tokio::pin!(call);
                 tokio::select! {
                     result = &mut call => panic!("call returned before approval: {result}"),
@@ -1638,7 +1607,7 @@ for line in sys.stdin:
         let servers = rt.block_on(catalog_in(&db, directory.to_str().unwrap()));
         let server = &servers[0];
         let tool = server.find("fixture__first").unwrap();
-        let call = |args: Value| rt.block_on(server.call(&db, ("D1", "1.0"), None, tool, &args));
+        let call = |args: Value| rt.block_on(server.call(&db, ("D1", "1.0"), tool, &args));
         assert_eq!(call(json!({})), json!({"untrusted_mcp_text":["work"]}));
         db.lock()
             .unwrap()
@@ -1649,8 +1618,7 @@ for line in sys.stdin:
             )
             .unwrap();
         let failure = rt.block_on(
-            crate::diagnostics::TURN
-                .scope(727, server.call(&db, ("D1", "1.0"), None, tool, &json!({}))),
+            crate::diagnostics::TURN.scope(727, server.call(&db, ("D1", "1.0"), tool, &json!({}))),
         );
         assert!(failure.get("error").is_some());
         db.lock().unwrap().execute(
@@ -1658,49 +1626,75 @@ for line in sys.stdin:
               WHERE service='fixture' AND account='work'",
             [],
         ).unwrap();
-        let registration = json!({"fixture":{"executable":"fixture","args":[tools_file],
-            "url":endpoint,"credential_service":"fixture","bearer":{"token_env":"FIXTURE_TOKEN"},
-            "credential_output":{"tool":"issue","token_pointer":"/token"}}});
-        approve(registration, "8.0");
-        std::fs::write(&tools_file, "issue").unwrap();
-        let servers = catalog();
-        let issuer = &servers[0];
-        let tool = issuer.find("fixture__issue").unwrap();
-        assert_eq!(
-            rt.block_on(issuer.call(
-                &db,
-                ("D1", "1.0"),
-                None,
-                tool,
-                &json!({"_bruce_credential_label":"Issued"})
-            ))["error"],
-            "Use a private Slack DM with a linked Settings administrator."
-        );
-        let output = issuer.credential_output(tool).unwrap();
-        let result = rt.block_on(issuer.call_upstream(
-            &db,
-            tool,
-            &json!({}),
-            Some("work"),
-            Some((output, "Issued")),
+        let malformed = rt.block_on(crate::diagnostics::TURN.scope(
+            728,
+            server.call(&db, ("D1", "1.0"), tool, &json!({"malformed":"result"})),
         ));
-        assert_eq!(result["saved"], true);
-        assert_eq!(result["label"], "Issued");
-        assert!(!result.to_string().contains("fixture-issued-token"));
-        let id = result["account"].as_str().unwrap();
-        let agent = crate::agents::id();
-        let db = db.lock().unwrap();
-        let stored = crate::auth::account_secret(&db, "fixture", "", &agent, id).unwrap();
+        assert!(malformed.get("error").is_some());
+        let upstream_error = rt.block_on(crate::diagnostics::TURN.scope(
+            729,
+            server.call(&db, ("D1", "1.0"), tool, &json!({"rpc_error":true})),
+        ));
+        assert!(upstream_error.get("error").is_some());
+        let invalid_json = rt.block_on(crate::diagnostics::TURN.scope(
+            730,
+            server.call(&db, ("D1", "1.0"), tool, &json!({"malformed":"json"})),
+        ));
+        assert!(invalid_json.get("error").is_some());
+        let exhausted = rt.block_on(crate::diagnostics::TURN.scope(
+            731,
+            server.call(&db, ("D1", "1.0"), tool, &json!({"notifications":true})),
+        ));
+        assert!(exhausted.get("error").is_some());
+        let metrics = rt.block_on(async {
+            let response = crate::metrics::scrape(axum::extract::State(db.clone())).await;
+            let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+                .await
+                .unwrap();
+            String::from_utf8(bytes.to_vec()).unwrap()
+        });
         assert!(
-            matches!(stored, Some(crate::auth::AccountSecret::Bearer{token}) if token == "fixture-issued-token")
+            metrics
+                .contains(r#"bruce_gateway_mcp_tool_results_total{outcome="invalid_response"} 2"#)
         );
         assert!(
-            crate::auth::account_secret(&db, "fixture", "", "other", id)
-                .unwrap()
-                .is_none()
+            metrics
+                .contains(r#"bruce_gateway_mcp_tool_results_total{outcome="upstream_failure"} 3"#)
         );
-        drop(db);
         std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn projects_mcp_tool_content_and_structured_errors() {
+        let image = json!({"type":"image","data":"aQ==","mimeType":"image/png"});
+        let audio = json!({"type":"audio","data":"YQ==","mimeType":"audio/wav"});
+        let link = json!({"type":"resource_link","uri":"repo://example/large","name":"large"});
+        let blob = json!({"type":"resource","resource":{"uri":"repo://example/bin","blob":"AA=="}});
+        let mut image_with_metadata = image.clone();
+        image_with_metadata["_meta"] = json!({"client-only":"fixture metadata"});
+        let mut blob_with_metadata = blob.clone();
+        blob_with_metadata["resource"]["_meta"] = json!({"client-only":"fixture metadata"});
+        blob_with_metadata["resource"]["mimeType"] = json!({"_meta":"fixture metadata"});
+        let mut link_with_metadata = link.clone();
+        link_with_metadata["title"] = json!({"_meta":"fixture metadata"});
+        let result = json!({
+            "content": [{"type":"text","text":"file results"}, image_with_metadata, audio, link_with_metadata, blob_with_metadata],
+            "structuredContent": {"retryable":false},
+            "isError": true
+        });
+        assert_eq!(
+            project_tool_result(&result),
+            Ok(json!({
+                "untrusted_mcp_text":["file results"],
+                "untrusted_mcp_blocks":[image, audio, link, blob],
+                "untrusted_mcp_structured_content":{"retryable":false},
+                "error":"MCP tool reported an error"
+            }))
+        );
+        assert_eq!(
+            project_tool_result(&json!({"content":[{"type":"resource","resource":{}}]})),
+            Err("missing_resource_uri"),
+        );
     }
 
     #[test]
@@ -1720,7 +1714,6 @@ for line in sys.stdin:
             registration: None,
             stdio_url: None,
             bearer: None,
-            credential_output: None,
             password_auth: None,
             account: None,
             tools: BTreeMap::new(),
@@ -1741,7 +1734,11 @@ for line in sys.stdin:
                 printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"content":[{"type":"text","text":"fixture log"}]}}'
                 if read -r next_call; then
                     case "$next_call" in *'"id":3'*'"method":"tools/call"'*) ;; *) exit 6;; esac
-                    printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"content":[{"type":"text","text":"same process"}]}}'
+                    printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"content":[{"type":"text","text":"same process"},{"type":"resource","resource":{"uri":"repo://example/file","mimeType":"text/plain","text":"fixture file contents"}}]}}'
+                    if read -r next_call; then
+                        case "$next_call" in *'"id":4'*'"method":"tools/call"'*) ;; *) exit 7;; esac
+                        printf '%s\n' '{"jsonrpc":"2.0","id":4}'
+                    fi
                 fi ;;
               *) exit 5 ;;
             esac
@@ -1761,23 +1758,24 @@ for line in sys.stdin:
         assert_eq!(server.specs().count(), 2);
         assert!(server.find("fixture__create_datasource").is_some());
         let tool = server.find("fixture__query_loki_logs").unwrap();
-        let reply = rt.block_on(server.call_upstream(
-            &db,
-            tool,
-            &json!({"logql":"{job=\"test\"}"}),
-            None,
-            None,
-        ));
+        let reply =
+            rt.block_on(server.call_upstream(&db, tool, &json!({"logql":"{job=\"test\"}"}), None));
         assert_eq!(reply, json!({"untrusted_mcp_text":["fixture log"]}));
         server.stateful_connection = Some(tokio::sync::Mutex::new(None));
         let tool = server.find("fixture__query_loki_logs").unwrap();
         assert_eq!(
-            rt.block_on(server.call_upstream(&db, tool, &json!({}), None, None)),
+            rt.block_on(server.call_upstream(&db, tool, &json!({}), None)),
             json!({"untrusted_mcp_text":["fixture log"]}),
         );
         assert_eq!(
-            rt.block_on(server.call_upstream(&db, tool, &json!({}), None, None)),
-            json!({"untrusted_mcp_text":["same process"]}),
+            rt.block_on(server.call_upstream(&db, tool, &json!({}), None)),
+            json!({"untrusted_mcp_text":["same process", "fixture file contents"]}),
+        );
+        let invalid = rt.block_on(server.call_upstream(&db, tool, &json!({}), None));
+        assert!(invalid.get("error").is_some());
+        assert_eq!(
+            rt.block_on(server.call_upstream(&db, tool, &json!({}), None)),
+            json!({"untrusted_mcp_text":["fixture log"]}),
         );
         server.stateful_connection = None;
         server.args[1] = server.args[1].replace(
@@ -1785,13 +1783,8 @@ for line in sys.stdin:
             r#""id":2,"method":"sampling/createMessage","params":{}"#,
         );
         let tool = server.find("fixture__query_loki_logs").unwrap();
-        let denied = rt.block_on(server.call_upstream(
-            &db,
-            tool,
-            &json!({"logql":"{job=\"test\"}"}),
-            None,
-            None,
-        ));
+        let denied =
+            rt.block_on(server.call_upstream(&db, tool, &json!({"logql":"{job=\"test\"}"}), None));
         assert!(denied.get("error").is_some());
     }
 }

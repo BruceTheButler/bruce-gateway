@@ -146,13 +146,6 @@ bearer token over HTTPS. For OAuth use a service of kind `oauth`. Manage its
 accounts in Settings. Remote and stdio connectors use
 the same tool policies and approval workflow.
 
-A managed bearer connector can opt into direct credential storage for a
-token-producing MCP tool. Set `credential_output` to the exact `tool` name and
-a `token_pointer` into the tool's `structuredContent`. The tool requires a
-private Slack DM with a linked Settings administrator and Slack approval. The
-gateway saves the token for the current agent and returns only the account ID
-and label. Connector registrations and token issuance stay deployment-specific.
-
 Each MCP connector can set `default_tool_policy` and override it by exact
 upstream tool name in `tool_policies`. The choices are `allow`,
 `require_approval`, and `reject`. The default is `allow` when omitted.
