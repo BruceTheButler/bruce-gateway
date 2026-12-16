@@ -20,6 +20,15 @@ pub fn recover(db: &Connection) -> rusqlite::Result<()> {
 const MCP_CALL: &str = "$mcp_call";
 const GIT_PUSH: &str = "$git_push";
 
+fn connector_proposal_valid(key: &str, raw: &str) -> bool {
+    let encode = match key {
+        "mcp_servers" => crate::mcp::encode_options,
+        "http_connections" => crate::authenticated_http::encode,
+        _ => return true,
+    };
+    serde_json::from_str(raw).is_ok_and(|value| encode(value, &[]).is_ok())
+}
+
 pub fn propose_config(
     db: &mut Connection,
     origin: (&str, &str),
@@ -163,6 +172,16 @@ pub fn handle(app: &crate::App, payload: Value) -> rusqlite::Result<()> {
         (
             "authorized",
             format!("Approved push of {proposed}. Waiting for the Git worker."),
+        )
+    } else if !connector_proposal_valid(&key, &proposed) {
+        crate::diagnostics::event(
+            "slack",
+            "approve_configuration",
+            "connector_proposal_invalid",
+        );
+        (
+            "stale",
+            format!("Approval {id} expired. Submit a new proposal for {label}."),
         )
     } else {
         let current = crate::model::read_setting(&tx, &key)?;
@@ -543,6 +562,67 @@ mod tests {
                 original.strip_prefix("Approval requested: ").unwrap()
             )
         );
+    }
+
+    #[test]
+    fn a_legacy_connector_proposal_expires_when_clicked() {
+        let db = Connection::open_in_memory().unwrap();
+        crate::init(&db).unwrap();
+        let app = crate::App {
+            identity: crate::behavior::SlackIdentity::default(),
+            db: Arc::new(Mutex::new(db)),
+            secret: "test".into(),
+            workspace: "T1".into(),
+            user: "U1".into(),
+        };
+        let proposal = propose_config(
+            &mut app.db.lock().unwrap(),
+            ("D1", "1.0"),
+            "mcp_servers",
+            "MCP server settings",
+            "{}",
+            r#"{"metrics":{"url":"https://metrics.example","bearer":{},"credential_service":"metrics","linked_token":true}}"#,
+        ).unwrap();
+        let id = proposal["approval_id"].as_i64().unwrap();
+        app.db
+            .lock()
+            .unwrap()
+            .execute("UPDATE outbox SET receipt='2.0'", [])
+            .unwrap();
+
+        handle(
+            &app,
+            json!({
+                "team":{"id":"T1"},"user":{"id":"U1"},"channel":{"id":"D1"},
+                "message":{"thread_ts":"1.0","ts":"2.0"},
+                "actions":[{"action_id":"bruce_approve","value":id.to_string()}]
+            }),
+        )
+        .unwrap();
+
+        let db = app.db.lock().unwrap();
+        let status: String = db
+            .query_row(
+                "SELECT status FROM config_approvals WHERE id=?1",
+                [id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(status, "stale");
+        assert!(
+            crate::model::read_setting(&db, "mcp_servers")
+                .unwrap()
+                .is_none()
+        );
+        let card: String = db
+            .query_row(
+                "SELECT blocks FROM outbox WHERE progress_post IS NOT NULL",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(card.contains("expired"));
+        assert!(!card.contains("bruce_approve"));
     }
 
     #[test]

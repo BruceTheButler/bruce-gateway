@@ -287,6 +287,39 @@ mod tests {
     }
 
     #[test]
+    fn retires_sender_credentials_and_keeps_valid_agent_connections() {
+        let db = Connection::open_in_memory().unwrap();
+        configure(&db, "primary").unwrap();
+        run_migrations(&db, &migrations::ALL[..7]).unwrap();
+        db.execute_batch(
+            r#"INSERT INTO agent_settings VALUES
+              ('primary','mcp_servers','{"metrics":{"url":"https://metrics.example","credential_service":"metrics","linked_token":true,"bearer":{}}}'),
+              ('secondary','http_connections','{"old":{"authentication":{"kind":"linked_bearer"}},"keep":{"origin":"https://metrics.example","routes":[{"method":"GET","path":"/status"}],"account":"monitor","authentication":{"kind":"bearer"}}}');"#,
+        )
+        .unwrap();
+
+        migrate(&db).unwrap();
+
+        let value = |agent, key| {
+            let raw: String = db
+                .query_row(
+                    "SELECT value FROM agent_settings WHERE agent_id=?1 AND key=?2",
+                    [agent, key],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            serde_json::from_str::<serde_json::Value>(&raw).unwrap()
+        };
+        let mcp = value("primary", "mcp_servers");
+        assert!(mcp["metrics"].get("linked_token").is_none());
+        assert!(crate::mcp::encode_options(mcp, &[]).is_ok());
+        let http = value("secondary", "http_connections");
+        assert!(http.get("old").is_none());
+        assert!(http.get("keep").is_some());
+        assert!(crate::authenticated_http::encode(http, &[]).is_ok());
+    }
+
+    #[test]
     fn adopts_the_previous_unversioned_agent_schema() {
         let db = Connection::open_in_memory().unwrap();
         configure(&db, "primary").unwrap();

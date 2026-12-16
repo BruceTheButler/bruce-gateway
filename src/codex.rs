@@ -426,7 +426,7 @@ async fn run(
         crate::diagnostics::event("codex", "model_catalog", "model_unavailable");
         return Err("configured model is not in the authenticated Codex catalog".into());
     }
-    let connectors = crate::mcp::catalog(&db, slack.requester).await;
+    let connectors = crate::mcp::catalog(&db).await;
     let mut tools = dynamic_tools();
     tools
         .as_array_mut()
@@ -451,7 +451,7 @@ async fn run(
         }));
     tools.as_array_mut().expect("tool array").push(json!({
         "type":"function","name":"connect_integration",
-        "description":"Get secure Settings links to connect an integration. Use accounts_url for an agent-scoped or shared credential and url for a personal bearer token. Never ask for credentials in chat.",
+        "description":"Get secure Settings links to connect an integration. Use accounts_url to manage agent integration accounts. Never ask for credentials in chat.",
         "inputSchema":{"type":"object","properties":{"connector":{"type":"string","description":"Registered integration name"}},"additionalProperties":false}
     }));
     tools

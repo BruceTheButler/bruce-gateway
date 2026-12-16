@@ -10,7 +10,12 @@ pub(super) const ALL: &[super::Migration] = &[
     version_006,
     version_007,
     super::credential_services::migrate,
+    version_009,
 ];
+
+fn version_009(db: &Connection) -> rusqlite::Result<()> {
+    db.execute_batch(include_str!("009-retire-sender-credentials.sql"))
+}
 
 fn version_001(db: &Connection) -> rusqlite::Result<()> {
     // Adopt databases created by the unversioned agent-scope migration.

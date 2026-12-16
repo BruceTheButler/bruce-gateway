@@ -461,14 +461,7 @@ the Access issuer and subject and Slack workspace and member IDs once resolved.
 Links do not grant Slack, Cloudflare Access, agent, or connection permissions.
 Other signed-in users can see their own link status.
 
-### Linked bearer credentials
+### Integration credentials
 
-Ask Bruce to connect a registered integration. Settings stores the token for the
-verified Google–Slack identity and the named credential service and endpoint.
-Saving makes no request to the integration.
-
-Configure a stdio connector with a `url` and a `bearer` object containing
-`token_env` in the approved `mcp_servers` setting. Set `credential_service`
-to a bearer service bound to the same URL. The subprocess receives its
-base URL in `CONNECTOR_URL`. Set `linked_token: true` for a stateless connector
-to pass the requesting Slack user's token in the declared environment variable.
+Use Settings to assign integration accounts to agents. Connector credentials
+come from the agent's configured service and account grants for every turn.

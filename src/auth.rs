@@ -1,87 +1,4 @@
 //! Resolve gateway-managed credentials for integration transports.
-pub fn linked_slack_id(
-    db: &rusqlite::Connection,
-    issuer: &str,
-    subject: &str,
-    team: &str,
-) -> rusqlite::Result<Option<String>> {
-    use rusqlite::OptionalExtension;
-    db.query_row(
-        "SELECT slack_id FROM settings_people
-         WHERE issuer=?1 AND google_subject=?2 AND slack_team=?3 AND slack_id IS NOT NULL",
-        [issuer, subject, team],
-        |row| row.get(0),
-    )
-    .optional()
-}
-
-pub struct LinkedIdentity<'a> {
-    pub issuer: &'a str,
-    pub subject: &'a str,
-    pub team: &'a str,
-    pub slack_id: &'a str,
-}
-
-pub fn save_linked_bearer(
-    db: &rusqlite::Connection,
-    service: &str,
-    endpoint: &str,
-    owner: LinkedIdentity<'_>,
-    token: &str,
-) -> rusqlite::Result<bool> {
-    let count = db.execute(
-        "INSERT INTO integration_accounts (service, endpoint, account, secret, all_agents)
-         SELECT ?1, ?2, json_array(issuer, google_subject, slack_team, slack_id),
-                json_object('kind', 'bearer', 'token', ?7), 0
-         FROM settings_people
-         WHERE issuer=?3 AND google_subject=?4 AND slack_team=?5 AND slack_id=?6
-         ON CONFLICT DO UPDATE SET secret=excluded.secret",
-        rusqlite::params![
-            service,
-            endpoint,
-            owner.issuer,
-            owner.subject,
-            owner.team,
-            owner.slack_id,
-            token
-        ],
-    )?;
-    Ok(count == 1)
-}
-
-pub fn linked_bearer(
-    db: &rusqlite::Connection,
-    service: &str,
-    endpoint: &str,
-    issuer: &str,
-    team: &str,
-    sender: &str,
-) -> rusqlite::Result<Option<String>> {
-    use rusqlite::OptionalExtension;
-    db.query_row(
-        "SELECT json_extract(c.secret, '$.token') FROM integration_accounts c
-         JOIN settings_people p ON c.account=json_array(p.issuer,p.google_subject,p.slack_team,p.slack_id)
-         WHERE c.service=?1 AND c.endpoint=?2 AND p.issuer=?3 AND p.slack_team=?4 AND p.slack_id=?5",
-        [service, endpoint, issuer, team, sender],
-        |row| row.get(0),
-    ).optional()
-}
-
-pub fn token_for_sender(
-    db: &rusqlite::Connection,
-    connection: &str,
-    endpoint: &str,
-    sender: &str,
-) -> rusqlite::Result<Option<String>> {
-    let (Some(issuer), Ok(team)) = (
-        crate::settings::configured_issuer(db),
-        std::env::var("SLACK_TEAM_ID"),
-    ) else {
-        return Ok(None);
-    };
-    linked_bearer(db, connection, endpoint, &issuer, &team, sender)
-}
-
 #[derive(serde::Serialize, serde::Deserialize, PartialEq)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum AccountSecret {
@@ -203,6 +120,10 @@ pub fn account_access(
                 defaults,
             })
         })?
+        .filter(|row| {
+            row.as_ref()
+                .map_or(true, |access| valid_account(&access.account))
+        })
         .collect()
 }
 

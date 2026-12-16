@@ -19,6 +19,14 @@ pub(super) fn migrate(db: &Connection) -> rusqlite::Result<()> {
         )",
     )?;
     let mut settings = read_settings(db)?;
+    // The named-service schema has no representation for sender-linked HTTP.
+    for entry in &mut settings {
+        if entry.key == "http_connections" {
+            entry
+                .values
+                .retain(|_, value| value["authentication"]["kind"] != "linked_bearer");
+        }
+    }
     let mut names = BTreeMap::new();
     let mut reserved = BTreeSet::from(["github".to_owned()]);
     let mut http = BTreeSet::new();

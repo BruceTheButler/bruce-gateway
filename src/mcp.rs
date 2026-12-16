@@ -39,11 +39,9 @@ pub struct Server {
     registration: Option<Value>,
     stdio_url: Option<String>,
     github_oauth: bool,
-    linked_token: bool,
     bearer: Option<BearerSetup>,
     credential_output: Option<CredentialOutput>,
     password_auth: Option<PasswordSetup>,
-    slack_sender: Option<String>,
     accounts: Vec<(String, bool)>,
     tools: BTreeMap<String, Tool>,
     stateful_connection: Option<tokio::sync::Mutex<Option<Connection>>>,
@@ -142,7 +140,6 @@ struct Options {
     secret_files: Option<BTreeMap<String, String>>,
     stateful: Option<bool>,
     timeout_seconds: Option<u64>,
-    linked_token: Option<bool>,
     bearer: Option<BearerSetup>,
     credential_output: Option<CredentialOutput>,
     password_auth: Option<PasswordSetup>,
@@ -173,7 +170,6 @@ pub fn settings_schema(_: &[String]) -> Value {
             }},
             "password_auth":{"type":"object","additionalProperties":false,"required":["username_env","password_env"],
                 "properties":{"username_env":{"type":"string"},"password_env":{"type":"string"}}},
-            "linked_token":{"type":"boolean","description":"Use the requesting Slack user’s saved bearer credential"},
             "timeout_seconds":{"type":"integer","minimum":1,"description":"Tool call timeout in seconds (default 60)"},
             "stateful":{"type":"boolean","description":"Reuse the tool-call connection within a turn"},
             "allow_tools":{"type":"array","items":{"type":"string"},"description":"Legacy shorthand for default reject and explicit allow entries. Use by itself."},
@@ -464,22 +460,6 @@ fn configured_servers(value: Value, connector_dir: &str) -> Result<Vec<Server>, 
         }) {
             return Err("invalid_credential_output");
         }
-        if options.linked_token.unwrap_or_default() {
-            if server.credential_service.is_none() {
-                return Err("linked_token_requires_credential_service");
-            }
-            let setup = server
-                .bearer
-                .as_ref()
-                .ok_or("linked_token_requires_bearer_setup")?;
-            if server.stateful_connection.is_some() {
-                return Err("linked_token_requires_stateless_connector");
-            }
-            server.linked_token = true;
-            server
-                .secret_files
-                .remove(&format!("{}_FILE", setup.token_env));
-        }
         scope_credentials(&mut server)?;
         server.registration = Some(value[name].clone());
         if let Some(tools) = &options.allow_tools {
@@ -527,11 +507,11 @@ pub fn credential_service_for_connector(
         .credential_service
 }
 
-pub async fn catalog(db: &crate::Db, sender: Option<&str>) -> Vec<Server> {
-    catalog_in(db, CONNECTOR_DIR, sender).await
+pub async fn catalog(db: &crate::Db) -> Vec<Server> {
+    catalog_in(db, CONNECTOR_DIR).await
 }
 
-async fn catalog_in(db: &crate::Db, connector_dir: &str, sender: Option<&str>) -> Vec<Server> {
+async fn catalog_in(db: &crate::Db, connector_dir: &str) -> Vec<Server> {
     let options = crate::model::mcp_options(&db.lock().expect("db lock"));
     let servers = match options.and_then(|value| configured_servers(value, connector_dir)) {
         Ok(servers) => servers,
@@ -597,22 +577,10 @@ async fn catalog_in(db: &crate::Db, connector_dir: &str, sender: Option<&str>) -
                         .remove(&format!("{}_FILE", setup.password_env));
                 }
                 server.stateful_connection = None;
-            } else if (server.password_auth.is_some()
-                || (server.remote_url.is_some() && !server.linked_token))
+            } else if (server.password_auth.is_some() || server.remote_url.is_some())
                 && server.secret_files.is_empty()
             {
                 crate::diagnostics::event(&server.name, "mcp_credential", "account_unavailable");
-                continue;
-            }
-        }
-        if server.linked_token && server.accounts.is_empty() {
-            server.slack_sender = sender.map(str::to_owned);
-            if server.personal_token(db).is_none() {
-                crate::diagnostics::event(
-                    &server.name,
-                    "mcp_credential",
-                    "linked_token_unavailable",
-                );
                 continue;
             }
         }
@@ -668,9 +636,7 @@ impl Server {
     ) -> Result<(), &'static str> {
         use crate::credential_services::Kind;
         let kind_matches = match service.kind {
-            Kind::OAuth => {
-                self.bearer.is_none() && self.password_auth.is_none() && !self.linked_token
-            }
+            Kind::OAuth => self.bearer.is_none() && self.password_auth.is_none(),
             Kind::Bearer => self.bearer.is_some(),
             Kind::Password => self.password_auth.is_some(),
             _ => false,
@@ -764,9 +730,6 @@ impl Server {
                 crate::diagnostics::event(&self.name, "mcp_credential", "account_lookup_failed");
                 std::io::Error::other("Connector account lookup failed")
             })?
-        } else if self.linked_token {
-            self.personal_token(db)
-                .map(|token| AccountSecret::Bearer { token })
         } else if self.remote_url.is_none() || self.bearer.is_none() {
             return Ok(None);
         } else {
@@ -780,17 +743,6 @@ impl Server {
                 Err(std::io::Error::other("Connector account unavailable"))
             }
         }
-    }
-
-    fn personal_token(&self, db: &crate::Db) -> Option<String> {
-        let sender = self.slack_sender.as_deref()?;
-        let (endpoint, _) = self.managed_target()?;
-        let db = db.lock().expect("db lock");
-        crate::auth::token_for_sender(&db, self.credential_service.as_deref()?, &endpoint, sender)
-            .inspect_err(|_| {
-                crate::diagnostics::event(&self.name, "mcp_credential", "credential_lookup_failed")
-            })
-            .ok()?
     }
 
     fn registration_is_current(&self, db: &crate::Db) -> bool {
@@ -1517,43 +1469,6 @@ mod tests {
         assert!(server.validate_service(&service).is_ok());
         let mut server = server;
         server.service = Some(service);
-        let (endpoint, _) = server.managed_target().unwrap();
-        let db = rusqlite::Connection::open_in_memory().unwrap();
-        crate::init(&db).unwrap();
-        db.execute_batch(
-            "INSERT INTO settings_people
-            (issuer,google_email,google_subject,slack_team,slack_username,slack_id)
-            VALUES ('https://login.example','reader@example.com','subject','T1','reader','U1')",
-        )
-        .unwrap();
-        assert!(
-            crate::auth::save_linked_bearer(
-                &db,
-                "reports",
-                "https://api.example",
-                crate::auth::LinkedIdentity {
-                    issuer: "https://login.example",
-                    subject: "subject",
-                    team: "T1",
-                    slack_id: "U1",
-                },
-                "fixture",
-            )
-            .unwrap()
-        );
-        assert_eq!(
-            crate::auth::linked_bearer(
-                &db,
-                server.account_owner(),
-                &endpoint,
-                "https://login.example",
-                "T1",
-                "U1",
-            )
-            .unwrap()
-            .as_deref(),
-            Some("fixture")
-        );
         let legacy =
             configured(json!({"reports":{"url":"https://reports.example/mcp","oauth":{}}}));
         assert!(legacy.is_err());
@@ -1679,7 +1594,7 @@ for line in sys.stdin:
             .enable_all()
             .build()
             .unwrap();
-        let catalog = || rt.block_on(catalog_in(&db, directory.to_str().unwrap(), Some("U1")));
+        let catalog = || rt.block_on(catalog_in(&db, directory.to_str().unwrap()));
         let approve = |value: Value, receipt: &str| {
             let response = crate::model::config_call(
                 &db,
@@ -1779,7 +1694,7 @@ for line in sys.stdin:
             json!({"fixture":{"kind":"bearer","endpoint":endpoint}}),
         );
         let settings = json!({"fixture":{"executable":"fixture","args":[tools_file],
-            "url":endpoint,"credential_service":"fixture","linked_token":true,"bearer":{"token_env":"FIXTURE_TOKEN"}}});
+            "url":endpoint,"credential_service":"fixture","bearer":{"token_env":"FIXTURE_TOKEN"}}});
         approve(settings, "7.0");
         crate::credential_services::seed(
             &db.lock().unwrap(),
@@ -1787,7 +1702,7 @@ for line in sys.stdin:
             json!({"fixture":{"kind":"bearer","endpoint":"https://fixture-private-mcp.example/"}}),
         );
         let unavailable = rt.block_on(
-            crate::diagnostics::TURN.scope(724, catalog_in(&db, directory.to_str().unwrap(), None)),
+            crate::diagnostics::TURN.scope(724, catalog_in(&db, directory.to_str().unwrap())),
         );
         assert!(unavailable.is_empty());
         crate::credential_services::seed(
@@ -1813,7 +1728,7 @@ for line in sys.stdin:
             )
             .unwrap();
         }
-        let servers = rt.block_on(catalog_in(&db, directory.to_str().unwrap(), None));
+        let servers = rt.block_on(catalog_in(&db, directory.to_str().unwrap()));
         let server = &servers[0];
         let tool = server.find("fixture__first").unwrap();
         let call = |args: Value| rt.block_on(server.call(&db, ("D1", "1.0"), None, tool, &args));
@@ -1891,11 +1806,9 @@ for line in sys.stdin:
             registration: None,
             stdio_url: None,
             github_oauth: false,
-            linked_token: false,
             bearer: None,
             credential_output: None,
             password_auth: None,
-            slack_sender: None,
             accounts: Vec::new(),
             tools: BTreeMap::new(),
             stateful_connection: None,

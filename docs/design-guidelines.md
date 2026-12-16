@@ -17,6 +17,21 @@ the answer.
 Implement clear instructions directly. Add settings, special cases, approval
 steps, or other requirements only when a concrete need justifies them.
 
+## Keep identity and runtime permissions with the agent
+
+The agent is the execution identity. Resolve tools, sandbox access,
+integration credentials and tool approval policy from that agent's
+configuration and grants. Apply the same rules to Slack, other chat systems
+and automation turns. Sender identity and conversation location must never
+select a credential, change a tool grant or alter the agent's permissions.
+
+Use authenticated human identity for chat ingress, steering, administrative
+actions and approval decisions. Use conversation context for history,
+delivery and approval routing. These controls govern human actions and
+message audiences. They do not confer the human's service credentials on the
+agent. Review changes to turn entry points, integrations and credential
+handling against this invariant.
+
 ## Build reusable integration components
 
 Use shared interfaces and workflows for capabilities such as connecting, authenticating, configuring, and invoking integrations. Design for new integrations to plug into existing mechanisms through configuration wherever practical. Keep any necessary provider-specific code focused on differences in the provider's protocol or behaviour.

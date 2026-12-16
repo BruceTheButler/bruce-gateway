@@ -170,7 +170,6 @@ impl Web {
             .route("/settings/settings.js", get(script))
             .route("/settings/settings.css", get(style))
             .route("/settings/icons/{name}", get(icon))
-            .route("/settings/connections/{connector}", get(connection_page))
             .route("/settings/accounts/{connector}", get(managed::page))
             .route("/settings/accounts.js", get(managed::script))
             .route(
@@ -183,13 +182,6 @@ impl Web {
                 get(managed::status)
                     .post(managed::save)
                     .delete(managed::delete),
-            )
-            .route("/settings/connection.js", get(connection_script))
-            .route(
-                "/settings/api/connections/{connector}",
-                get(connection_status)
-                    .post(connection_save)
-                    .delete(connection_delete),
             )
             .route("/settings/api/identities", get(list).post(save))
             .layer(DefaultBodyLimit::max(4096))
@@ -604,13 +596,14 @@ async fn save(
     }.await)
 }
 
+const CONNECTION_UNAVAILABLE: Failure = (
+    StatusCode::SERVICE_UNAVAILABLE,
+    "connection_setup_unavailable",
+);
+
 fn stored_config(db: &Connection) -> Option<Config> {
     let value = crate::model::web_settings(db).ok()??;
     config(serde_json::from_str(&value).ok()?).ok()?
-}
-
-pub fn configured_issuer(db: &Connection) -> Option<String> {
-    Some(format!("https://{}", stored_config(db)?.team_hostname))
 }
 
 pub fn connect_integration(db: &crate::Db, connector: Option<&str>) -> Value {
@@ -638,169 +631,6 @@ pub fn connect_integration(db: &crate::Db, connector: Option<&str>) -> Value {
     }
     crate::diagnostics::event("settings", "connect_integration", "setup_unavailable");
     json!({"error":"Connection setup is unavailable for the requested integration.","available": available})
-}
-
-async fn connection_page(
-    State(web): State<Web>,
-    Path(connector): Path<String>,
-    headers: HeaderMap,
-) -> Response {
-    if crate::auth::valid_account(&connector) {
-        return axum::response::Redirect::to(&format!("/settings/accounts/{connector}"))
-            .into_response();
-    }
-    asset(
-        web,
-        headers,
-        "text/html; charset=utf-8",
-        include_str!("settings/connection.html"),
-    )
-    .await
-}
-
-async fn connection_script(State(web): State<Web>, headers: HeaderMap) -> Response {
-    asset(
-        web,
-        headers,
-        "text/javascript; charset=utf-8",
-        include_str!("settings/connection.js"),
-    )
-    .await
-}
-
-const LINK_REQUIRED: Failure = (StatusCode::FORBIDDEN, "verified_slack_link_required");
-const CONNECTION_UNAVAILABLE: Failure = (
-    StatusCode::SERVICE_UNAVAILABLE,
-    "connection_setup_unavailable",
-);
-
-fn connection_account(
-    db: &mut Connection,
-    workspace: &str,
-    claims: &Claims,
-    connector: &str,
-) -> ResultWeb<(String, String)> {
-    if configured_issuer(db).as_deref() != Some(&claims.iss) {
-        return Err(CONNECTION_UNAVAILABLE);
-    }
-    record_login(db, claims).map_err(|_| DATABASE)?;
-    let slack_id = crate::auth::linked_slack_id(db, &claims.iss, &claims.sub, workspace)
-        .map_err(|_| DATABASE)?
-        .ok_or(LINK_REQUIRED)?;
-    let endpoint = crate::credential_services::lookup(db, &crate::agents::id(), connector)
-        .map_err(|_| DATABASE)?
-        .filter(|service| {
-            service.kind == crate::credential_services::Kind::Bearer && !service.endpoint.is_empty()
-        })
-        .ok_or(CONNECTION_UNAVAILABLE)?
-        .endpoint;
-    Ok((slack_id, endpoint))
-}
-
-async fn connection_status(
-    State(web): State<Web>,
-    Path(connector): Path<String>,
-    headers: HeaderMap,
-) -> Response {
-    reply(
-        async {
-            let (_, claims) = web.authenticate(&headers).await?;
-            let mut db = web.app.db.lock().expect("db lock");
-            let (slack_id, endpoint) =
-                connection_account(&mut db, &web.app.workspace, &claims, &connector)?;
-            let connected = crate::auth::linked_bearer(
-                &db,
-                &connector,
-                &endpoint,
-                &claims.iss,
-                &web.app.workspace,
-                &slack_id,
-            )
-            .map_err(|_| DATABASE)?
-            .is_some();
-            Ok(Json(json!({"email":claims.email,"connected":connected})).into_response())
-        }
-        .await,
-    )
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct TokenInput {
-    token: String,
-}
-
-async fn connection_save(
-    State(web): State<Web>,
-    Path(connector): Path<String>,
-    headers: HeaderMap,
-    payload: Result<Json<TokenInput>, axum::extract::rejection::JsonRejection>,
-) -> Response {
-    reply(
-        async {
-            let (config, claims) = web.authenticate(&headers).await?;
-            if headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) != Some(&config.origin) {
-                return Err((StatusCode::FORBIDDEN, "invalid_origin"));
-            }
-            let Json(input) = payload.map_err(|_| (StatusCode::BAD_REQUEST, "invalid_token"))?;
-            let token = input.token.trim();
-            if token.is_empty()
-                || token.len() > 2048
-                || !token.bytes().all(|byte| byte.is_ascii_graphic())
-            {
-                return Err((StatusCode::BAD_REQUEST, "invalid_token"));
-            }
-            let mut db = web.app.db.lock().expect("db lock");
-            let (slack_id, endpoint) =
-                connection_account(&mut db, &web.app.workspace, &claims, &connector)?;
-            let owner = crate::auth::LinkedIdentity {
-                issuer: &claims.iss,
-                subject: &claims.sub,
-                team: &web.app.workspace,
-                slack_id: &slack_id,
-            };
-            if !crate::auth::save_linked_bearer(&db, &connector, &endpoint, owner, token)
-                .map_err(|_| DATABASE)?
-            {
-                return Err(LINK_REQUIRED);
-            }
-            Ok(Json(json!({"connected":true})).into_response())
-        }
-        .await,
-    )
-}
-
-async fn connection_delete(
-    State(web): State<Web>,
-    Path(connector): Path<String>,
-    headers: HeaderMap,
-) -> Response {
-    reply(
-        async {
-            let (config, claims) = web.authenticate(&headers).await?;
-            if headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) != Some(&config.origin) {
-                return Err((StatusCode::FORBIDDEN, "invalid_origin"));
-            }
-            let mut db = web.app.db.lock().expect("db lock");
-            let (slack_id, endpoint) =
-                connection_account(&mut db, &web.app.workspace, &claims, &connector)?;
-            db.execute(
-                "DELETE FROM integration_accounts WHERE service=?1 AND endpoint=?2
-             AND account=json_array(?3,?4,?5,?6)",
-                [
-                    &connector,
-                    &endpoint,
-                    &claims.iss,
-                    &claims.sub,
-                    &web.app.workspace,
-                    &slack_id,
-                ],
-            )
-            .map_err(|_| DATABASE)?;
-            Ok(Json(json!({"connected":false})).into_response())
-        }
-        .await,
-    )
 }
 
 #[cfg(test)]
@@ -946,7 +776,7 @@ mod tests {
             );
             db.execute(
                 "INSERT INTO agent_settings VALUES (gateway_agent(),'mcp_servers', ?1)",
-                [json!({"fixture":{"url":endpoint,"linked_token":true,"credential_service":"fixture","executable":"fixture","bearer":{"token_env":"FIXTURE_TOKEN"}}}).to_string()],
+                [json!({"fixture":{"url":endpoint,"credential_service":"fixture","executable":"fixture","bearer":{"token_env":"FIXTURE_TOKEN"}}}).to_string()],
             )
             .unwrap();
         }
@@ -959,36 +789,9 @@ mod tests {
                 .get("url")
                 .is_none()
         );
-        let payload = |token: &str| {
-            Ok(Json(TokenInput {
-                token: token.into(),
-            }))
-        };
-        assert_eq!(
-            connection_save(
-                State(web.clone()),
-                Path("fixture".into()),
-                headers.clone(),
-                payload("valid-fixture-token")
-            )
-            .await
-            .status(),
-            StatusCode::FORBIDDEN
-        );
         headers.insert(
             header::ORIGIN,
             "https://settings.example.com".parse().unwrap(),
-        );
-        assert_eq!(
-            connection_save(
-                State(web.clone()),
-                Path("fixture".into()),
-                headers.clone(),
-                payload("valid-fixture-token")
-            )
-            .await
-            .status(),
-            StatusCode::FORBIDDEN
         );
         let shared_payload = || {
             Ok(Json(serde_json::from_value(json!({
@@ -1072,52 +875,6 @@ mod tests {
             StatusCode::OK
         );
         assert!(!String::from_utf8_lossy(&body).contains("fixture-shared-token"));
-        let issuer = "https://example.cloudflareaccess.com";
-        {
-            let db = web.app.db.lock().unwrap();
-            db.execute("INSERT INTO settings_people (issuer,google_email,google_subject,slack_team,slack_username,slack_id)
-                VALUES (?1,'owner@example.com','fixture-user','T1','owner','U1')", [issuer]).unwrap();
-        }
-        assert_eq!(
-            connection_save(
-                State(web.clone()),
-                Path("fixture".into()),
-                headers.clone(),
-                payload("valid-fixture-token")
-            )
-            .await
-            .status(),
-            StatusCode::OK
-        );
-        assert_eq!(
-            connection_save(
-                State(web.clone()),
-                Path("fixture".into()),
-                headers.clone(),
-                payload("replacement-fixture-token")
-            )
-            .await
-            .status(),
-            StatusCode::OK
-        );
-        {
-            let db = web.app.db.lock().unwrap();
-            let token = |team, sender| {
-                crate::auth::linked_bearer(&db, "fixture", endpoint, issuer, team, sender).unwrap()
-            };
-            assert_eq!(
-                token("T1", "U1").as_deref(),
-                Some("replacement-fixture-token")
-            );
-            assert!(token("T1", "U2").is_none());
-            assert!(token("T2", "U1").is_none());
-            db.execute(
-                "UPDATE settings_people SET google_subject='other-subject'",
-                [],
-            )
-            .unwrap();
-            assert!(token("T1", "U1").is_none());
-        }
         let tampered = assertion.rsplit_once('.').unwrap().0.to_owned() + ".AAAA";
         headers.insert("cf-access-jwt-assertion", tampered.parse().unwrap());
         assert_eq!(

@@ -19,9 +19,7 @@ async function load() {
     const heading = document.createElement('h2');
     const params = new URLSearchParams();
     if (connection.agent) params.set('agent', connection.agent);
-    const path = connection.personal
-      ? '/settings/connections/' + encodeURIComponent(connection.personal)
-      : '/settings/accounts/' + encodeURIComponent(connection.name);
+    const path = "/settings/accounts/" + encodeURIComponent(connection.name);
     const variants = data.connections.filter(item => item.name === connection.name && item.agent);
     const name = variants.length > 1 && connection.agent
       ? connection.name + ' (' + connection.agent + ')' : connection.name;
@@ -42,7 +40,7 @@ async function load() {
     } else {
       const state = document.createElement('p');
       state.className = 'hint';
-      state.textContent = connection.personal ? 'Personal connection' : 'No saved credentials';
+      state.textContent = 'No saved credentials';
       card.append(state);
     }
     document.getElementById('connections').append(card);

@@ -13,6 +13,12 @@ chat and natural-language workflows, deployment boundaries, failure diagnostics,
 and Prometheus metrics as applicable. Check the evidence for verification required
 by the guidelines. Ask for missing evidence when you cannot verify it directly.
 
+For turn entry points, integrations and credentials, verify that the agent's
+identity and grants alone determine its runtime permissions. Compare callers
+across senders, conversations and triggers. Flag sender or channel based
+credential selection or tool grants as blocking. Check that human ingress,
+administration and approval decisions remain separate from runtime permissions.
+
 Return findings in severity order. For each finding, cite the changed file and
 line, the applicable guideline, the concrete impact, and the smallest practical
 correction. Keep optional suggestions separate from blocking findings. End with
