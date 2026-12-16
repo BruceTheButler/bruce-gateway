@@ -79,6 +79,12 @@ fn method_valid(method: &str) -> bool {
 }
 
 impl Route {
+    fn subtree_prefix(&self) -> Option<&str> {
+        self.path
+            .strip_suffix("/*")
+            .map(|base| &self.path[..base.len() + 1])
+    }
+
     fn permits(&self, method: &str, path: &str) -> bool {
         (self.method == method || (self.method == "*" && method_valid(method)))
             && match self.path.strip_suffix("/{id}") {
@@ -86,15 +92,9 @@ impl Route {
                     .strip_prefix(prefix)
                     .and_then(|rest| rest.strip_prefix('/'))
                     .is_some_and(|id| !id.is_empty() && id.bytes().all(|c| c.is_ascii_digit())),
-                None if self.path.ends_with("/**") => {
-                    path.starts_with(&self.path[..self.path.len() - 2])
-                }
-                None => match self.path.strip_suffix('*') {
-                    Some(prefix) => path
-                        .strip_prefix(prefix)
-                        .is_some_and(|segment| !segment.is_empty() && !segment.contains('/')),
-                    None => self.path == path,
-                },
+                None => self
+                    .subtree_prefix()
+                    .map_or_else(|| self.path == path, |prefix| path.starts_with(prefix)),
             }
     }
 }
@@ -151,12 +151,11 @@ fn parse(value: Value) -> Result<Connections, &'static str> {
             || !crate::credential_services::valid_name(&connection.credential_service)
             || connection.routes.iter().any(|r| {
                 (r.method != "*" && !method_valid(&r.method))
-                    || (r.path != "/**"
+                    || (r.path != "/*"
                         && !path_valid(
                             r.path
                                 .strip_suffix("/{id}")
                                 .or_else(|| r.path.strip_suffix("/*"))
-                                .or_else(|| r.path.strip_suffix("/**"))
                                 .unwrap_or(&r.path),
                         ))
             })
@@ -200,7 +199,7 @@ pub fn schema(_: &[String]) -> Value {
             "origin":{"type":"string","description":"Canonical HTTP or HTTPS origin, without a trailing slash"},
             "routes":{"type":"array","items":{"type":"object","required":["method","path"],"properties":{
                 "method":{"enum":["GET","HEAD","POST","PUT","PATCH","DELETE","*"]},
-                "path":{"type":"string","description":"Exact path, /* for one nonempty segment, /** for a subtree, /** alone for every path, or /{id} for one numeric segment"}
+                "path":{"type":"string","description":"Exact path, /* for a subtree, or /{id} for one numeric segment"}
             },"additionalProperties":false}},
             "credential_service":{"type":"string","description":"Named credential service"},
             "websocket":websocket::config_schema(),
@@ -749,7 +748,7 @@ mod tests {
     fn root_subtree_matches_all_supported_routes() {
         let connections = parse(json!({"api":{
             "origin":"https://api.example", "credential_service":"api",
-            "routes":[{"method":"*","path":"/**"}]
+            "routes":[{"method":"*","path":"/*"}]
         }}))
         .unwrap();
         let route = &connections["api"].routes[0];
@@ -759,17 +758,26 @@ mod tests {
     }
 
     #[test]
-    fn wildcard_route_matches_one_segment_for_the_configured_method() {
+    fn wildcard_route_matches_nested_paths_for_the_configured_method() {
         let mut config = fixtures();
         config["shop"]["routes"][0]["path"] = json!("/products/*");
         let connections = parse(config.clone()).unwrap();
         let route = &connections["shop"].routes[0];
         assert!(route.permits("GET", "/products/item.name"));
         assert!(!route.permits("POST", "/products/item.name"));
-        for path in ["/products/", "/products/item/details", "/products-old/item"] {
+        assert!(route.permits("GET", "/products/item/details"));
+        assert!(route.permits("GET", "/products/"));
+        for path in ["/products", "/products-old/item"] {
             assert!(!route.permits("GET", path));
         }
-        for pattern in ["/products*", "/products/***", "/products/*/details"] {
+        config["shop"]["routes"][0]["path"] = json!(format!("/{}/*", "a".repeat(2047)));
+        assert!(parse(config.clone()).is_ok());
+        for pattern in [
+            "/products*",
+            "/products/**",
+            "/products/***",
+            "/products/*/details",
+        ] {
             config["shop"]["routes"][0]["path"] = json!(pattern);
             assert!(parse(config.clone()).is_err(), "{pattern}");
         }
@@ -778,7 +786,7 @@ mod tests {
     #[test]
     fn subtree_and_method_wildcards_remain_scoped() {
         let mut config = fixtures();
-        config["shop"]["routes"][0] = json!({"method":"*","path":"/api/**"});
+        config["shop"]["routes"][0] = json!({"method":"*","path":"/api/*"});
         let connections = parse(config).unwrap();
         let route = &connections["shop"].routes[0];
         for method in ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"] {

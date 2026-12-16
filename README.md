@@ -347,11 +347,11 @@ Requests take a connection name, method, relative path, optional string query
 parameters and optional JSON body. API skills can supply schemas and workflows
 through the existing global workspace skill catalogue.
 
-A route ending in `/*` matches one nonempty path segment, such as
-`/products/widget-blue` for `/products/*`. Each rule applies to its configured
-HTTP method. Use `/{id}` for a numeric segment or an exact path for a single
-endpoint. Use `/**` to allow a subtree, including its base path with the
-trailing slash. A method of `*` allows GET, HEAD, POST, PUT, PATCH, and DELETE.
+A route ending in `/*` covers everything under that path. For example,
+`/products/*` includes `/products/widget-blue/details`, and `/*` covers the
+entire configured origin. Use `/{id}` for a numeric segment or an exact
+path for a single endpoint. A method of `*` allows GET, HEAD, POST, PUT,
+PATCH, and DELETE.
 
 Configure connections with the existing `configuration` tool and Slack
 approval. The setting is stored in the current gateway worker's SQLite DB.

@@ -264,7 +264,7 @@ mod tests {
         db.execute_batch(
             r#"INSERT INTO agent_settings VALUES
               ('primary','mcp_servers','{"metrics":{"url":"https://metrics.example","credential_service":"metrics","linked_token":true,"bearer":{}}}'),
-              ('secondary','http_connections','{"old":{"authentication":{"kind":"linked_bearer"}},"keep":{"origin":"https://metrics.example","routes":[{"method":"GET","path":"/status"}],"account":"monitor","authentication":{"kind":"bearer"}}}');"#,
+              ('secondary','http_connections','{"old":{"authentication":{"kind":"linked_bearer"}},"keep":{"origin":"https://metrics.example","routes":[{"method":"GET","path":"/status/**"},{"method":"GET","path":"/old/*"}],"account":"monitor","authentication":{"kind":"bearer"}}}');"#,
         )
         .unwrap();
 
@@ -285,7 +285,10 @@ mod tests {
         assert!(crate::mcp::encode_options(mcp, &[]).is_ok());
         let http = value("secondary", "http_connections");
         assert!(http.get("old").is_none());
-        assert!(http.get("keep").is_some());
+        assert_eq!(
+            http["keep"]["routes"],
+            serde_json::json!([{"method":"GET","path":"/status/*"}])
+        );
         assert!(crate::authenticated_http::encode(http, &[]).is_ok());
     }
 

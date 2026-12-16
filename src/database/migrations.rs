@@ -15,7 +15,64 @@ pub(super) const ALL: &[super::Migration] = &[
     version_011,
     version_012,
     version_013,
+    version_014,
 ];
+
+fn version_014(db: &Connection) -> rusqlite::Result<()> {
+    // A pending approval for the old single-segment wildcard cannot authorise a subtree.
+    db.execute_batch(
+        "UPDATE config_approvals AS approval SET status='stale'
+          WHERE setting_key='http_connections' AND status='pending'
+            AND json_valid(proposed) AND EXISTS (
+                SELECT 1
+                  FROM json_each(approval.proposed) AS connection,
+                       json_each(connection.value, '$.routes') AS route
+                 WHERE substr(json_extract(route.value, '$.path'), -2) = '/*'
+            )",
+    )?;
+    const REWRITE: &str = "
+        SELECT json_group_object(connection.key, json(
+            CASE WHEN json_type(connection.value, '$.routes') = 'array'
+                THEN json_set(connection.value, '$.routes',
+                    (SELECT json_group_array(
+                        json(CASE WHEN substr(json_extract(route.value, '$.path'), -3) = '/**'
+                            THEN json_set(route.value, '$.path',
+                                substr(json_extract(route.value, '$.path'), 1,
+                                       length(json_extract(route.value, '$.path')) - 1))
+                            ELSE json(route.value)
+                        END) ORDER BY route.key)
+                     FROM json_each(connection.value, '$.routes') AS route
+                    WHERE substr(json_extract(route.value, '$.path'), -2) IS NOT '/*'))
+                ELSE json(connection.value)
+            END))
+          FROM json_each({value}) AS connection
+         WHERE json_type(connection.value, '$.routes') IS NOT 'array'
+            OR json_type(connection.value, '$.websocket') = 'object'
+            OR EXISTS (
+               SELECT 1 FROM json_each(connection.value, '$.routes') AS route
+                WHERE substr(json_extract(route.value, '$.path'), -2) IS NOT '/*'
+            )";
+    for (table, field, filter) in [
+        ("agent_settings", "value", "key='http_connections'"),
+        (
+            "config_approvals",
+            "previous",
+            "setting_key='http_connections' AND status='pending'",
+        ),
+        (
+            "config_approvals",
+            "proposed",
+            "setting_key='http_connections' AND status='pending'",
+        ),
+    ] {
+        let rewrite = REWRITE.replace("{value}", &format!("settings.{field}"));
+        db.execute_batch(&format!(
+            "UPDATE {table} AS settings SET {field}=({rewrite})
+              WHERE {filter} AND json_valid({field}) AND json_type({field})='object'"
+        ))?;
+    }
+    Ok(())
+}
 
 fn version_013(db: &Connection) -> rusqlite::Result<()> {
     db.execute_batch(
