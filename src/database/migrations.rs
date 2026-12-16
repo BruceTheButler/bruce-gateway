@@ -19,16 +19,10 @@ pub(super) const ALL: &[super::Migration] = &[
 ];
 
 fn version_014(db: &Connection) -> rusqlite::Result<()> {
-    // A pending approval for the old single-segment wildcard cannot authorise a subtree.
+    // Keep pre-upgrade approval cards from applying under the new route semantics.
     db.execute_batch(
-        "UPDATE config_approvals AS approval SET status='stale'
-          WHERE setting_key='http_connections' AND status='pending'
-            AND json_valid(proposed) AND EXISTS (
-                SELECT 1
-                  FROM json_each(approval.proposed) AS connection,
-                       json_each(connection.value, '$.routes') AS route
-                 WHERE substr(json_extract(route.value, '$.path'), -2) = '/*'
-            )",
+        "UPDATE config_approvals SET status='stale'
+          WHERE setting_key='http_connections' AND status='pending'",
     )?;
     const REWRITE: &str = "
         SELECT json_group_object(connection.key, json(
@@ -52,25 +46,11 @@ fn version_014(db: &Connection) -> rusqlite::Result<()> {
                SELECT 1 FROM json_each(connection.value, '$.routes') AS route
                 WHERE substr(json_extract(route.value, '$.path'), -2) IS NOT '/*'
             )";
-    for (table, field, filter) in [
-        ("agent_settings", "value", "key='http_connections'"),
-        (
-            "config_approvals",
-            "previous",
-            "setting_key='http_connections' AND status='pending'",
-        ),
-        (
-            "config_approvals",
-            "proposed",
-            "setting_key='http_connections' AND status='pending'",
-        ),
-    ] {
-        let rewrite = REWRITE.replace("{value}", &format!("settings.{field}"));
-        db.execute_batch(&format!(
-            "UPDATE {table} AS settings SET {field}=({rewrite})
-              WHERE {filter} AND json_valid({field}) AND json_type({field})='object'"
-        ))?;
-    }
+    let rewrite = REWRITE.replace("{value}", "settings.value");
+    db.execute_batch(&format!(
+        "UPDATE agent_settings AS settings SET value=({rewrite})
+          WHERE key='http_connections' AND json_valid(value) AND json_type(value)='object'"
+    ))?;
     Ok(())
 }
 

@@ -772,6 +772,12 @@ mod tests {
         }
         config["shop"]["routes"][0]["path"] = json!(format!("/{}/*", "a".repeat(2047)));
         assert!(parse(config.clone()).is_ok());
+        let longest_base_with_a_match = format!("/{}", "a".repeat(2046));
+        let longest_request = format!("{longest_base_with_a_match}/");
+        config["shop"]["routes"][0]["path"] = json!(format!("{longest_request}*"));
+        let connections = parse(config.clone()).unwrap();
+        assert!(path_valid(&longest_request));
+        assert!(connections["shop"].routes[0].permits("GET", &longest_request));
         for pattern in [
             "/products*",
             "/products/**",
