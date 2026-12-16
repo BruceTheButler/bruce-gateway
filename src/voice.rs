@@ -96,10 +96,21 @@ async fn read_message(reader: &mut (impl AsyncBufReadExt + Unpin)) -> io::Result
         .take(LIMIT as u64 + 1)
         .read_line(&mut message)
         .await?;
-    if len == 0 || len > LIMIT || !message.ends_with('\n') {
-        return Err(io::Error::other("invalid voice control frame"));
+    if len == 0 {
+        return Err(io::ErrorKind::UnexpectedEof.into());
+    }
+    if len > LIMIT || !message.ends_with('\n') {
+        return Err(io::ErrorKind::InvalidData.into());
     }
     Ok(serde_json::from_str(&message)?)
+}
+
+fn read_failure(error: &io::Error) -> &'static str {
+    match error.kind() {
+        io::ErrorKind::UnexpectedEof => "worker_disconnected",
+        io::ErrorKind::InvalidData => "invalid_worker_frame",
+        _ => "worker_read_failed",
+    }
 }
 
 pub async fn write_message(
@@ -172,7 +183,7 @@ pub async fn bridge(
             .await
             .map_err(|_| "worker_write_failed")?;
             let answer = tokio::select! {
-                result = read_message(&mut worker) => result.map_err(|_| "worker_read_failed")?,
+                result = read_message(&mut worker) => result.map_err(|error| read_failure(&error))?,
                 _ = control_message(&mut socket) => return Err("startup_cancelled"),
             };
             if answer["answer"].as_str().is_none_or(|s| !valid_offer(s)) {
@@ -253,11 +264,17 @@ pub async fn serve(
             (calls.clone(), db.clone(), identity.clone(), slack.clone());
         tokio::spawn(async move {
             let mut stream = BufReader::new(stream);
-            let Ok(Ok(request)) =
-                tokio::time::timeout(START_TIMEOUT, read_message(&mut stream)).await
-            else {
-                crate::diagnostics::event("voice", "worker_request", "invalid_or_timed_out");
-                return;
+            let request = match tokio::time::timeout(START_TIMEOUT, read_message(&mut stream)).await
+            {
+                Ok(Ok(request)) => request,
+                outcome => {
+                    let reason = match outcome {
+                        Ok(Err(error)) => read_failure(&error),
+                        _ => "worker_request_timeout",
+                    };
+                    crate::diagnostics::event("voice", "worker_request", reason);
+                    return;
+                }
             };
             let Some(call) = request["call"].as_u64() else {
                 crate::diagnostics::event("voice", "worker_request", "missing_call");

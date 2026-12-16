@@ -662,8 +662,7 @@ pub fn connect_integration(db: &crate::Db, connector: Option<&str>) -> Value {
 
 async fn voice_access(web: &Web, headers: &HeaderMap) -> ResultWeb<(Claims, Vec<String>)> {
     let (_, claims) = web.authenticate(headers).await?;
-    let accounts =
-        crate::agents::slack_accounts(&web.app.workspace, &web.app.user).map_err(|_| DATABASE)?;
+    let accounts = crate::agents::slack_accounts(&web.app.workspace, &web.app.user);
     let mut db = web.app.db.lock().expect("db lock");
     record_login(&mut db, &claims).map_err(|_| DATABASE)?;
     let mut agents = Vec::new();

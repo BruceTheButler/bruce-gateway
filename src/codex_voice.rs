@@ -178,6 +178,13 @@ async fn startup_failed(
     Err("voice startup failed".into())
 }
 
+fn provider_outcome(failed: bool) -> Result<()> {
+    if failed {
+        return Err("Codex realtime provider failed".into());
+    }
+    Ok(())
+}
+
 async fn run(
     db: &Db,
     name: &str,
@@ -246,6 +253,7 @@ async fn run(
     let mut stopping = None;
     let mut deadline = None;
     let mut stop_acknowledged = false;
+    let mut provider_failed = false;
     if voice::write_message(&mut reply, json!({"answer":answer}))
         .await
         .is_err()
@@ -275,7 +283,7 @@ async fn run(
                     return Err("Codex rejected realtime stop".into());
                 }
                 if active_turn.is_none() {
-                    return Ok(());
+                    return provider_outcome(provider_failed);
                 }
                 stop_acknowledged = true;
                 continue;
@@ -333,21 +341,21 @@ async fn run(
                 seen.clear();
                 dispatcher.sandbox_available = true;
                 if stop_acknowledged {
-                    return Ok(());
+                    return provider_outcome(provider_failed);
                 }
             }
             Some("thread/realtime/closed" | "thread/realtime/error") if stopping.is_none() => {
-                let failed = method == Some("thread/realtime/error");
-                if failed {
+                provider_failed = method == Some("thread/realtime/error");
+                if provider_failed {
                     crate::diagnostics::event("voice", "codex_realtime", "provider_error");
                 }
                 let _ = voice::write_message(
                     &mut reply,
-                    json!({"event":"closed","error":failed.then_some("codex_realtime_error")}),
+                    json!({"event":"closed","error":provider_failed.then_some("codex_realtime_error")}),
                 )
                 .await;
                 if active_turn.is_none() {
-                    return Ok(());
+                    return provider_outcome(provider_failed);
                 }
                 stopping = Some(stop(&mut server, &thread).await?);
                 deadline = Some(Instant::now() + Duration::from_secs(10));

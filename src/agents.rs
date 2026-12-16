@@ -3,6 +3,7 @@ use std::{
     collections::BTreeSet,
     env, fs, io,
     path::{Path, PathBuf},
+    sync::OnceLock,
 };
 use tokio::process::{Child, Command};
 
@@ -28,6 +29,8 @@ struct Slack {
     app_token_file: PathBuf,
     bot_token_file: PathBuf,
 }
+
+static STARTED_SLACK_ACCOUNTS: OnceLock<Vec<(String, String, String)>> = OnceLock::new();
 
 const DEFAULT_AGENT_ID: &str = "bruce";
 
@@ -117,6 +120,7 @@ pub fn start(
     let mut bots = BTreeSet::from([main_bot.to_owned()]);
     let executable = env::current_exe()?;
     let mut commands = Vec::new();
+    let mut accounts = Vec::new();
     for (index, agent) in config.agents.into_iter().enumerate() {
         if !valid_id(&agent.id) || !ids.insert(agent.id.clone()) {
             crate::diagnostics::event("agents", "startup", "invalid_or_duplicate_agent_id");
@@ -166,9 +170,10 @@ pub fn start(
         };
         let command =
             prepare().map_err(|e| io::Error::other(format!("agent {}: {e}", agent.id)))?;
+        accounts.push((agent.id.clone(), agent.slack.team_id, agent.slack.user_id));
         commands.push((agent.id, command));
     }
-    commands
+    let children = commands
         .into_iter()
         .map(|(id, mut command)| {
             let child = command
@@ -177,7 +182,9 @@ pub fn start(
             eprintln!("component=gateway agent={id} outcome=started");
             Ok((id, child))
         })
-        .collect()
+        .collect::<io::Result<Vec<_>>>()?;
+    let _ = STARTED_SLACK_ACCOUNTS.set(accounts);
+    Ok(children)
 }
 
 pub async fn monitor(children: &mut [(String, Child)]) -> io::Result<()> {
@@ -196,16 +203,7 @@ pub async fn monitor(children: &mut [(String, Child)]) -> io::Result<()> {
 pub fn slack_accounts(
     primary_team: &str,
     primary_user: &str,
-) -> io::Result<Vec<(String, String, String)>> {
-    let mut accounts = vec![(id(), primary_team.into(), primary_user.into())];
-    if let Some(path) = env::var_os("BRUCE_AGENTS_CONFIG") {
-        let config: Config = serde_json::from_reader(fs::File::open(path)?)?;
-        accounts.extend(
-            config
-                .agents
-                .into_iter()
-                .map(|agent| (agent.id, agent.slack.team_id, agent.slack.user_id)),
-        );
-    }
-    Ok(accounts)
+) -> impl Iterator<Item = (String, String, String)> {
+    std::iter::once((id(), primary_team.into(), primary_user.into()))
+        .chain(STARTED_SLACK_ACCOUNTS.get().into_iter().flatten().cloned())
 }
