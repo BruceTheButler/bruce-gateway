@@ -146,9 +146,12 @@ try:
             cookies = os.environ.pop('BRUCE_GIT_COOKIES', None)
             if cookies is not None:
                 cookie_file = root / 'cookies'
-                fd = os.open(cookie_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-                with os.fdopen(fd, 'w', encoding='utf-8') as stream:
-                    stream.write(cookies)
+                try:
+                    fd = os.open(cookie_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                    with os.fdopen(fd, 'w', encoding='utf-8') as stream:
+                        stream.write(cookies)
+                except OSError:
+                    sys.exit(34)
                 os.environ.update(GIT_CONFIG_COUNT='2', GIT_CONFIG_KEY_1='http.cookieFile',
                                   GIT_CONFIG_VALUE_1=str(cookie_file))
             repo = root / 'remote.git'

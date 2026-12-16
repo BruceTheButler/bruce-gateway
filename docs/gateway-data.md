@@ -40,7 +40,7 @@ the unversioned agent-scoping migration.
 | Verified browser identities and Slack identity links | Always global | These describe people and Slack workspace memberships. A link does not confer access to an agent. |
 | Existing Settings integration tokens | Managed account store | Migration 003 imports MCP bearer tokens as shared accounts for the original connector and endpoint. Linked HTTP bearer tokens retain their existing identity checks in the same store. |
 
-| Managed integration accounts | User-selected agent grants | Each account belongs to a connector name and endpoint. Agents can share it, use separate accounts, or have several eligible accounts with a per-agent default. |
+| Managed integration accounts | User-selected agent grants | Each account belongs to a named credential service. Agents can share it, use separate accounts, or have several eligible accounts with a per-agent default. |
 
 ## Persistent data outside SQLite
 
@@ -77,10 +77,10 @@ manage the account secrets on their Settings pages. Set `credential_service`
 on an MCP or authenticated HTTP connection to select the service. Each
 connection retains its own destination and tool or route policy.
 
-For a bearer, password, header or cookie service, the service endpoint
-binds the credential to the intended destination. A fixed stdio password
-connector can omit the endpoint. For an OAuth service, configure a profile
-and leave the endpoint empty for a new service. Register the Settings origin
+Credential services identify the authentication kind and accounts. The MCP
+connection, HTTP connection or Git repository registration supplies the
+destination. OAuth services also carry the authorization and token URLs
+required by their OAuth profile. Register the Settings origin
 plus `/settings/oauth/callback` with the authorization server. For example,
 in `credential_services`:
 
@@ -127,10 +127,9 @@ inline OAuth profiles and connector-to-connector OAuth aliases. If old
 protocol-specific credential names collide, the HTTP name receives a
 distinct suffix or prefix so the migration keeps the credentials separate.
 
-HTTPS Git remotes can use an OAuth credential service whose endpoint is the
-remote's HTTPS origin. Git uses the sole eligible account or the agent's default
-and refreshes its grant before starting the operation. Service account grants
-apply to both Git and any MCP connector bound to the same service.
+Migration 012 removes stored service destinations and moves credentials, grants
+and defaults into the service namespace. It aborts on conflicting account or
+default keys so existing credentials are preserved.
 
 For HTTPS Git, set `credential_service` on the repository registration. The
 registered remote supplies the destination. Git uses the agent's default
@@ -141,7 +140,13 @@ credential uses the registration's `credential_header`. Cookie credentials
 use a temporary cookie jar scoped to the remote host, with cookie paths and
 expiry preserved.
 
-Direct HTTP calls use bearer authentication for OAuth or stored bearer
-credentials, basic authentication for username/password credentials, or the
-configured header for custom header credentials. Cookie sessions retain their
-existing per-request cookie matching and renewal.
+An authenticated HTTP connection names a `credential_service` and `account`.
+The selected credential determines how the gateway authenticates the request.
+OAuth and stored tokens use Bearer, and username/password credentials use
+Basic. Custom header credentials use `credential_header` when supplied and
+default to `Authorization`. Cookie credentials use per-request cookie matching
+and can use a `session_check` to renew the session. Existing settings can still
+supply the header name and session check under their old `authentication` field.
+
+`bruce_gateway_credential_requests_total` counts managed HTTP and HTTPS Git
+request outcomes across workers. The labels are `transport` and `outcome`.

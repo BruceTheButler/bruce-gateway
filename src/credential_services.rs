@@ -34,8 +34,6 @@ impl Kind {
 #[serde(deny_unknown_fields)]
 pub struct Service {
     pub kind: Kind,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub endpoint: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub oauth: Option<Profile>,
 }
@@ -52,7 +50,6 @@ pub fn schema(_: &[String]) -> Value {
     json!({"type":"object","propertyNames":{"pattern":"^[A-Za-z0-9_-]{1,64}$"},"additionalProperties":{
         "type":"object","additionalProperties":false,"required":["kind"],"properties":{
             "kind":{"enum":["bearer","password","header","cookies","oauth"]},
-            "endpoint":{"type":"string","description":"Destination binding for existing credentials and for non-OAuth services"},
             "oauth":crate::oauth::schema()
         }
     }})
@@ -69,21 +66,6 @@ pub fn encode(value: Value, _: &[String]) -> Result<String, &'static str> {
             (Kind::OAuth, Some(profile)) => profile.validate()?,
             (Kind::OAuth, None) | (_, Some(_)) => return Err("invalid_credential_service_oauth"),
             _ => {}
-        }
-        if !service.endpoint.is_empty() {
-            let url = reqwest::Url::parse(&service.endpoint)
-                .map_err(|_| "invalid_credential_service_endpoint")?;
-            if !matches!(url.scheme(), "https" | "http")
-                || !url.has_host()
-                || !url.username().is_empty()
-                || url.password().is_some()
-                || url.query().is_some()
-                || url.fragment().is_some()
-            {
-                return Err("invalid_credential_service_endpoint");
-            }
-        } else if matches!(service.kind, Kind::Header | Kind::Cookies) {
-            return Err("credential_service_endpoint_required");
         }
     }
     Ok(value.to_string())
@@ -166,7 +148,6 @@ mod tests {
         seed(&db, &agent, services);
         let service = get(&db, &agent, "reporting").unwrap();
         assert_eq!(service.kind, Kind::OAuth);
-        assert!(service.endpoint.is_empty());
         assert!(service.oauth.is_some());
     }
 }

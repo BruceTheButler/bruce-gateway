@@ -1,6 +1,7 @@
 mod websocket;
 
 use crate::auth::AccountSecret;
+use crate::credential_services::{Kind, Service};
 use cookie_store::CookieStore;
 use reqwest::{Client, Method, Url, header::HeaderValue};
 use serde::{Deserialize, Serialize};
@@ -19,7 +20,8 @@ struct Connection {
     routes: Vec<Route>,
     account: String,
     credential_service: String,
-    authentication: Authentication,
+    credential_header: Option<String>,
+    session_check: Option<SessionCheck>,
     websocket: Option<websocket::Config>,
 }
 
@@ -28,15 +30,6 @@ struct Connection {
 struct Route {
     method: String,
     path: String,
-}
-
-#[derive(Deserialize, PartialEq)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-enum Authentication {
-    Header { name: String },
-    Bearer,
-    Basic,
-    Cookies { check: Option<SessionCheck> },
 }
 
 #[derive(Deserialize, PartialEq)]
@@ -115,6 +108,34 @@ fn origin(value: &str) -> Option<Url> {
     .then_some(url)
 }
 
+fn normalize_legacy_connections(value: &mut Value) {
+    let Some(connections) = value.as_object_mut() else {
+        return;
+    };
+    for connection in connections.values_mut().filter_map(Value::as_object_mut) {
+        let Some(mut authentication) = connection.remove("authentication") else {
+            continue;
+        };
+        match authentication.get("kind").and_then(Value::as_str) {
+            Some("header") => {
+                if let Some(name) = authentication.get_mut("name") {
+                    connection
+                        .entry("credential_header")
+                        .or_insert_with(|| name.take());
+                }
+            }
+            Some("cookies") => {
+                if let Some(check) = authentication.get_mut("check") {
+                    connection
+                        .entry("session_check")
+                        .or_insert_with(|| check.take());
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 fn parse(value: Value) -> Result<Connections, &'static str> {
     let connections: Connections =
         serde_json::from_value(value).map_err(|_| "invalid HTTP connection configuration")?;
@@ -139,35 +160,34 @@ fn parse(value: Value) -> Result<Connections, &'static str> {
         }
         if let Some(websocket) = &connection.websocket {
             websocket.validate()?;
-            if !matches!(connection.authentication, Authentication::Bearer) {
-                return Err("WebSocket authentication requires bearer");
-            }
         }
-        match &connection.authentication {
-            Authentication::Header { name } if crate::auth::request_header_name(name).is_err() => {
-                return Err("use Authorization or an X- header for header authentication");
-            }
-            Authentication::Cookies { check: Some(check) }
-                if !path_valid(&check.path)
-                    || !path_valid(&check.renew_path)
-                    || !check.pointer.starts_with('/') =>
-            {
-                return Err("invalid cookie check or renewal");
-            }
-            _ => {}
+        if connection
+            .credential_header
+            .as_deref()
+            .is_some_and(|name| crate::auth::request_header_name(name).is_err())
+        {
+            return Err("use Authorization or an X- header for a custom credential header");
+        }
+        if connection.session_check.as_ref().is_some_and(|check| {
+            !path_valid(&check.path)
+                || !path_valid(&check.renew_path)
+                || !check.pointer.starts_with('/')
+        }) {
+            return Err("invalid cookie check or renewal");
         }
     }
     Ok(connections)
 }
 
-pub fn encode(value: Value, _: &[String]) -> Result<String, &'static str> {
+pub fn encode(mut value: Value, _: &[String]) -> Result<String, &'static str> {
+    normalize_legacy_connections(&mut value);
     parse(value.clone())?;
     Ok(value.to_string())
 }
 
 pub fn schema(_: &[String]) -> Value {
     json!({"type":"object","additionalProperties":{"type":"object","additionalProperties":false,
-        "required":["origin","routes","authentication","account","credential_service"],
+        "required":["origin","routes","account","credential_service"],
         "properties":{
             "origin":{"type":"string","description":"Canonical HTTPS origin, without a trailing slash"},
             "routes":{"type":"array","items":{"type":"object","required":["method","path"],"properties":{
@@ -177,15 +197,11 @@ pub fn schema(_: &[String]) -> Value {
             "account":{"type":"string","description":"Account ID within the named credential service"},
             "credential_service":{"type":"string","description":"Named credential service"},
             "websocket":websocket::config_schema(),
-            "authentication":{"oneOf":[
-                {"type":"object","required":["kind","name"],"properties":{"kind":{"const":"header"},"name":{"type":"string"}},"additionalProperties":false},
-                {"type":"object","required":["kind"],"properties":{"kind":{"const":"cookies"},"check":{
-                    "type":"object","required":["path","pointer","equals","renew_path"],"additionalProperties":false,
-                    "properties":{"path":{"type":"string"},"pointer":{"type":"string"},"equals":{},"renew_path":{"type":"string"}}
-                }},"additionalProperties":false},
-                {"type":"object","required":["kind"],"properties":{"kind":{"const":"bearer"}},"additionalProperties":false},
-                {"type":"object","required":["kind"],"properties":{"kind":{"const":"basic"}},"additionalProperties":false}
-            ]}
+            "credential_header":{"type":"string","description":"Header name for a custom header credential"},
+            "session_check":{
+                "type":"object","required":["path","pointer","equals","renew_path"],"additionalProperties":false,
+                "properties":{"path":{"type":"string"},"pointer":{"type":"string"},"equals":{},"renew_path":{"type":"string"}}
+            }
         }
     }})
 }
@@ -195,7 +211,10 @@ fn configured_connections(db: &rusqlite::Connection) -> Result<Connections, Fail
         .map_err(|_| ("configuration", "settings_read_failed"))?;
     serde_json::from_str(&raw)
         .ok()
-        .and_then(|value| parse(value).ok())
+        .and_then(|mut value| {
+            normalize_legacy_connections(&mut value);
+            parse(value).ok()
+        })
         .ok_or(("configuration", "invalid_settings"))
 }
 
@@ -221,55 +240,45 @@ fn account_for_agent<'a>(
     let service = services.get(&connection.credential_service);
     let reason = match service {
         None => Some("credential_service_missing"),
-        Some(service)
-            if service.endpoint != connection.origin
-                && !(service.kind == crate::credential_services::Kind::OAuth
-                    && service.endpoint.is_empty()) =>
-        {
-            Some("credential_service_endpoint_mismatch")
-        }
-        Some(service)
-            if service.kind.name() != account_kind(connection)
-                && !(service.kind == crate::credential_services::Kind::OAuth
-                    && matches!(connection.authentication, Authentication::Bearer)
-                    && connection.websocket.is_none()) =>
-        {
-            Some("credential_service_kind_mismatch")
-        }
         Some(_) => None,
     };
     if let Some(reason) = reason {
         crate::diagnostics::event("authenticated_http", "credential_binding", reason);
         return Ok(None);
     }
-    let installed = crate::auth::account_secret(
-        db,
-        &connection.credential_service,
-        &service.expect("validated credential service").endpoint,
-        agent,
-        account,
-    )
-    .map_err(|_| ("credential", "credential_lookup_failed"))?
-    .is_some();
-    Ok(installed.then_some(account))
-}
-
-fn account_kind(connection: &Connection) -> &'static str {
-    match connection.authentication {
-        Authentication::Header { .. } => "header",
-        Authentication::Bearer => "bearer",
-        Authentication::Basic => "password",
-        Authentication::Cookies { .. } => "cookies",
-    }
-}
-
-pub fn valid_cookie_seed(value: &str, endpoint: &str) -> bool {
-    let Some(url) = origin(endpoint) else {
-        return false;
+    let service = service.expect("validated credential service");
+    let secret =
+        crate::auth::account_secret(db, &connection.credential_service, "", agent, account)
+            .map_err(|_| ("credential", "credential_lookup_failed"))?;
+    let Some(secret) = secret else {
+        return Ok(None);
     };
+    if !matches!(
+        (&service.kind, secret),
+        (Kind::Bearer, AccountSecret::Bearer { .. })
+            | (Kind::Password, AccountSecret::Password { .. })
+            | (Kind::Header, AccountSecret::Header { .. })
+            | (Kind::Cookies, AccountSecret::Cookies { .. })
+            | (Kind::OAuth, AccountSecret::OAuth(_))
+    ) {
+        crate::diagnostics::event(
+            "authenticated_http",
+            "credential_binding",
+            "credential_service_kind_mismatch",
+        );
+        return Ok(None);
+    }
+    Ok(Some(account))
+}
+
+pub fn valid_cookie_seed(value: &str) -> bool {
     value.len() <= 32 * 1024
-        && serde_json::from_str::<Vec<String>>(value).is_ok_and(|cookies| !cookies.is_empty())
-        && load_cookies(value, &url).is_ok()
+        && serde_json::from_str::<Vec<String>>(value).is_ok_and(|cookies| {
+            !cookies.is_empty()
+                && cookies
+                    .iter()
+                    .all(|cookie| cookie_store::RawCookie::parse(cookie).is_ok())
+        })
 }
 
 pub fn tool() -> Value {
@@ -291,7 +300,11 @@ pub async fn call(
     args: &Value,
 ) -> Value {
     let agent = crate::agents::id();
-    match execute(db, &agent, sender, origin, args).await {
+    let result = execute(db, &agent, sender, origin, args).await;
+    if args["action"] == "request" && args.get("websocket").is_none() {
+        crate::metrics::credential_request(db, "http", result.is_ok());
+    }
+    match result {
         Ok(result) => result,
         Err((stage, reason)) => {
             crate::diagnostics::event("authenticated_http", stage, reason);
@@ -340,14 +353,20 @@ async fn execute(
     let account = account_for_agent(&db.lock().expect("db lock"), connection, agent)?
         .ok_or(("authorize", "connection_unavailable"))?;
     let provider = &connection.credential_service;
-    let credential = || {
+    let selected_service = || -> Result<Service, Failure> {
         let db = db.lock().expect("db lock");
         if configured_connections(&db)?.get(&name) != Some(connection)
             || account_for_agent(&db, connection, agent)? != Some(account)
         {
             return Err(("authorize", "connection_configuration_changed"));
         }
-        crate::auth::account_secret(&db, provider, &connection.origin, agent, account)
+        crate::credential_services::lookup(&db, &crate::agents::id(), provider)
+            .map_err(|_| ("credential", "service_settings_lookup_failed"))?
+            .ok_or(("credential", "credential_service_missing"))
+    };
+    let credential = || {
+        let db = db.lock().expect("db lock");
+        crate::auth::account_secret(&db, provider, "", agent, account)
             .map_err(|_| ("credential", "credential_lookup_failed"))?
             .ok_or(("credential", "credential_unavailable"))
     };
@@ -410,34 +429,14 @@ async fn execute(
     if let Some(body) = body {
         request = request.json(&body);
     }
-    match &connection.authentication {
-        Authentication::Bearer | Authentication::Basic | Authentication::Header { .. } => {
-            let service = {
-                let db = db.lock().expect("db lock");
-                if configured_connections(&db)?.get(&name) != Some(connection)
-                    || account_for_agent(&db, connection, agent)? != Some(account)
-                {
-                    return Err(("authorize", "connection_configuration_changed"));
-                }
-                crate::credential_services::lookup(&db, &crate::agents::id(), provider)
-                    .map_err(|_| ("credential", "service_settings_lookup_failed"))?
-                    .ok_or(("credential", "credential_service_missing"))?
-            };
-            let secret = crate::auth::request_secret(db, provider, &service, agent, account)
-                .await
-                .map_err(|reason| ("credential", reason))?;
-            let name = match &connection.authentication {
-                Authentication::Header { name } => Some(name.as_str()),
-                _ => None,
-            };
-            let (name, value) = crate::auth::request_header(secret, name, None)
-                .map_err(|reason| ("credential", reason))?;
-            send(request.header(name, value), "request", None).await
-        }
-        Authentication::Cookies { check } => {
+    let service = selected_service()?;
+    match service.kind {
+        Kind::Cookies => {
             // Serialize cookie reads, renewal and persistence within this agent worker.
             let _session = SESSION.lock().await;
+            selected_service()?;
             let previous = credential()?;
+            let check = &connection.session_check;
             let AccountSecret::Cookies { value } = &previous else {
                 return Err(("credential", "invalid_cookie_store"));
             };
@@ -453,13 +452,7 @@ async fn execute(
                     return Err(("authorize", "connection_configuration_changed"));
                 }
                 if !crate::auth::replace_account_secret(
-                    &mut db,
-                    provider,
-                    &connection.origin,
-                    agent,
-                    account,
-                    &previous,
-                    &updated,
+                    &mut db, provider, "", agent, account, &previous, &updated,
                 )
                 .map_err(|_| ("credential", "cookie_store_write_failed"))?
                 {
@@ -480,6 +473,23 @@ async fn execute(
                 persist(&jar)?;
             }
             Ok(result)
+        }
+        _ => {
+            let secret = crate::auth::request_secret(db, provider, &service, agent, account)
+                .await
+                .map_err(|reason| ("credential", reason))?;
+            let header = match secret {
+                AccountSecret::Header { .. } => Some(
+                    connection
+                        .credential_header
+                        .as_deref()
+                        .unwrap_or("Authorization"),
+                ),
+                _ => None,
+            };
+            let (name, value) = crate::auth::request_header(secret, header, None)
+                .map_err(|reason| ("credential", reason))?;
+            send(request.header(name, value), "request", None).await
         }
     }
 }
@@ -650,15 +660,13 @@ mod tests {
                 "origin": "https://shop.example",
                 "routes": [{"method":"GET","path":"/products/{id}"}],
                 "account": "household",
-                "credential_service": "shop",
-                "authentication": {"kind":"cookies"}
+                "credential_service": "shop"
             },
             "catalog": {
                 "origin": "https://catalog.example",
                 "routes": [{"method":"GET","path":"/products"}],
                 "account": "reader",
-                "credential_service": "catalog",
-                "authentication": {"kind":"header","name":"Authorization"}
+                "credential_service": "catalog"
             }
         })
     }
@@ -702,18 +710,10 @@ mod tests {
         crate::credential_services::seed(
             &db,
             &crate::agents::id(),
-            json!({"shop":{"kind":"cookies","endpoint":"https://shop.example"}}),
+            json!({"shop":{"kind":"cookies"}}),
         );
-        crate::credential_services::seed(
-            &db,
-            "adrian",
-            json!({"shop":{"kind":"cookies","endpoint":"https://shop.example"}}),
-        );
-        crate::credential_services::seed(
-            &db,
-            "family",
-            json!({"shop":{"kind":"cookies","endpoint":"https://shop.example"}}),
-        );
+        crate::credential_services::seed(&db, "adrian", json!({"shop":{"kind":"cookies"}}));
+        crate::credential_services::seed(&db, "family", json!({"shop":{"kind":"cookies"}}));
         db.execute(
             "INSERT INTO agent_settings VALUES (gateway_agent(),'http_connections', ?1)",
             [fixtures().to_string()],
@@ -722,7 +722,7 @@ mod tests {
         crate::auth::save_account(
             &mut db,
             "shop",
-            "https://shop.example",
+            "",
             &crate::auth::AccountAccess {
                 account: "household".into(),
                 label: None,
@@ -772,13 +772,33 @@ mod tests {
     #[test]
     fn http_connections_require_a_managed_credential() {
         let mut config = fixtures();
-        for kind in ["linked_bearer", "github_oauth"] {
-            config["catalog"]["authentication"] = json!({"kind":kind});
-            assert!(parse(config.clone()).is_err());
-        }
-        config = fixtures();
         config["catalog"].as_object_mut().unwrap().remove("account");
         assert!(parse(config).is_err());
+    }
+
+    #[test]
+    fn legacy_connections_keep_header_names_and_session_checks() {
+        let mut config = fixtures();
+        let check = json!({
+            "path": "/session", "pointer": "/active", "equals": true, "renew_path": "/renew"
+        });
+        config["shop"]["authentication"] = json!({"kind":"cookies","check":check});
+        config["catalog"]["authentication"] = json!({"kind":"header","name":"X-Access"});
+        let encoded = encode(config, &[]).unwrap();
+        assert!(!encoded.contains("\"authentication\""));
+        let connections = parse(serde_json::from_str(&encoded).unwrap()).unwrap();
+        assert_eq!(
+            connections["catalog"].credential_header.as_deref(),
+            Some("X-Access")
+        );
+        assert_eq!(
+            connections["shop"]
+                .session_check
+                .as_ref()
+                .unwrap()
+                .renew_path,
+            "/renew"
+        );
     }
 
     #[test]
@@ -871,15 +891,11 @@ mod tests {
     async fn a_single_account_uses_credential_grants() {
         let mut db = rusqlite::Connection::open_in_memory().unwrap();
         crate::init(&db).unwrap();
-        crate::credential_services::seed(
-            &db,
-            "family",
-            json!({"catalog":{"kind":"header","endpoint":"https://different.example"}}),
-        );
+        crate::credential_services::seed(&db, "family", json!({"catalog":{"kind":"header"}}));
         crate::credential_services::seed(
             &db,
             &crate::agents::id(),
-            json!({"catalog":{"kind":"header","endpoint":"https://catalog.example"}}),
+            json!({"catalog":{"kind":"header"}}),
         );
         let mut config = fixtures();
         config["catalog"]["accounts"] = json!({"family":"reader"});
@@ -893,7 +909,7 @@ mod tests {
         crate::auth::save_account(
             &mut db,
             "catalog",
-            &catalog.origin,
+            "",
             &crate::auth::AccountAccess {
                 account: "reader".into(),
                 label: None,
@@ -914,7 +930,7 @@ mod tests {
         crate::credential_services::seed(
             &db,
             &crate::agents::id(),
-            json!({"catalog":{"kind":"header","endpoint":"https://fixture-private-mismatch.example"}}),
+            json!({"catalog":{"kind":"bearer"}}),
         );
         crate::diagnostics::TURN
             .scope(723, async {
@@ -930,21 +946,12 @@ mod tests {
         crate::credential_services::seed(
             &db,
             &crate::agents::id(),
-            json!({"catalog":{"kind":"bearer","endpoint":"https://catalog.example"}}),
+            json!({"catalog":{"kind":"bearer"}}),
         );
-        crate::credential_services::seed(
-            &db,
-            "adrian",
-            json!({"catalog":{"kind":"bearer","endpoint":"https://catalog.example"}}),
-        );
-        crate::credential_services::seed(
-            &db,
-            "family",
-            json!({"catalog":{"kind":"bearer","endpoint":"https://catalog.example"}}),
-        );
+        crate::credential_services::seed(&db, "adrian", json!({"catalog":{"kind":"bearer"}}));
+        crate::credential_services::seed(&db, "family", json!({"catalog":{"kind":"bearer"}}));
         let mut config = fixtures();
         let catalog = &mut config["catalog"];
-        catalog["authentication"] = json!({"kind":"bearer"});
         catalog["websocket"] = json!({"path":"/socket","auth":{
             "challenge":{"type":"challenge"},"message":{"type":"authenticate"},
             "token_field":"token","accept":{"type":"accepted"}
@@ -958,7 +965,7 @@ mod tests {
         crate::auth::save_account(
             &mut db,
             "catalog",
-            "https://catalog.example",
+            "",
             &crate::auth::AccountAccess {
                 account: "reader".into(),
                 label: None,
@@ -977,10 +984,13 @@ mod tests {
             execute(&db, "adrian", Some("U1"), ("C1", "1"), &request).await,
             Err(("authorize", "connection_unavailable"))
         );
-        db.lock().unwrap().execute(
-            "INSERT INTO integration_account_grants VALUES ('catalog','https://catalog.example','reader','adrian')",
-            [],
-        ).unwrap();
+        db.lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO integration_account_grants VALUES ('catalog','','reader','adrian')",
+                [],
+            )
+            .unwrap();
         assert_eq!(
             execute(&db, "adrian", Some("U1"), ("C1", "1"), &request).await,
             Err(("arguments", "invalid_websocket_lease"))
@@ -1000,6 +1010,6 @@ mod tests {
         assert!(route.permits("GET", "/products/42"));
         assert!(!route.permits("POST", "/products/42"));
         assert!(!route.permits("GET", "/products/42/checkout"));
-        assert!(schema(&[])["additionalProperties"]["properties"]["authentication"]["oneOf"][1]["properties"]["check"].is_object());
+        assert!(schema(&[])["additionalProperties"]["properties"]["session_check"].is_object());
     }
 }

@@ -1,4 +1,12 @@
-use crate::credential_services::{KEY, Kind, Service};
+use crate::credential_services::{KEY, Kind};
+
+#[derive(Clone, serde::Serialize, PartialEq, Eq)]
+struct Service {
+    kind: Kind,
+    endpoint: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    oauth: Option<crate::oauth::Profile>,
+}
 use rusqlite::{Connection, params};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};

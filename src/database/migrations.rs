@@ -13,7 +13,27 @@ pub(super) const ALL: &[super::Migration] = &[
     version_009,
     version_010,
     version_011,
+    version_012,
 ];
+
+fn version_012(db: &Connection) -> rusqlite::Result<()> {
+    // Keep the historical key column while moving accounts into the service namespace.
+    // A key collision aborts the migration rather than merging different credentials.
+    db.execute_batch(
+        "PRAGMA defer_foreign_keys=ON;
+         CREATE TABLE credential_request_metrics (
+            transport TEXT NOT NULL, outcome TEXT NOT NULL, count INTEGER NOT NULL,
+            PRIMARY KEY(transport,outcome)
+         );
+         UPDATE integration_accounts SET endpoint='' WHERE endpoint<>'';
+         UPDATE integration_account_grants SET endpoint='' WHERE endpoint<>'';
+         UPDATE integration_account_defaults SET endpoint='' WHERE endpoint<>'';
+         UPDATE agent_settings AS settings
+            SET value=(SELECT json_group_object(key, json_remove(value, '$.endpoint'))
+                         FROM json_each(settings.value))
+          WHERE key='credential_services' AND json_valid(value);",
+    )
+}
 
 fn version_011(db: &Connection) -> rusqlite::Result<()> {
     db.execute_batch("ALTER TABLE outbox ADD COLUMN slack_upload_params TEXT")

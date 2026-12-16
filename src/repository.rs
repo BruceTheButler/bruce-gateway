@@ -336,6 +336,10 @@ async fn execute(mut cmd: Command, action: &'static str, input: Vec<u8>) -> Resu
             "push_failed",
             "Git could not confirm the push. Check the remote before retrying.",
         ),
+        Some(34) => (
+            "cookie_file_creation_failed",
+            "The Git worker could not prepare its credential file.",
+        ),
         Some(31) => (
             "timeout",
             "Git timed out. Check the remote before retrying a push.",
@@ -367,7 +371,6 @@ fn https_origin(remote: &str) -> Option<String> {
 async fn git_credential(
     db: &crate::Db,
     name: &str,
-    origin: &str,
 ) -> std::result::Result<crate::auth::AccountSecret, &'static str> {
     let agent = crate::agents::id();
     let (service, account) = {
@@ -375,14 +378,9 @@ async fn git_credential(
         let service = crate::credential_services::lookup(&conn, &agent, name)
             .map_err(|_| "credential_service_lookup_failed")?
             .ok_or("git_credential_service_unavailable")?;
-        if !service.endpoint.is_empty() && service.endpoint.trim_end_matches('/') != origin {
-            return Err("git_credential_endpoint_mismatch");
-        }
         let accounts = match &service.oauth {
-            Some(profile) => {
-                crate::oauth::eligible_accounts(&conn, name, &service.endpoint, &agent, profile)
-            }
-            None => crate::auth::eligible_accounts(&conn, name, &service.endpoint, &agent),
+            Some(profile) => crate::oauth::eligible_accounts(&conn, name, "", &agent, profile),
+            None => crate::auth::eligible_accounts(&conn, name, "", &agent),
         }
         .map_err(|_| "git_account_lookup_failed")?;
         let account = accounts
@@ -392,7 +390,11 @@ async fn git_credential(
                 [account] => Some(account),
                 _ => None,
             })
-            .ok_or("git_oauth_account_selection_required")?
+            .ok_or(if accounts.is_empty() {
+                "git_credential_account_unavailable"
+            } else {
+                "git_credential_default_required"
+            })?
             .0
             .clone();
         (service, account)
@@ -449,44 +451,51 @@ async fn remote(
         commit,
         base,
     ]);
-    if let Some(service) = &repo.registration.credential_service {
-        let origin =
-            https_origin(&repo.registration.remote).ok_or("git_credentials_require_https")?;
-        let credential = git_credential(db, service, &origin).await;
-        let prepare = || -> std::result::Result<(), &'static str> {
-            match credential? {
-                crate::auth::AccountSecret::Cookies { value }
-                    if repo.registration.credential_header.is_none()
-                        && repo.registration.token_username.is_none() =>
-                {
-                    cmd.env("BRUCE_GIT_COOKIES", git_cookie_file(&value, &origin)?)
-                        .env("GIT_CONFIG_COUNT", "1")
-                        .env("GIT_CONFIG_KEY_0", "http.followRedirects")
-                        .env("GIT_CONFIG_VALUE_0", "false");
+    let result = async {
+        if let Some(service) = &repo.registration.credential_service {
+            let prepared: std::result::Result<(), &'static str> = async {
+                let origin = https_origin(&repo.registration.remote)
+                    .ok_or("git_credentials_require_https")?;
+                match git_credential(db, service).await? {
+                    crate::auth::AccountSecret::Cookies { value }
+                        if repo.registration.credential_header.is_none()
+                            && repo.registration.token_username.is_none() =>
+                    {
+                        cmd.env("BRUCE_GIT_COOKIES", git_cookie_file(&value, &origin)?)
+                            .env("GIT_CONFIG_COUNT", "1")
+                            .env("GIT_CONFIG_KEY_0", "http.followRedirects")
+                            .env("GIT_CONFIG_VALUE_0", "false");
+                    }
+                    secret => {
+                        let (name, value) = crate::auth::request_header(
+                            secret,
+                            repo.registration.credential_header.as_deref(),
+                            repo.registration.token_username.as_deref(),
+                        )?;
+                        let value = value
+                            .to_str()
+                            .map_err(|_| "invalid_git_credential_header")?;
+                        cmd.env("GIT_CONFIG_COUNT", "3")
+                            .env("GIT_CONFIG_KEY_0", format!("http.{origin}/.extraHeader"))
+                            .env("GIT_CONFIG_VALUE_0", "")
+                            .env("GIT_CONFIG_KEY_1", format!("http.{origin}/.extraHeader"))
+                            .env("GIT_CONFIG_VALUE_1", format!("{name}: {value}"))
+                            .env("GIT_CONFIG_KEY_2", "http.followRedirects")
+                            .env("GIT_CONFIG_VALUE_2", "false");
+                    }
                 }
-                secret => {
-                    let (name, value) = crate::auth::request_header(
-                        secret,
-                        repo.registration.credential_header.as_deref(),
-                        repo.registration.token_username.as_deref(),
-                    )?;
-                    let value = value
-                        .to_str()
-                        .map_err(|_| "invalid_git_credential_header")?;
-                    cmd.env("GIT_CONFIG_COUNT", "3")
-                        .env("GIT_CONFIG_KEY_0", format!("http.{origin}/.extraHeader"))
-                        .env("GIT_CONFIG_VALUE_0", "")
-                        .env("GIT_CONFIG_KEY_1", format!("http.{origin}/.extraHeader"))
-                        .env("GIT_CONFIG_VALUE_1", format!("{name}: {value}"))
-                        .env("GIT_CONFIG_KEY_2", "http.followRedirects")
-                        .env("GIT_CONFIG_VALUE_2", "false");
-                }
+                Ok(())
             }
-            Ok(())
-        };
-        prepare().inspect_err(|reason| crate::diagnostics::event("git", action, reason))?;
+            .await;
+            prepared.inspect_err(|reason| crate::diagnostics::event("git", action, reason))?;
+        }
+        execute(cmd, action, input).await
     }
-    execute(cmd, action, input).await
+    .await;
+    if repo.registration.credential_service.is_some() {
+        crate::metrics::credential_request(db, "https_git", result.is_ok());
+    }
+    result
 }
 
 pub async fn read(db: &crate::Db, action: &'static str, repo: &Repo) -> Result<String> {
@@ -537,6 +546,49 @@ pub fn tool() -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn rejected_git_credential_binding_is_reported_on_the_primary_scrape() {
+        let uri = "file:git-credential-metrics?mode=memory&cache=shared";
+        let worker = rusqlite::Connection::open(uri).unwrap();
+        crate::init(&worker).unwrap();
+        let db = crate::Db::new(std::sync::Mutex::new(worker));
+        let repo = Repo {
+            name: "fixture".into(),
+            registration: serde_json::from_value(json!({
+                "remote":"git://example.test/fixture.git",
+                "branch":"main",
+                "credential_service":"fixture"
+            }))
+            .unwrap(),
+        };
+        crate::diagnostics::TURN
+            .scope(726, async {
+                let error = remote(&db, "head", &repo, vec![], "", "")
+                    .await
+                    .unwrap_err();
+                assert_eq!(error.to_string(), "git_credentials_require_https");
+                let mut command = Command::new("sh");
+                command.args(["-c", "exit 34"]);
+                let error = execute(command, "head", vec![]).await.unwrap_err();
+                assert_eq!(
+                    error.to_string(),
+                    "The Git worker could not prepare its credential file."
+                );
+            })
+            .await;
+        let primary = crate::Db::new(std::sync::Mutex::new(
+            rusqlite::Connection::open(uri).unwrap(),
+        ));
+        let response = crate::metrics::scrape(axum::extract::State(primary)).await;
+        let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let metrics = std::str::from_utf8(&body).unwrap();
+        assert!(metrics.contains(
+            r#"bruce_gateway_credential_requests_total{outcome="failure",transport="https_git"} 1"#
+        ));
+    }
 
     #[test]
     fn managed_git_credentials_use_the_exact_https_origin() {

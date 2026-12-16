@@ -84,6 +84,9 @@ with tempfile.TemporaryDirectory() as tmp:
                 assert f'bruce_gateway_codex_subagent_runs_total{{outcome="{outcome}"}} 0' in metrics
             for outcome in ("enqueued", "failure"):
                 assert f'bruce_gateway_automation_dispatch_total{{outcome="{outcome}"}} 0' in metrics
+            for transport in ("http", "https_git"):
+                for outcome in ("success", "failure"):
+                    assert f'bruce_gateway_credential_requests_total{{outcome="{outcome}",transport="{transport}"}} 0' in metrics
             assert 'bruce_gateway_turns{state="queued"} 0' in metrics
             state = "unknown" if restart else "sending"
             assert f'bruce_gateway_outbox_messages{{state="{state}"}} 1' in metrics

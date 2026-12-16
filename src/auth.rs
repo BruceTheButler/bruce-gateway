@@ -29,21 +29,14 @@ pub async fn request_secret(
 ) -> Result<AccountSecret, &'static str> {
     if let Some(profile) = &service.oauth {
         let client = crate::oauth::client().map_err(|_| "oauth_client_setup_failed")?;
-        return crate::oauth::access_token(
-            db,
-            &client,
-            service_name,
-            &service.endpoint,
-            profile,
-            account,
-        )
-        .await
-        .map(|token| AccountSecret::Bearer { token });
+        return crate::oauth::access_token(db, &client, service_name, "", profile, account)
+            .await
+            .map(|token| AccountSecret::Bearer { token });
     }
     account_secret(
         &db.lock().expect("db lock"),
         service_name,
-        &service.endpoint,
+        "",
         agent,
         account,
     )

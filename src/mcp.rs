@@ -611,24 +611,13 @@ impl Server {
         if !kind_matches {
             return Err("credential_service_kind_mismatch");
         }
-        let endpoint_matches = if service.kind == Kind::OAuth {
-            self.remote_url
-                .as_ref()
-                .is_some_and(|url| url.scheme() == "https")
-        } else {
-            let endpoint = self
+        if service.kind == Kind::OAuth
+            && !self
                 .remote_url
                 .as_ref()
-                .map(reqwest::Url::as_str)
-                .or(self.stdio_url.as_deref())
-                .unwrap_or_default();
-            service.endpoint == endpoint
-                || reqwest::Url::parse(&service.endpoint)
-                    .ok()
-                    .is_some_and(|url| url.as_str() == endpoint)
-        };
-        if !endpoint_matches {
-            return Err("credential_service_endpoint_mismatch");
+                .is_some_and(|url| url.scheme() == "https")
+        {
+            return Err("oauth_requires_https_mcp");
         }
         Ok(())
     }
@@ -636,7 +625,7 @@ impl Server {
     fn managed_target(&self) -> Option<(String, &'static str)> {
         self.service
             .as_ref()
-            .map(|service| (service.endpoint.clone(), service.kind.name()))
+            .map(|service| (String::new(), service.kind.name()))
     }
 
     fn credential_output(&self, tool: &Tool) -> Option<&CredentialOutput> {
@@ -1420,9 +1409,7 @@ mod tests {
             assert_eq!(server.managed_target(), Some(("".into(), "oauth")));
         }
         let server = configured(json!({"reports":{"url":"https://api.example","bearer":{},"credential_service":"reports"}})).unwrap().remove(0);
-        let service =
-            serde_json::from_value(json!({"kind":"bearer","endpoint":"https://api.example"}))
-                .unwrap();
+        let service = serde_json::from_value(json!({"kind":"bearer"})).unwrap();
         assert!(server.validate_service(&service).is_ok());
         let mut server = server;
         server.service = Some(service);
@@ -1464,7 +1451,7 @@ mod tests {
     }
 
     #[test]
-    fn stdio_url_env_uses_the_managed_credential_endpoint() {
+    fn stdio_url_env_uses_the_connection_url() {
         let mut registration = json!({
             "fixture": {
                 "executable": "fixture",
@@ -1648,7 +1635,7 @@ for line in sys.stdin:
         crate::credential_services::seed(
             &db.lock().unwrap(),
             &crate::agents::id(),
-            json!({"fixture":{"kind":"bearer","endpoint":endpoint}}),
+            json!({"fixture":{"kind":"bearer"}}),
         );
         let settings = json!({"fixture":{"executable":"fixture","args":[tools_file],
             "url":endpoint,"credential_service":"fixture","bearer":{"token_env":"FIXTURE_TOKEN"}}});
@@ -1656,7 +1643,7 @@ for line in sys.stdin:
         crate::credential_services::seed(
             &db.lock().unwrap(),
             &crate::agents::id(),
-            json!({"fixture":{"kind":"bearer","endpoint":"https://fixture-private-mcp.example/"}}),
+            json!({"fixture":{"kind":"password"}}),
         );
         let unavailable = rt.block_on(
             crate::diagnostics::TURN.scope(724, catalog_in(&db, directory.to_str().unwrap())),
@@ -1665,13 +1652,13 @@ for line in sys.stdin:
         crate::credential_services::seed(
             &db.lock().unwrap(),
             &crate::agents::id(),
-            json!({"fixture":{"kind":"bearer","endpoint":endpoint}}),
+            json!({"fixture":{"kind":"bearer"}}),
         );
         for name in ["home", "work"] {
             crate::auth::save_account(
                 &mut db.lock().unwrap(),
                 "fixture",
-                endpoint,
+                "",
                 &crate::auth::AccountAccess {
                     account: name.into(),
                     label: None,
@@ -1733,12 +1720,12 @@ for line in sys.stdin:
         let id = result["account"].as_str().unwrap();
         let agent = crate::agents::id();
         let db = db.lock().unwrap();
-        let stored = crate::auth::account_secret(&db, "fixture", endpoint, &agent, id).unwrap();
+        let stored = crate::auth::account_secret(&db, "fixture", "", &agent, id).unwrap();
         assert!(
             matches!(stored, Some(crate::auth::AccountSecret::Bearer{token}) if token == "fixture-issued-token")
         );
         assert!(
-            crate::auth::account_secret(&db, "fixture", endpoint, "other", id)
+            crate::auth::account_secret(&db, "fixture", "", "other", id)
                 .unwrap()
                 .is_none()
         );

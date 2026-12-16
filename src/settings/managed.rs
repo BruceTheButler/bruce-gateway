@@ -52,10 +52,10 @@ pub(super) async fn index(State(web): State<Web>, headers: HeaderMap) -> Respons
                 let mut seen = std::collections::BTreeSet::new();
                 let agents = crate::agents::configured_ids().map_err(|_| CONNECTION_UNAVAILABLE)?;
                 for agent in agents {
-                    for (name, service) in crate::credential_services::runtime_services(&db, &agent)
+                    for (name, _) in crate::credential_services::runtime_services(&db, &agent)
                         .map_err(|_| DATABASE)?
                     {
-                        let endpoint = service.endpoint;
+                        let endpoint = String::new();
                         if seen.insert((name.clone(), endpoint.clone())) {
                             let accounts = crate::auth::account_access(&db, &name, &endpoint)
                                 .map_err(|_| DATABASE)?;
@@ -98,7 +98,7 @@ pub(super) fn connection(
     let service = crate::credential_services::lookup(db, agent, name)
         .map_err(|_| DATABASE)?
         .ok_or(CONNECTION_UNAVAILABLE)?;
-    Ok((service.endpoint, service.kind.name()))
+    Ok((String::new(), service.kind.name()))
 }
 
 fn target(db: &Connection, connector: &str, context: Context) -> ResultWeb<(String, &'static str)> {
@@ -222,7 +222,7 @@ pub(super) async fn save(
                         && reqwest::header::HeaderValue::from_str(value.trim()).is_ok()
                 }
                 (Some(AccountSecret::Cookies { value }), "cookies") => {
-                    crate::authenticated_http::valid_cookie_seed(value, &endpoint)
+                    crate::authenticated_http::valid_cookie_seed(value)
                 }
                 (None, _) => true,
                 _ => false,

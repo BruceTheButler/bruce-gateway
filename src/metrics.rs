@@ -215,6 +215,47 @@ fn automation_metrics(db: &Connection, registry: &Registry) -> rusqlite::Result<
     Ok(())
 }
 
+pub(crate) fn credential_request(db: &Db, transport: &str, succeeded: bool) {
+    let outcome = if succeeded { "success" } else { "failure" };
+    if db
+        .lock()
+        .expect("db lock")
+        .execute(
+            "INSERT INTO credential_request_metrics VALUES (?1,?2,1)
+         ON CONFLICT(transport,outcome) DO UPDATE SET count=count+1",
+            [transport, outcome],
+        )
+        .is_err()
+    {
+        diagnostics::event("metrics", "record_credential_request", "sqlite_error");
+    }
+}
+
+fn credential_request_metrics(db: &Connection, registry: &Registry) -> rusqlite::Result<()> {
+    let counter = prometheus::IntCounterVec::new(
+        Opts::new(
+            "bruce_gateway_credential_requests_total",
+            "Managed credential request outcomes across gateway workers.",
+        ),
+        &["transport", "outcome"],
+    )
+    .unwrap();
+    for transport in ["http", "https_git"] {
+        for outcome in ["success", "failure"] {
+            let count = db.query_row(
+                "SELECT COALESCE((SELECT count FROM credential_request_metrics WHERE transport=?1 AND outcome=?2),0)",
+                [transport, outcome],
+                |row| row.get::<_, i64>(0),
+            )?;
+            counter
+                .with_label_values(&[transport, outcome])
+                .inc_by(count as u64);
+        }
+    }
+    registry.register(Box::new(counter)).unwrap();
+    Ok(())
+}
+
 pub(crate) fn credential_service_read_failed(db: &Connection, reason: &str) {
     if let Err(error) = db.execute(
         "INSERT INTO credential_service_read_metrics VALUES (?1,1)
@@ -262,6 +303,7 @@ pub(crate) async fn scrape(State(db): State<Db>) -> Response {
         let db = db.lock().expect("db lock");
         let registry = queue_metrics(&db)?;
         subagent_metrics(&db, &registry)?;
+        credential_request_metrics(&db, &registry)?;
         automation_metrics(&db, &registry)?;
         if let Err(error) = credential_service_read_metrics(&db, &registry) {
             diagnostics::detail(

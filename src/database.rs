@@ -104,7 +104,7 @@ mod tests {
         migrate(&db).unwrap();
         migrate(&db).unwrap();
 
-        let endpoint = "https://example.test";
+        let endpoint = "";
         let accounts = crate::auth::eligible_accounts(&db, "fixture", endpoint, "primary").unwrap();
         assert_eq!(accounts.len(), 1);
         assert!(matches!(
@@ -197,38 +197,29 @@ mod tests {
         let services = crate::credential_services::for_agent(&db, "primary").unwrap();
         assert_eq!(services["reports"].kind.name(), "oauth");
         assert!(!services.contains_key("archive"));
-        assert_eq!(services["shop"].endpoint, "https://shop.example");
-        assert_eq!(
-            services["internal"].endpoint,
-            "https://internal.example/mcp"
-        );
+        assert!(services.contains_key("shop"));
+        assert!(services.contains_key("internal"));
         let mcp = crate::model::mcp_options_for_agent(&db, "primary").unwrap();
         assert_eq!(mcp["archive"]["credential_service"], "reports");
-        let device_mcp =
-            crate::auth::account_access(&db, "github-device", "https://github.com/").unwrap();
+        let device_mcp = crate::auth::account_access(&db, "github-device", "").unwrap();
         assert_eq!(device_mcp.len(), 1);
         assert_eq!(device_mcp[0].label.as_deref(), Some("Device MCP"));
         assert_eq!(device_mcp[0].agents, ["primary"]);
         assert_eq!(device_mcp[0].defaults, ["primary"]);
         assert_eq!(mcp["github-device"]["credential_service"], "github-device");
         let imported = mcp["github"]["credential_service"].as_str().unwrap();
-        assert_eq!(services[imported].endpoint, "https://other.example/mcp");
+        assert!(services.contains_key(imported));
         assert!(!services.contains_key("github"));
-        assert!(
-            crate::credential_services::encode(json!(services), &[])
-                .unwrap()
-                .len()
-                > 4_000
-        );
+        let encoded_services = crate::credential_services::encode(json!(services), &[]).unwrap();
+        assert!(!encoded_services.contains("\"endpoint\""));
+        assert!(services.contains_key("extra-69"));
         assert_eq!(
-            crate::auth::account_access(&db, imported, "https://other.example/mcp").unwrap()[0]
-                .account,
+            crate::auth::account_access(&db, imported, "").unwrap()[0].account,
             "other-account"
         );
         if existing_device {
             assert_eq!(
-                crate::auth::account_access(&db, "github", "https://github.com/").unwrap()[0]
-                    .account,
+                crate::auth::account_access(&db, "github", "").unwrap()[0].account,
                 current_agent
             );
         }
@@ -245,18 +236,18 @@ mod tests {
         assert_eq!(http["shop"]["credential_service"], "shop");
         let migrated_name = http[&long_name]["credential_service"].as_str().unwrap();
         assert!(crate::credential_services::valid_name(migrated_name));
-        assert_eq!(services[migrated_name].endpoint, "https://shop.example");
+        assert!(services.contains_key(migrated_name));
         assert_eq!(mcp["disabled"]["enabled"], false);
         assert!(mcp["disabled"].get("credential_service").is_none());
-        let accounts = crate::auth::account_access(&db, "shop", "https://shop.example").unwrap();
+        let accounts = crate::auth::account_access(&db, "shop", "").unwrap();
         assert_eq!(accounts[0].label.as_deref(), Some("Shop"));
         assert_eq!(accounts[0].defaults, ["primary"]);
         assert!(matches!(
-            crate::auth::account_secret(&db, "shop", "https://shop.example", "primary", "fixture").unwrap(),
+            crate::auth::account_secret(&db, "shop", "", "primary", "fixture").unwrap(),
             Some(crate::auth::AccountSecret::Bearer { token }) if token == "fixture-token"
         ));
         assert!(
-            crate::auth::account_secret(&db, "shop", "https://shop.example", "other", "fixture")
+            crate::auth::account_secret(&db, "shop", "", "other", "fixture")
                 .unwrap()
                 .is_none()
         );

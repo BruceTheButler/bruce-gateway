@@ -813,7 +813,7 @@ mod tests {
             crate::credential_services::seed(
                 &db,
                 &crate::agents::id(),
-                json!({"fixture":{"kind":"bearer","endpoint":endpoint}}),
+                json!({"fixture":{"kind":"bearer"}}),
             );
             db.execute(
                 "INSERT INTO agent_settings VALUES (gateway_agent(),'mcp_servers', ?1)",

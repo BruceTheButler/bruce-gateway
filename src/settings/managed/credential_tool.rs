@@ -7,7 +7,7 @@ pub fn spec() -> Value {
         "inputSchema":{"type":"object","additionalProperties":false,"required":["action"],"properties":{
             "action":{"type":"string","enum":["list","update","delete"]},
             "connector":{"type":"string"},
-            "agent":{"type":"string","description":"Agent whose connection configuration selects the endpoint"},
+            "agent":{"type":"string","description":"Agent whose configuration supplies the credential service"},
             "account":{"type":"string","description":"Stable account ID from list"},
             "label":{"type":"string"},
             "all_agents":{"type":"boolean"},
@@ -75,7 +75,7 @@ pub async fn call(
             admin(&db, sender)?;
             if input.action == "list" {
                 let mut connections = Vec::new();
-                for (name, service) in crate::credential_services::runtime_services(&db, &agent)
+                for (name, _) in crate::credential_services::runtime_services(&db, &agent)
                     .map_err(|_| DATABASE)?
                 {
                     if input
@@ -85,8 +85,8 @@ pub async fn call(
                     {
                         continue;
                     }
-                    let accounts = crate::auth::account_access(&db, &name, &service.endpoint)
-                        .map_err(|_| DATABASE)?;
+                    let accounts =
+                        crate::auth::account_access(&db, &name, "").map_err(|_| DATABASE)?;
                     connections.push(json!({"connector":name,"accounts":accounts}));
                 }
                 return Ok(json!({"agent":agent,"agents":agents,"connections":connections}));

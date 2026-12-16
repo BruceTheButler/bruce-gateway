@@ -246,5 +246,5 @@ fn oauth_connection(
 ) -> ResultWeb<Option<(String, crate::oauth::Profile)>> {
     Ok(crate::credential_services::lookup(db, agent, name)
         .map_err(|_| DATABASE)?
-        .and_then(|service| service.oauth.map(|profile| (service.endpoint, profile))))
+        .and_then(|service| service.oauth.map(|profile| (String::new(), profile))))
 }
