@@ -228,9 +228,10 @@ pub async fn bridge(
                             }
                         },
                         event = read_message(&mut worker) => {
-                            let message = event.unwrap_or_else(|_| {
-                                crate::diagnostics::event("voice", "control", "worker_read_failed");
-                                json!({"event":"closed","error":"worker_read_failed"})
+                            let message = event.unwrap_or_else(|error| {
+                                let reason = read_failure(&error);
+                                crate::diagnostics::event("voice", "control", reason);
+                                json!({"event":"closed","error":reason})
                             });
                             drop(worker);
                             reply(&mut socket, message).await;

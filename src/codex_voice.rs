@@ -344,10 +344,13 @@ async fn run(
                     return provider_outcome(provider_failed);
                 }
             }
-            Some("thread/realtime/closed" | "thread/realtime/error") if stopping.is_none() => {
-                provider_failed = method == Some("thread/realtime/error");
-                if provider_failed {
+            Some("thread/realtime/closed" | "thread/realtime/error") => {
+                if method == Some("thread/realtime/error") {
+                    provider_failed = true;
                     crate::diagnostics::event("voice", "codex_realtime", "provider_error");
+                }
+                if stopping.is_some() {
+                    continue;
                 }
                 let _ = voice::write_message(
                     &mut reply,
