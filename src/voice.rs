@@ -90,19 +90,21 @@ fn valid_offer(offer: &str) -> bool {
     offer.starts_with("v=0") && offer.len() <= LIMIT / 2
 }
 
-async fn read_message(reader: &mut (impl AsyncBufReadExt + Unpin)) -> io::Result<Value> {
-    let mut message = String::new();
-    let len = reader
-        .take(LIMIT as u64 + 1)
-        .read_line(&mut message)
+async fn read_message(
+    reader: &mut (impl AsyncBufReadExt + Unpin),
+    message: &mut Vec<u8>,
+) -> io::Result<Value> {
+    reader
+        .take((LIMIT + 1 - message.len()) as u64)
+        .read_until(b'\n', message)
         .await?;
-    if len == 0 {
+    if message.is_empty() {
         return Err(io::ErrorKind::UnexpectedEof.into());
     }
-    if len > LIMIT || !message.ends_with('\n') {
+    if message.len() > LIMIT || !message.ends_with(b"\n") {
         return Err(io::ErrorKind::InvalidData.into());
     }
-    Ok(serde_json::from_str(&message)?)
+    serde_json::from_slice(message).map_err(|_| io::ErrorKind::InvalidData.into())
 }
 
 fn read_failure(error: &io::Error) -> &'static str {
@@ -182,8 +184,9 @@ pub async fn bridge(
             )
             .await
             .map_err(|_| "worker_write_failed")?;
+            let mut startup_frame = Vec::new();
             let answer = tokio::select! {
-                result = read_message(&mut worker) => result.map_err(|error| read_failure(&error))?,
+                result = read_message(&mut worker, &mut startup_frame) => result.map_err(|error| read_failure(&error))?,
                 _ = control_message(&mut socket) => return Err("startup_cancelled"),
             };
             if answer["answer"].as_str().is_none_or(|s| !valid_offer(s)) {
@@ -217,6 +220,7 @@ pub async fn bridge(
                 if !reply(&mut socket, answer).await {
                     return;
                 }
+                let mut event_frame = Vec::new();
                 loop {
                     tokio::select! {
                         frame = socket.recv() => match frame {
@@ -227,7 +231,7 @@ pub async fn bridge(
                                 break;
                             }
                         },
-                        event = read_message(&mut worker) => {
+                        event = read_message(&mut worker, &mut event_frame) => {
                             let message = event.unwrap_or_else(|error| {
                                 let reason = read_failure(&error);
                                 crate::diagnostics::event("voice", "control", reason);
@@ -265,7 +269,11 @@ pub async fn serve(
             (calls.clone(), db.clone(), identity.clone(), slack.clone());
         tokio::spawn(async move {
             let mut stream = BufReader::new(stream);
-            let request = match tokio::time::timeout(START_TIMEOUT, read_message(&mut stream)).await
+            let request = match tokio::time::timeout(
+                START_TIMEOUT,
+                read_message(&mut stream, &mut Vec::new()),
+            )
+            .await
             {
                 Ok(Ok(request)) => request,
                 outcome => {
@@ -313,5 +321,36 @@ pub async fn serve(
                 })
                 .await;
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn worker_frame_survives_an_intervening_control_event() {
+        let (mut peer, worker) = UnixStream::pair().unwrap();
+        let mut worker = BufReader::new(worker);
+        let mut frame = Vec::new();
+        peer.write_all(br#"{"event":"clo"#).await.unwrap();
+        assert!(
+            tokio::time::timeout(
+                Duration::from_millis(20),
+                read_message(&mut worker, &mut frame)
+            )
+            .await
+            .is_err()
+        );
+        assert_eq!(frame, br#"{"event":"clo"#);
+        peer.write_all(b"sed\"}\n").await.unwrap();
+        assert_eq!(
+            read_message(&mut worker, &mut frame).await.unwrap(),
+            json!({"event":"closed"})
+        );
+        peer.write_all(b"{\n").await.unwrap();
+        frame.clear();
+        let error = read_message(&mut worker, &mut frame).await.unwrap_err();
+        assert_eq!(read_failure(&error), "invalid_worker_frame");
     }
 }
