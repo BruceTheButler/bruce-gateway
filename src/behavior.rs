@@ -173,9 +173,13 @@ impl SlackTurn<'_> {
     }
 
     pub fn finish(&self, answer: String) -> TurnReply {
-        if (self.optional() || self.scheduled) && answer.trim().eq_ignore_ascii_case(SILENT) {
+        let trimmed = answer.trim();
+        let silent_marker = trimmed.eq_ignore_ascii_case(SILENT);
+        if (self.scheduled && trimmed.is_empty())
+            || ((self.optional() || self.scheduled) && silent_marker)
+        {
             TurnReply::Silent
-        } else if answer.trim().is_empty() || answer.trim().eq_ignore_ascii_case(SILENT) {
+        } else if trimmed.is_empty() || silent_marker {
             TurnReply::Answer("No reply from the model.".into())
         } else {
             TurnReply::Answer(answer)
@@ -218,6 +222,26 @@ mod tests {
         }
         .add_instructions(&mut prompt);
         assert!(prompt.contains("actual-slack-handle") && prompt.contains("U123"));
+    }
+
+    #[test]
+    fn scheduled_turns_can_finish_without_a_message() {
+        let identity = SlackIdentity::default();
+        let scheduled = SlackTurn {
+            api: None,
+            requester: None,
+            identity: &identity,
+            tagged: None,
+            scheduled: true,
+            scheduled_destination: Some("D1"),
+        };
+        for answer in ["", " \n", "NO_REPLY"] {
+            assert_eq!(scheduled.finish(answer.into()), TurnReply::Silent);
+        }
+        assert_eq!(
+            scheduled.finish("Report ready.".into()),
+            TurnReply::Answer("Report ready.".into())
+        );
     }
 
     #[test]

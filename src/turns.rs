@@ -304,16 +304,11 @@ async fn worker(
                     params![id, body],
                 )?;
             }
-            let body = if state == "failed" {
-                format!("{body} (Turn {id}.)")
-            } else {
-                body.to_owned()
-            };
             crate::automations::queue_message(
                 &tx,
                 Some(id),
                 (&channel, &thread),
-                &body,
+                body,
                 None,
                 (state == "answered").then_some("markdown"),
             )?;
