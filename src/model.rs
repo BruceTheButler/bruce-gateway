@@ -238,6 +238,7 @@ pub fn http_connections(db: &Connection) -> rusqlite::Result<String> {
         .unwrap_or_else(|| HTTP_CONNECTIONS.default_raw.into()))
 }
 
+#[cfg(test)]
 pub fn mcp_options_for_agent(db: &Connection, agent: &str) -> Result<Value, &'static str> {
     let raw: Option<String> = db
         .query_row(
