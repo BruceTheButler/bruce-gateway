@@ -19,8 +19,9 @@ across senders, conversations and triggers. Flag sender or channel based
 credential selection or tool grants as blocking. Check that human ingress,
 administration and approval decisions remain separate from runtime permissions.
 Check that agent-owned resources, including automation jobs, can be managed
-from any admitted conversation. Apply audience rules to disclosure and message
-routing without proposing sender or channel ACLs for those resources.
+from any admitted conversation. An admitted user can ask and receive the
+answer there. A channel change is a routing decision. Flag proposals to
+restrict resource access or withhold answers based on the conversation.
 
 Return findings in severity order. For each finding, cite the changed file and
 line, the applicable guideline, the concrete impact, and the smallest practical

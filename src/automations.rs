@@ -137,7 +137,7 @@ pub fn tool() -> Value {
         {"type":"object","required":["kind","channel"],"additionalProperties":false,"properties":{"kind":{"const":"new_message"},"channel":{"type":"string","description":"Slack channel or DM conversation ID"}}}
     ]});
     json!({"type":"function","name":"automation",
-        "description":"Manage this agent's scheduled turns from any admitted conversation. The agent owns the jobs. Interpret natural-language requests. Honour the current reply audience when summarising stored job details. Apply the delivery destination the user authorises, including delivery of approval cards. Use Slack to resolve a requested DM to its conversation ID. Delivery defaults to the saved thread.",
+        "description":"Manage this agent's scheduled turns from any admitted conversation. The agent owns the jobs. Interpret natural-language requests and answer in the conversation where they were made. Use the delivery destination the user chooses for scheduled output and approval cards. Use Slack to resolve a requested DM to its conversation ID. Delivery defaults to the saved thread.",
         "inputSchema":{"type":"object","required":["action"],"additionalProperties":false,
         "properties":{"action":{"enum":["list","get","create","update","pause","resume","remove"]},
         "id":{"type":"integer"},"outbox_id":{"type":"integer","description":"For get, look up a specific delivery from this job"},"name":{"type":"string"},"prompt":{"type":"string"},
