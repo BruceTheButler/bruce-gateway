@@ -141,7 +141,7 @@ fn reply(result: ResultWeb<Response>) -> Response {
     headers.insert(header::REFERRER_POLICY, "no-referrer".parse().unwrap());
     headers.insert(header::X_CONTENT_TYPE_OPTIONS, "nosniff".parse().unwrap());
     headers.insert(header::CONTENT_SECURITY_POLICY,
-        "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'".parse().unwrap());
+        "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; manifest-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'".parse().unwrap());
     response
 }
 
@@ -491,6 +491,25 @@ async fn style(State(web): State<Web>, headers: HeaderMap) -> Response {
 }
 
 async fn icon(State(web): State<Web>, headers: HeaderMap, Path(name): Path<String>) -> Response {
+    if name == "apple-touch-icon.png" {
+        // Keep the PNG in a text transport while serving ordinary PNG bytes.
+        let Ok(png) = base64::engine::general_purpose::STANDARD
+            .decode(include_str!("settings/icons/apple-touch-icon.png.base64").trim())
+        else {
+            eprintln!("component=settings operation=serve_icon reason=invalid_apple_touch_icon");
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        };
+        return asset(web, headers, "image/png", png).await;
+    }
+    if name == "settings.webmanifest" {
+        return asset(
+            web,
+            headers,
+            "application/manifest+json",
+            include_str!("settings/icons/settings.webmanifest"),
+        )
+        .await;
+    }
     if name == "akubra.svg" {
         return asset(
             web,
@@ -756,6 +775,29 @@ mod tests {
                 assert!(html.contains(text), "Missing {text}");
             }
         }
+        let response = icon(
+            State(web.clone()),
+            headers.clone(),
+            Path("apple-touch-icon.png".into()),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[header::CONTENT_TYPE], "image/png");
+        let body = axum::body::to_bytes(response.into_body(), 16384)
+            .await
+            .unwrap();
+        assert_eq!(&body[..8], b"\x89PNG\r\n\x1a\n");
+        let response = icon(
+            State(web.clone()),
+            headers.clone(),
+            Path("settings.webmanifest".into()),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers()[header::CONTENT_TYPE],
+            "application/manifest+json"
+        );
         for name in ["overview.webp", "credentials.webp", "identities.webp"] {
             let response = icon(State(web.clone()), headers.clone(), Path(name.into())).await;
             assert_eq!(response.status(), StatusCode::OK);
