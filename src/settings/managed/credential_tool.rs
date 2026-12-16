@@ -3,7 +3,7 @@ use super::*;
 pub fn spec() -> Value {
     json!({
         "type":"function","name":"integration_credentials",
-        "description":"List managed credentials, edit labels and agent access, or delete credentials. Use in a private Slack DM with a linked Settings administrator. Changes require Slack approval. Never pass secrets. Agents may create new credentials with create_workspace_token. For manual secret entry use connect_integration.",
+        "description":"List managed credentials, edit labels and agent access, or delete credentials. Account administration requires an authenticated, linked Settings administrator. Changes require Slack approval. Never pass secrets. Agents may create new credentials with create_workspace_token. For manual secret entry use connect_integration.",
         "inputSchema":{"type":"object","additionalProperties":false,"required":["action"],"properties":{
             "action":{"type":"string","enum":["list","update","delete"]},
             "connector":{"type":"string"},
@@ -58,7 +58,7 @@ pub async fn call(
     let result = async {
         let invalid = (StatusCode::BAD_REQUEST, "invalid_account");
         let input: Input = serde_json::from_value(args.clone()).map_err(|_| invalid)?;
-        let sender = sender.ok_or((StatusCode::FORBIDDEN, "private_slack_dm_required"))?;
+        let sender = sender.ok_or((StatusCode::FORBIDDEN, "account_admin_required"))?;
         let agent = input.agent.unwrap_or_else(crate::agents::id);
         let agents = crate::agents::configured_ids().map_err(|_| CONNECTION_UNAVAILABLE)?;
         if !agents.contains(&agent) {

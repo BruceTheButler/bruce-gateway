@@ -32,16 +32,23 @@ work only when there is evidence of an affected caller or saved configuration.
 
 The agent is the execution identity. Resolve tools, sandbox access,
 integration credentials and tool approval policy from that agent's
-configuration and grants. Apply the same rules to Slack, other chat systems
-and automation turns. Sender identity and conversation location must never
-select a credential, change a tool grant or alter the agent's permissions.
+configuration and grants. Agent permissions are identical regardless of the
+request's source. This includes direct messages, shared channels, mentions,
+web chat, voice and scheduled runs. Neither the sender nor the transport,
+conversation or trigger can change what an agent can do or which credentials
+it can use.
 
-Use authenticated human identity for chat ingress, steering, administrative
-actions and approval decisions. Use conversation context for history,
-delivery and approval routing. These controls govern human actions and
-message audiences. They do not confer the human's service credentials on the
-agent. Review changes to turn entry points, integrations and credential
-handling against this invariant.
+Authenticate humans separately for ingress, steering, Settings administration
+and approval decisions. Check their authority using their verified identity.
+For example, a linked Settings administrator can request credential
+administration from a shared Slack thread or a DM. Use conversation context
+for history, disclosure, delivery and approval routing. Keep the operation,
+required approvals and decision rules the same across sources. If a surface
+cannot provide a required capability, route through the existing supported
+mechanism where available. Otherwise report the specific capability that is
+unavailable. These controls neither grant the agent the human's credentials nor change the agent's runtime grants.
+Review changes to turn entry points, integrations and credential handling
+against this invariant.
 
 An admitted user can ask about and manage agent-owned resources, including
 automation jobs, from any conversation. Answer the request in the conversation

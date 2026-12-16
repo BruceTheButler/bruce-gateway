@@ -27,8 +27,16 @@ credential selection or tool grants as blocking. Check that human ingress,
 administration and approval decisions remain separate from runtime permissions.
 Check that agent-owned resources, including automation jobs, can be managed
 from any admitted conversation. An admitted user can ask and receive the
-answer there. A channel change is a routing decision. Flag proposals to
-restrict resource access or withhold answers based on the conversation.
+answer there. Verify identical operations, required approvals and approval
+decision rules across message sources. A shared thread, DM, mention, voice
+session or scheduled trigger is never grounds for adding a permission check,
+redacting an operation's approval details or changing who can approve it.
+Use authenticated human authority consistently wherever the operation
+requires it. Flag a source-based difference as blocking unless the surface
+cannot support the required capability and no supported routing is available.
+If review uncovers a concern that applies to an existing operation on every
+surface, report it separately. Do not block removal of a source-based gate
+by requiring unrelated changes to that operation.
 
 Return findings in severity order. For each finding, cite the changed file and
 line, the applicable guideline, the concrete impact, and the smallest practical
