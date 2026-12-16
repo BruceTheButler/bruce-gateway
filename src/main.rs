@@ -310,22 +310,27 @@ fn claim(conn: &mut Connection) -> rusqlite::Result<Option<OutboxMessage>> {
          )",
         [],
     )?;
-    let failed = tx.execute(
-        "UPDATE outbox AS message SET state='failed'
-         WHERE message.agent_id=gateway_agent() AND message.state='pending' AND message.thread=''
-           AND message.id > (SELECT min(id) FROM outbox WHERE automation_run=message.automation_run AND progress_post IS NULL)
-           AND EXISTS (SELECT 1 FROM outbox root
-                       WHERE root.id=(SELECT min(id) FROM outbox WHERE automation_run=message.automation_run AND progress_post IS NULL)
-                       AND root.state IN ('failed','unknown') AND root.receipt IS NULL)",
-        [],
-    )?;
-    if failed > 0 {
-        diagnostics::detail(
-            "outbox",
-            "claim",
-            "automation_root_unavailable",
-            format_args!("count={failed}"),
-        );
+    {
+        let mut failed = tx.prepare(
+            "UPDATE outbox AS message SET state='failed'
+             WHERE message.agent_id=gateway_agent() AND message.state='pending' AND message.thread=''
+               AND message.id > (SELECT min(id) FROM outbox WHERE automation_run=message.automation_run AND progress_post IS NULL)
+               AND EXISTS (SELECT 1 FROM outbox root
+                           WHERE root.id=(SELECT min(id) FROM outbox WHERE automation_run=message.automation_run AND progress_post IS NULL)
+                           AND root.state IN ('failed','unknown') AND root.receipt IS NULL)
+             RETURNING id,automation_run,
+               (SELECT min(root.id) FROM outbox root WHERE root.automation_run=outbox.automation_run AND root.progress_post IS NULL)",
+        )?;
+        let mut rows = failed.query([])?;
+        while let Some(row) = rows.next()? {
+            let (id, turn, root): (i64, i64, i64) = (row.get(0)?, row.get(1)?, row.get(2)?);
+            diagnostics::detail(
+                "outbox",
+                "claim",
+                "automation_root_unavailable",
+                format_args!("id={id} automation_turn={turn} root_outbox={root}"),
+            );
+        }
     }
     let row = tx
         .query_row(

@@ -78,7 +78,9 @@ pub fn claim_steer(db: &super::Db, turn: i64) -> rusqlite::Result<Option<(i64, S
          FROM updates a JOIN updates q USING(agent_id,channel,thread)
          LEFT JOIN update_senders s ON s.id=a.id
          JOIN update_senders qs ON qs.id=q.id
-         AND (qs.sender=s.sender OR a.automation_run IS NOT NULL)
+         AND (qs.sender=s.sender OR EXISTS (
+             SELECT 1 FROM automation_runs run WHERE run.id=a.automation_run AND run.destination IS NULL
+         ))
          WHERE a.agent_id=gateway_agent() AND a.id=?1 AND a.state='running'
          AND NOT EXISTS (SELECT 1 FROM approval_updates WHERE id=q.id)
          AND q.id=(

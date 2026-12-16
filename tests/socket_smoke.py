@@ -29,6 +29,7 @@ from docker_fixture import install_fake_docker
 sent = queue.Queue()
 working_statuses = queue.Queue()
 finish_first_reply = threading.Event()
+finish_automation_root = threading.Event()
 frames = queue.Queue()
 acks = queue.Queue()
 connections = queue.Queue()
@@ -103,6 +104,8 @@ class Fixture(http.server.BaseHTTPRequestHandler):
         (secondary_sent if auth == "Bearer secondary-bot" else sent).put(data)
         if data["text"] == "echo: <@U98> Tagged public post":
             assert finish_first_reply.wait(timeout=8), "test did not release reply"
+        if data["text"] == "Scheduled check started.":
+            assert finish_automation_root.wait(timeout=8), "test did not release automation root"
         if self.path == "/api/chat.postMessage" and data.get("thread_ts") == "31.0":
             self.server.progress_posts = getattr(self.server, "progress_posts", 0) + 1
             self.reply({"ok": True, "ts": f"31.{self.server.progress_posts}"})
@@ -530,11 +533,28 @@ time.sleep(30)
                 root = sent.get(timeout=8)
                 assert root["channel"] == "C3" and "thread_ts" not in root, root
                 assert root["text"] == "Scheduled check started.", root
+                send(frame("automation-followup", "D1", "im", "48.1", "Answer in my DM",
+                           user="U1", thread_ts="48.0"))
+                deadline = time.monotonic() + 5
+                while True:
+                    with sqlite3.connect(db) as conn:
+                        queued = conn.execute("SELECT state FROM updates WHERE request='Answer in my DM'").fetchone()
+                    if queued is not None:
+                        assert queued == ("queued",), queued
+                        break
+                    assert time.monotonic() < deadline, "follow-up was not queued"
+                    time.sleep(.03)
+                finish_automation_root.set()
                 final = sent.get(timeout=8)
                 assert (final["channel"], final["thread_ts"], final["text"]) == (
                     "C3", "10.1", "Scheduled check complete."), final
                 calls = [json.loads(line) for line in codex_log.read_text().splitlines()]
-                assert len(calls) == seen + 1 and calls[-1]["prompt"] == "Run the automation fixture", calls[-1]
+                assert calls[seen]["prompt"] == "Run the automation fixture", calls[seen]
+                followup = sent.get(timeout=8)
+                assert (followup["channel"], followup["thread_ts"], followup["text"]) == (
+                    "D1", "48.0", "echo: Answer in my DM"), followup
+                calls = [json.loads(line) for line in codex_log.read_text().splitlines()]
+                assert len(calls) == seen + 2 and calls[-1]["prompt"] == "Answer in my DM", calls[-1]
                 seen = len(calls)
                 send(frame("learn-checkout", "D1", "im", "50.0", "Learn a checkout path", user="U1"))
                 seen = result("D1", "50.0", "Learn a checkout path", model=NEXT_MODEL,
