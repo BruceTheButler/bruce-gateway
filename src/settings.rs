@@ -308,19 +308,20 @@ impl Web {
     }
 
     async fn directory(&self) -> ResultWeb<Vec<Member>> {
+        self.directory_for(&self.slack, &crate::agents::id(), &self.app.workspace)
+            .await
+    }
+
+    async fn directory_for(
+        &self,
+        slack: &SlackApi,
+        agent: &str,
+        team: &str,
+    ) -> ResultWeb<Vec<Member>> {
         let mut members = Vec::new();
         let mut cursor = String::new();
         for _ in 0..100 {
-            let result = self
-                .slack
-                .call(
-                    &self.app.db,
-                    ("", ""),
-                    &json!({
-                        "method":"users.list","get":true,"params":{"limit":200,"cursor":cursor}
-                    }),
-                )
-                .await;
+            let result = slack.directory_page(&self.app.db, agent, &cursor).await;
             if result["ok"] != true {
                 let reason = match result["error"].as_str() {
                     Some("missing_scope") => "slack_users_read_scope_missing",
@@ -336,7 +337,7 @@ impl Web {
                     && !m.is_bot
                     && !m.is_app_user
                     && slack_id(&m.id)
-                    && m.team_id.as_deref() == Some(&self.app.workspace)
+                    && m.team_id.as_deref() == Some(team)
             }));
             cursor = result["response_metadata"]["next_cursor"]
                 .as_str()

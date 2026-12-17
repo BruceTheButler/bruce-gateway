@@ -322,9 +322,20 @@ const SLACK_DENIED_METHODS: Setting = Setting {
 };
 
 pub fn slack_denied_methods(db: &Connection) -> Result<Vec<String>, &'static str> {
-    let raw = SLACK_DENIED_METHODS
-        .read(db)
-        .map_err(|_| "settings_read_failed")?;
+    slack_denied_methods_for(db, &crate::agents::id())
+}
+
+pub(crate) fn slack_denied_methods_for(
+    db: &Connection,
+    agent: &str,
+) -> Result<Vec<String>, &'static str> {
+    let raw = read_setting_for(
+        db,
+        SLACK_DENIED_METHODS.key,
+        agent,
+        agent != crate::agents::id(),
+    )
+    .map_err(|_| "settings_read_failed")?;
     serde_json::from_str(raw.as_deref().unwrap_or(SLACK_DENIED_METHODS.default_raw))
         .map_err(|_| "settings_decode_failed")
 }
