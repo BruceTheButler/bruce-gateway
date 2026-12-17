@@ -18,7 +18,17 @@ pub(super) const ALL: &[super::Migration] = &[
     version_014,
     version_015,
     version_016,
+    version_017,
 ];
+
+fn version_017(db: &Connection) -> rusqlite::Result<()> {
+    db.execute_batch(
+        "CREATE TABLE mcp_discovery_metrics (
+            outcome TEXT NOT NULL, bucket INTEGER NOT NULL, count INTEGER NOT NULL,
+            seconds REAL NOT NULL, PRIMARY KEY (outcome, bucket)
+        );",
+    )
+}
 
 fn version_016(db: &Connection) -> rusqlite::Result<()> {
     db.execute_batch(

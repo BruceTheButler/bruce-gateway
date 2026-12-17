@@ -34,6 +34,9 @@ impl ToolDispatcher<'_> {
             if !advertises(catalog, tool) {
                 return json!({"ok": false, "error": "tool is outside this agent's permissions"});
             }
+            if tool == "refresh_tools" {
+                return crate::mcp::refresh_tools(self.db).await;
+            }
             if let Some((server, entry)) = self
                 .connectors
                 .iter()

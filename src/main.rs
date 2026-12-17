@@ -685,6 +685,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             r=working::run(db.clone(),token)=>diagnostics::check("gateway","working",r)?,
             r=async { match socket_token { Some(token)=>socket::run(app,token).await, None=>std::future::pending().await } }=>diagnostics::check("gateway","socket",r)?,
             _=automations::run(db.clone())=>{},
+            _=mcp::refresh_periodically(&db)=>{},
             r=turns::run(db.clone(),&identity,&slack_api)=>diagnostics::check("gateway","turns",r)?,
             r=async { if secondary { std::future::pending().await } else { approvals::run_pushes(db.clone()).await } }=>diagnostics::check("gateway","pushes",r)?,
             r=tokio::signal::ctrl_c()=>r?,

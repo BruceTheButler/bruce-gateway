@@ -532,6 +532,15 @@ grants access to that agent. Remove the staging file after a successful import.
 The primary `/metrics` listener reports attempts under
 `bruce_gateway_credential_requests_total{transport="import_workspace_token"}`.
 
+Each agent worker preloads its MCP tool catalog and runs independent handshakes
+concurrently. It refreshes successful catalogs after one hour and retries
+incomplete catalogs after roughly one minute. Changes to connector settings,
+resolved credential services, or selected accounts trigger rediscovery.
+Agents can call `refresh_tools` to rediscover immediately. Updated tools are
+available on subsequent turns and new voice calls. The primary `/metrics`
+endpoint exposes `bruce_gateway_mcp_discovery_total` and the
+`bruce_gateway_mcp_discovery_duration_seconds` histogram by refresh outcome.
+
 ## Native voice
 
 Bruce’s native app can use the Settings listener through its Cloudflare Access

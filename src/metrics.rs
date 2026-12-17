@@ -230,6 +230,88 @@ fn subagent_metrics(db: &Connection, registry: &Registry) -> rusqlite::Result<()
     Ok(())
 }
 
+const MCP_DISCOVERY_BOUNDS: [f64; 8] = [0.1, 0.25, 0.5, 1.0, 2.0, 5.0, 10.0, 20.0];
+
+pub(crate) fn record_mcp_discovery(db: &Db, complete: bool, elapsed: std::time::Duration) {
+    let outcome = if complete { "complete" } else { "partial" };
+    let seconds = elapsed.as_secs_f64();
+    let bucket = MCP_DISCOVERY_BOUNDS.partition_point(|bound| *bound < seconds);
+    diagnostics::detail(
+        "mcp",
+        "catalog_refresh",
+        outcome,
+        format_args!("elapsed_ms={}", elapsed.as_millis()),
+    );
+    if let Err(error) = db.lock().expect("db lock").execute(
+        "INSERT INTO mcp_discovery_metrics VALUES (?1, ?2, 1, ?3)
+         ON CONFLICT(outcome, bucket) DO UPDATE SET count=count+1, seconds=seconds+excluded.seconds",
+        rusqlite::params![outcome, bucket as i64, seconds],
+    ) {
+        diagnostics::detail("metrics", "record_mcp_discovery", "sqlite_error", format_args!("sqlite_code={:?}", error.sqlite_error_code()));
+    }
+}
+
+fn mcp_discovery_metrics(
+    db: &Connection,
+    registry: &Registry,
+) -> rusqlite::Result<prometheus::proto::MetricFamily> {
+    use prometheus::proto::{Bucket, Histogram, LabelPair, Metric, MetricFamily, MetricType};
+    let counter = prometheus::IntCounterVec::new(
+        Opts::new(
+            "bruce_gateway_mcp_discovery_total",
+            "MCP catalog refresh outcomes across agent workers",
+        ),
+        &["outcome"],
+    )
+    .unwrap();
+    let mut duration = MetricFamily::default();
+    duration.set_name("bruce_gateway_mcp_discovery_duration_seconds".into());
+    duration.set_help("MCP catalog refresh latency in seconds across agent workers.".into());
+    duration.set_field_type(MetricType::HISTOGRAM);
+    let mut statement = db.prepare_cached(
+        "SELECT bucket, count, seconds FROM mcp_discovery_metrics WHERE outcome=?1",
+    )?;
+    for outcome in ["complete", "partial"] {
+        let mut buckets = [0u64; MCP_DISCOVERY_BOUNDS.len() + 1];
+        let mut seconds = 0.0;
+        let mut rows = statement.query([outcome])?;
+        while let Some(row) = rows.next()? {
+            if let Some(count) = buckets.get_mut(row.get::<_, i64>(0)? as usize) {
+                *count = row.get::<_, i64>(1)? as u64;
+                seconds += row.get::<_, f64>(2)?;
+            }
+        }
+        let count = buckets.iter().sum();
+        counter.with_label_values(&[outcome]).inc_by(count);
+        let mut histogram = Histogram::default();
+        histogram.set_sample_count(count);
+        histogram.set_sample_sum(seconds);
+        let mut cumulative = 0;
+        histogram.set_bucket(
+            MCP_DISCOVERY_BOUNDS
+                .into_iter()
+                .zip(buckets)
+                .map(|(bound, count)| {
+                    cumulative += count;
+                    let mut bucket = Bucket::default();
+                    bucket.set_upper_bound(bound);
+                    bucket.set_cumulative_count(cumulative);
+                    bucket
+                })
+                .collect(),
+        );
+        let mut label = LabelPair::default();
+        label.set_name("outcome".into());
+        label.set_value(outcome.into());
+        let mut metric = Metric::default();
+        metric.set_label(vec![label]);
+        metric.set_histogram(histogram);
+        duration.mut_metric().push(metric);
+    }
+    registry.register(Box::new(counter)).unwrap();
+    Ok(duration)
+}
+
 pub(crate) fn record_mcp_tool_result(db: &Db, outcome: &str) {
     if db
         .lock()
@@ -386,11 +468,12 @@ pub(crate) async fn scrape(State(db): State<Db>) -> Response {
     LazyLock::force(&SOCKET_ATTEMPTS);
     LazyLock::force(&SOCKET_ERRORS);
 
-    let (registry, websocket, queue_up) = match tokio::task::spawn_blocking(move || {
+    let (registry, worker_metrics, queue_up) = match tokio::task::spawn_blocking(move || {
         let db = db.lock().expect("db lock");
         let registry = queue_metrics(&db)?;
         subagent_metrics(&db, &registry)?;
         mcp_tool_result_metrics(&db, &registry)?;
+        let discovery = mcp_discovery_metrics(&db, &registry)?;
         credential_request_metrics(&db, &registry)?;
         connector_proposal_metrics(&db, &registry)?;
         automation_metrics(&db, &registry)?;
@@ -402,7 +485,9 @@ pub(crate) async fn scrape(State(db): State<Db>) -> Response {
                 format_args!("sqlite_code={:?}", error.sqlite_error_code()),
             );
         }
-        Ok::<_, rusqlite::Error>((registry, websocket::gather(&db)?))
+        let mut worker_metrics = websocket::gather(&db)?;
+        worker_metrics.push(discovery);
+        Ok::<_, rusqlite::Error>((registry, worker_metrics))
     })
     .await
     {
@@ -430,7 +515,7 @@ pub(crate) async fn scrape(State(db): State<Db>) -> Response {
     registry.register(Box::new(gauge)).unwrap();
     let mut families = prometheus::gather();
     families.extend(registry.gather());
-    families.extend(websocket);
+    families.extend(worker_metrics);
 
     let encoder = TextEncoder::new();
     match encoder.encode_to_string(&families) {

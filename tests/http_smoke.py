@@ -80,6 +80,8 @@ with tempfile.TemporaryDirectory() as tmp:
             assert 'bruce_gateway_http_request_duration_seconds_count{method="POST",route="/slack/events"} 3' in metrics
             assert 'bruce_gateway_http_requests_in_flight 0' in metrics
             assert 'bruce_gateway_queue_metrics_up 1' in metrics
+            assert 'bruce_gateway_mcp_discovery_total{outcome="partial"} 0' in metrics
+            assert 'bruce_gateway_mcp_discovery_duration_seconds_count{outcome="partial"} 0' in metrics
             for outcome in ("success", "failure", "timeout"):
                 assert f'bruce_gateway_codex_subagent_runs_total{{outcome="{outcome}"}} 0' in metrics
             for outcome in ("enqueued", "failure"):

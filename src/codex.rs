@@ -340,6 +340,7 @@ fn dynamic_tools() -> Value {
         imagegen::tool(),
         subagent::tool(),
         subagent::read_tool(),
+        {"type":"function","name":"refresh_tools","description":"Rediscover this agent’s MCP tools now if the catalog is stale. New turns and voice connections use the refreshed tools.","inputSchema":{"type":"object","properties":{},"additionalProperties":false}},
         {"type":"function","name":"configuration","description":"Use list to discover Bruce settings and their value schemas, get with key to read a setting, or propose with key and a typed value. Use list or get to discover supported operations. For named maps, add_entry takes key, entry_id and a new entry object as value. update_entry takes only the top-level fields to replace. For membership lists, add_member and remove_member take key and one string value. Changes take effect only after Slack approval.","inputSchema":crate::model::config_schema()}
     ])
 }

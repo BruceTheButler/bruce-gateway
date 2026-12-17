@@ -77,7 +77,7 @@ impl BearerSetup {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Tool {
     name: String,
@@ -447,19 +447,139 @@ pub fn credential_service_for_connector(
         .credential_service
 }
 
-pub async fn catalog(db: &crate::Db) -> Vec<Server> {
-    catalog_in(db, CONNECTOR_DIR).await
+type ToolCatalog = BTreeMap<String, BTreeMap<String, Tool>>;
+
+struct CachedCatalog {
+    key: Value,
+    tools: std::sync::Arc<ToolCatalog>,
+    expires: tokio::time::Instant,
+    unavailable: usize,
 }
 
+// Each gateway worker runs for a single agent.
+static CATALOG: std::sync::Mutex<Option<CachedCatalog>> = std::sync::Mutex::new(None);
+static REFRESH: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+pub async fn catalog(db: &crate::Db) -> Vec<Server> {
+    let (key, servers, _) = catalog_inputs(db);
+    if let Some(tools) = cached_tools(&key, false) {
+        return attach_tools(servers, &tools);
+    }
+    refresh_catalog(db, false, false).await.0
+}
+
+pub async fn refresh_tools(db: &crate::Db) -> Value {
+    let (servers, unavailable) = refresh_catalog(db, true, true).await;
+    json!({
+        "ok": unavailable == 0,
+        "connectors_available": servers.len(),
+        "connectors_failed_refresh": unavailable,
+        "tools_discovered": servers.iter().map(|server| server.tools.len()).sum::<usize>(),
+        "applies": "New turns and voice connections use the refreshed tools."
+    })
+}
+
+pub async fn refresh_periodically(db: &crate::Db) {
+    let mut interval = tokio::time::interval(Duration::from_secs(60));
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        interval.tick().await;
+        refresh_catalog(db, false, true).await;
+    }
+}
+
+fn catalog_inputs(db: &crate::Db) -> (Value, Vec<Server>, usize) {
+    let (options, servers, configured) = configured_catalog(db, CONNECTOR_DIR);
+    let key = json!([
+        options,
+        configured,
+        servers
+            .iter()
+            .map(|server| (
+                &server.name,
+                &server.account,
+                &server.service,
+                &server.command,
+                server.remote_url.as_ref().map(reqwest::Url::as_str)
+            ))
+            .collect::<Vec<_>>()
+    ]);
+    (key, servers, configured)
+}
+
+fn cached_tools(key: &Value, require_fresh: bool) -> Option<std::sync::Arc<ToolCatalog>> {
+    CATALOG
+        .lock()
+        .expect("catalog lock")
+        .as_ref()
+        .filter(|entry| {
+            entry.key == *key && (!require_fresh || entry.expires > tokio::time::Instant::now())
+        })
+        .map(|entry| entry.tools.clone())
+}
+
+async fn refresh_catalog(db: &crate::Db, force: bool, require_fresh: bool) -> (Vec<Server>, usize) {
+    let _refresh = REFRESH.lock().await;
+    let (key, servers, configured) = catalog_inputs(db);
+    if !force && cached_tools(&key, require_fresh).is_some() {
+        let cache = CATALOG.lock().expect("catalog lock");
+        let entry = cache.as_ref().expect("catalog populated");
+        return (attach_tools(servers, &entry.tools), entry.unavailable);
+    }
+
+    let started = std::time::Instant::now();
+    let mut tools = discover_tools(db, &servers).await;
+    let unavailable = configured.saturating_sub(tools.len());
+    crate::metrics::record_mcp_discovery(db, unavailable == 0, started.elapsed());
+    if unavailable != 0
+        && let Some(previous) = cached_tools(&key, false)
+    {
+        for (name, entries) in previous.iter() {
+            tools.entry(name.clone()).or_insert_with(|| entries.clone());
+        }
+    }
+    let tools = std::sync::Arc::new(tools);
+    let ttl = Duration::from_secs(if unavailable == 0 { 3600 } else { 60 });
+    *CATALOG.lock().expect("catalog lock") = Some(CachedCatalog {
+        key,
+        tools: tools.clone(),
+        expires: tokio::time::Instant::now() + ttl,
+        unavailable,
+    });
+    (attach_tools(servers, &tools), unavailable)
+}
+
+fn attach_tools(mut servers: Vec<Server>, tools: &ToolCatalog) -> Vec<Server> {
+    servers.retain_mut(|server| {
+        let Some(entries) = tools.get(&server.name) else {
+            return false;
+        };
+        server.tools = entries.clone();
+        true
+    });
+    servers
+}
+
+#[cfg(test)]
 async fn catalog_in(db: &crate::Db, connector_dir: &str) -> Vec<Server> {
+    let (_, servers, _) = configured_catalog(db, connector_dir);
+    let tools = discover_tools(db, &servers).await;
+    attach_tools(servers, &tools)
+}
+
+fn configured_catalog(db: &crate::Db, connector_dir: &str) -> (Value, Vec<Server>, usize) {
     let options = crate::model::mcp_options(&db.lock().expect("db lock"));
-    let servers = match options.and_then(|value| configured_servers(value, connector_dir, true)) {
+    let servers = match options
+        .clone()
+        .and_then(|value| configured_servers(value, connector_dir, true))
+    {
         Ok(servers) => servers,
         Err(reason) => {
             crate::diagnostics::event("mcp", "mcp_config", reason);
-            return Vec::new();
+            return (Value::Null, Vec::new(), 1);
         }
     };
+    let configured = servers.len();
     let services = crate::credential_services::runtime_services(
         &db.lock().expect("db lock"),
         &crate::agents::id(),
@@ -525,25 +645,51 @@ async fn catalog_in(db: &crate::Db, connector_dir: &str) -> Vec<Server> {
             crate::diagnostics::event(&server.name, "mcp_credential", reason);
             continue;
         }
-        match tokio::time::timeout(Duration::from_secs(10), server.discover(db)).await {
-            Ok(Some(tools)) => {
-                crate::diagnostics::event(
-                    &server.name,
-                    "mcp_discovery",
-                    if tools.is_empty() {
-                        "no_tools"
-                    } else {
-                        "registered"
-                    },
-                );
-                server.tools = tools;
-                available.push(server);
+        available.push(server);
+    }
+    (
+        options.expect("validated MCP settings"),
+        available,
+        configured,
+    )
+}
+
+async fn discover_tools(db: &crate::Db, servers: &[Server]) -> ToolCatalog {
+    use futures_util::StreamExt;
+    let mut catalog = BTreeMap::new();
+    for batch in servers.chunks(16) {
+        let pending = futures_util::stream::FuturesUnordered::new();
+        for server in batch {
+            pending.push(async move {
+                let result =
+                    tokio::time::timeout(Duration::from_secs(10), server.discover(db)).await;
+                let outcome = match &result {
+                    Ok(Some(tools)) if tools.is_empty() => "no_tools",
+                    Ok(Some(_)) => "registered",
+                    Ok(None) => "failed",
+                    Err(_) => "timeout",
+                };
+                if outcome == "timeout" {
+                    crate::diagnostics::detail(
+                        &server.name,
+                        "mcp_discovery",
+                        outcome,
+                        format_args!("timeout_seconds=10"),
+                    );
+                } else {
+                    crate::diagnostics::event(&server.name, "mcp_discovery", outcome);
+                }
+                (server, result)
+            });
+        }
+        let mut pending = pending;
+        while let Some((server, result)) = pending.next().await {
+            if let Ok(Some(tools)) = result {
+                catalog.insert(server.name.clone(), tools);
             }
-            Ok(None) => crate::diagnostics::event(&server.name, "mcp_discovery", "failed"),
-            Err(_) => crate::diagnostics::event(&server.name, "mcp_discovery", "timeout"),
         }
     }
-    available
+    catalog
 }
 
 fn log_account_lookup_failure(server: &str, error: &rusqlite::Error) {
@@ -681,30 +827,46 @@ impl Server {
         let mut tools = BTreeMap::new();
         let mut params = json!({});
         let mut seen = BTreeSet::new();
+        let fail = |reason| {
+            crate::diagnostics::event(&self.name, "mcp_tools_list", reason);
+            None
+        };
         for id in 2..10 {
-            let page = conn.request(id, "tools/list", params).await.ok()?;
-            for entry in page["tools"].as_array()? {
-                let name = entry["name"].as_str()?;
+            let Ok(page) = conn.request(id, "tools/list", params).await else {
+                return fail("request_failed");
+            };
+            let Some(entries) = page["tools"].as_array() else {
+                return fail("invalid_tool_list");
+            };
+            for entry in entries {
+                let Some(name) = entry["name"].as_str() else {
+                    return fail("invalid_tool_name");
+                };
                 if self.tool_policy(name) == ToolPolicy::Reject {
                     continue;
                 }
-                let tool: Tool = serde_json::from_value(entry.clone()).ok()?;
-                if tool.input_schema["type"] != "object"
-                    || tools.insert(name.to_owned(), tool).is_some()
-                {
-                    return None;
+                let Ok(tool) = serde_json::from_value::<Tool>(entry.clone()) else {
+                    return fail("invalid_tool_definition");
+                };
+                if tool.input_schema["type"] != "object" {
+                    return fail("invalid_tool_schema");
+                }
+                if tools.insert(name.to_owned(), tool).is_some() {
+                    return fail("duplicate_tool");
                 }
             }
             if page["nextCursor"].is_null() {
                 return Some(tools);
             }
-            let cursor = page["nextCursor"].as_str()?;
+            let Some(cursor) = page["nextCursor"].as_str() else {
+                return fail("invalid_cursor");
+            };
             if !seen.insert(cursor.to_owned()) {
-                return None;
+                return fail("repeated_cursor");
             }
             params = json!({"cursor":cursor});
         }
-        None
+        fail("page_limit")
     }
 
     pub fn specs(&self) -> impl Iterator<Item = Value> + '_ {
