@@ -107,6 +107,7 @@ dependencies = [
  "futures-util",
  "hmac",
  "libc",
+ "percent-encoding",
  "prometheus",
  "reqwest",
  "ring",

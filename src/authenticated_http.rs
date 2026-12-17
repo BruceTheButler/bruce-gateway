@@ -21,6 +21,7 @@ struct Connection {
     routes: Vec<Route>,
     credential_service: String,
     credential_header: Option<String>,
+    credential_query_parameter: Option<String>,
     timeout_seconds: Option<u64>,
     session_check: Option<SessionCheck>,
     websocket: Option<websocket::Config>,
@@ -175,6 +176,22 @@ fn parse(value: Value) -> Result<Connections, &'static str> {
         {
             return Err("use Authorization or an X- header for a custom credential header");
         }
+        if let Some(name) = &connection.credential_query_parameter {
+            if name.is_empty()
+                || name.len() > 64
+                || !name
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || b"-_".contains(&c))
+                || !connection.origin.starts_with("https://")
+                || connection.credential_header.is_some()
+                || connection.session_check.is_some()
+                || connection.websocket.is_some()
+            {
+                return Err(
+                    "a query credential requires an HTTPS HTTP connection and a valid parameter name",
+                );
+            }
+        }
         if connection.session_check.as_ref().is_some_and(|check| {
             !path_valid(&check.path)
                 || !path_valid(&check.renew_path)
@@ -205,6 +222,7 @@ pub fn schema(_: &[String]) -> Value {
             "websocket":websocket::config_schema(),
             "timeout_seconds":{"type":"integer","minimum":1,"maximum":600,"description":"HTTP request deadline in seconds, default 20"},
             "credential_header":{"type":"string","description":"Header name for a custom header credential"},
+            "credential_query_parameter":{"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$","description":"Inject a managed header credential as this query parameter on an HTTPS HTTP connection"},
             "session_check":{
                 "type":"object","required":["path","pointer","equals","renew_path"],"additionalProperties":false,
                 "properties":{"path":{"type":"string"},"pointer":{"type":"string"},"equals":{},"renew_path":{"type":"string"}}
@@ -281,10 +299,14 @@ pub async fn call(
     match result {
         Ok(result) => result,
         Err((stage, reason)) => {
-            crate::diagnostics::event("authenticated_http", stage, reason);
+            log_failure(stage, reason);
             json!({"error":reason})
         }
     }
+}
+
+fn log_failure(stage: &'static str, reason: &'static str) {
+    crate::diagnostics::event("authenticated_http", stage, reason);
 }
 
 async fn execute(
@@ -389,6 +411,10 @@ async fn execute(
         return Err(("arguments", "invalid_body"));
     }
     let query = query.unwrap_or_default();
+    let query_credential = connection.credential_query_parameter.as_deref();
+    if query_credential.is_some_and(|name| query.contains_key(name)) {
+        return Err(("arguments", "credential_query_parameter_reserved"));
+    }
     if query
         .iter()
         .map(|(k, v)| k.len() + v.len() + 2)
@@ -404,6 +430,19 @@ async fn execute(
     let client = client()?;
     let method =
         Method::from_bytes(method.as_bytes()).map_err(|_| ("arguments", "invalid_method"))?;
+    let service = selected_service()?;
+    let query_secret = if let Some(name) = query_credential {
+        let (Kind::Header, AccountSecret::Header { value }) = (&service.kind, credential()?) else {
+            return Err(("credential", "invalid_query_credential"));
+        };
+        if value.trim().is_empty() {
+            return Err(("credential", "invalid_query_credential"));
+        }
+        url.query_pairs_mut().append_pair(name, &value);
+        Some(value)
+    } else {
+        None
+    };
     let mut request = client.request(method, url.clone());
     let timeout_seconds = connection
         .timeout_seconds
@@ -411,7 +450,16 @@ async fn execute(
     if let Some(body) = body {
         request = request.json(&body);
     }
-    let service = selected_service()?;
+    if let Some(secret) = query_secret {
+        return send_with_query_credential(
+            request,
+            "request",
+            None,
+            timeout_seconds,
+            Some(&secret),
+        )
+        .await;
+    }
     match service.kind {
         Kind::Cookies => {
             // Serialize cookie reads, renewal and persistence within this agent worker.
@@ -482,6 +530,29 @@ async fn execute(
             )
             .await
         }
+    }
+}
+
+fn response_echoes_query_credential(body: &Value, secret: &str) -> bool {
+    let echoes = |text: &str| {
+        text.contains(secret)
+            || percent_encoding::percent_decode_str(text)
+                .decode_utf8_lossy()
+                .contains(secret)
+            || (text.contains('+')
+                && percent_encoding::percent_decode_str(&text.replace('+', " "))
+                    .decode_utf8_lossy()
+                    .contains(secret))
+    };
+    match body {
+        Value::String(text) => echoes(text),
+        Value::Array(values) => values
+            .iter()
+            .any(|value| response_echoes_query_credential(value, secret)),
+        Value::Object(fields) => fields
+            .iter()
+            .any(|(name, value)| echoes(name) || response_echoes_query_credential(value, secret)),
+        scalar => scalar.to_string() == secret,
     }
 }
 
@@ -601,6 +672,16 @@ async fn send(
     cookies: Option<(&mut CookieStore, &Url)>,
     timeout_seconds: u64,
 ) -> Result<Value, Failure> {
+    send_with_query_credential(request, stage, cookies, timeout_seconds, None).await
+}
+
+async fn send_with_query_credential(
+    request: reqwest::RequestBuilder,
+    stage: &'static str,
+    cookies: Option<(&mut CookieStore, &Url)>,
+    timeout_seconds: u64,
+    query_secret: Option<&str>,
+) -> Result<Value, Failure> {
     let classify = |error: reqwest::Error| {
         let reason = crate::diagnostics::http_class(&error);
         if reason == "timeout" {
@@ -656,7 +737,11 @@ async fn send(
     let body: Value = if raw.is_empty() {
         Value::Null
     } else {
-        serde_json::from_slice(&raw).map_err(|_| (stage, "invalid_json_response"))?
+        let body = serde_json::from_slice(&raw).map_err(|_| (stage, "invalid_json_response"))?;
+        if query_secret.is_some_and(|secret| response_echoes_query_credential(&body, secret)) {
+            return Err(("response", "upstream_echoed_query_credential"));
+        }
+        body
     };
     Ok(json!({"status":status.as_u16(),"body":body}))
 }
@@ -679,6 +764,144 @@ mod tests {
                 "credential_service": "catalog"
             }
         })
+    }
+
+    #[test]
+    fn query_credentials_require_a_dedicated_https_connection() {
+        let mut config = fixtures();
+        config["catalog"]["credential_query_parameter"] = json!("key");
+        assert_eq!(
+            parse(config.clone()).unwrap()["catalog"]
+                .credential_query_parameter
+                .as_deref(),
+            Some("key")
+        );
+        let mut insecure = config.clone();
+        insecure["catalog"]["origin"] = json!("http://catalog.example");
+        assert!(parse(insecure).is_err());
+        let mut conflicting = config.clone();
+        conflicting["catalog"]["credential_header"] = json!("X-Api-Key");
+        assert!(parse(conflicting).is_err());
+        config["catalog"]["credential_query_parameter"] = json!("key&override");
+        assert!(parse(config).is_err());
+    }
+
+    #[test]
+    fn checks_only_upstream_content_for_query_credential_echoes() {
+        let success = json!({"status":200,"body":{"result":["station"]}});
+        assert!(!response_echoes_query_credential(&success["body"], "body"));
+        assert!(response_echoes_query_credential(
+            &json!({"values":[123456]}),
+            "123456",
+        ));
+        assert!(!response_echoes_query_credential(
+            &json!({"count":123456}),
+            "123",
+        ));
+        for echoed in ["?key=fixture key", "?key=fixture%20key", "?key=fixture+key"] {
+            assert!(response_echoes_query_credential(
+                &json!({"nested":[{"url":echoed}]}),
+                "fixture key",
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn managed_query_response_distinguishes_empty_body_and_echo() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}/products", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            for response in [
+                "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n",
+                "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nnull",
+            ] {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                while !request.ends_with(b"\r\n\r\n") {
+                    request.push(stream.read_u8().await.unwrap());
+                }
+                assert!(request.starts_with(b"GET /products?key=null HTTP/1.1\r\n"));
+                stream.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+        let request = || client().unwrap().get(&endpoint).query(&[("key", "null")]);
+        assert_eq!(
+            send_with_query_credential(request(), "request", None, 1, Some("null")).await,
+            Ok(json!({"status":204,"body":null})),
+        );
+        let result = crate::diagnostics::TURN
+            .scope(44, async {
+                let result =
+                    send_with_query_credential(request(), "request", None, 1, Some("null")).await;
+                if let Err((stage, reason)) = result {
+                    log_failure(stage, reason);
+                }
+                result
+            })
+            .await;
+        assert_eq!(
+            result,
+            Err(("response", "upstream_echoed_query_credential"))
+        );
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn request_rejects_caller_supplied_query_credential() {
+        let mut db = rusqlite::Connection::open_in_memory().unwrap();
+        crate::init(&db).unwrap();
+        let agent = crate::agents::id();
+        crate::credential_services::seed(&db, &agent, json!({"catalog":{"kind":"header"}}));
+        let mut config = fixtures();
+        config["catalog"]["credential_query_parameter"] = json!("key");
+        db.execute(
+            "INSERT INTO agent_settings VALUES (gateway_agent(),'http_connections', ?1)",
+            [config.to_string()],
+        )
+        .unwrap();
+        crate::auth::save_account(
+            &mut db,
+            "catalog",
+            "",
+            &crate::auth::AccountAccess {
+                account: "fixture".into(),
+                label: None,
+                all_agents: true,
+                agents: vec![],
+            },
+            Some(&AccountSecret::Header {
+                value: "fixture-managed-key".into(),
+            }),
+        )
+        .unwrap();
+        let db = Arc::new(Mutex::new(db));
+        let result = crate::diagnostics::TURN
+            .scope(
+                43,
+                call(
+                    &db,
+                    None,
+                    ("C1", "1"),
+                    &json!({
+                        "action":"request","connection":"catalog","method":"GET","path":"/products",
+                        "query":{"key":"fixture-caller-key"}
+                    }),
+                ),
+            )
+            .await;
+        assert_eq!(
+            result,
+            json!({"error":"credential_query_parameter_reserved"})
+        );
+        let response = crate::metrics::scrape(axum::extract::State(db)).await;
+        let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        assert!(std::str::from_utf8(&body).unwrap().contains(
+            r#"bruce_gateway_credential_requests_total{outcome="failure",transport="http"} 1"#
+        ));
     }
 
     #[tokio::test]

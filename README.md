@@ -386,6 +386,13 @@ same managed account. For checked sessions the gateway treats checks as
 read-only and persists renewal updates. Existing file-backed connections
 need a credential provisioned through Settings.
 
+For APIs that take a key in the query string, save the raw key under a
+named `header` credential service. Set `credential_query_parameter` to the
+API's parameter name on an HTTPS HTTP connection. The gateway supplies the
+value and rejects a request that tries to set the same parameter. These
+requests use the existing `bruce_gateway_credential_requests_total{transport="http"}`
+metric.
+
 HTTP requests support explicitly configured HTTP and HTTPS origins. Use HTTP
 for endpoints on trusted private networks.
 
