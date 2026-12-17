@@ -191,23 +191,37 @@ pub async fn run(
 
 async fn attachment_cleanup(db: super::Db) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     loop {
-        let ids = crate::agent_contact::cleanup_pending(&db.lock().expect("db lock"))?;
-        for id in ids {
-            if crate::executor::cleanup_agent_attachments(&crate::agents::id(), id)
-                .await
-                .is_ok()
-            {
-                db.lock().expect("db lock").execute(
-                    "UPDATE agent_requests SET cleanup_pending=0 WHERE id=?1",
-                    [id],
-                )?;
-            } else {
-                eprintln!(
-                    "component=agent_contact stage=cleanup reason=attachment_cleanup_failed turn={id}"
-                );
+        let pending = crate::agent_contact::cleanup_pending(&db.lock().expect("db lock"));
+        match pending {
+            Ok(ids) => {
+                for id in ids {
+                    if crate::executor::cleanup_agent_attachments(&crate::agents::id(), id)
+                        .await
+                        .is_ok()
+                    {
+                        mark_attachment_cleanup(&db.lock().expect("db lock"), id);
+                    } else {
+                        eprintln!(
+                            "component=agent_contact stage=cleanup reason=attachment_cleanup_failed turn={id}"
+                        );
+                    }
+                }
             }
+            Err(_) => crate::diagnostics::event("agent_contact", "cleanup_scan", "database_error"),
         }
         tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+    }
+}
+
+fn mark_attachment_cleanup(db: &Connection, id: i64) {
+    if db
+        .execute(
+            "UPDATE agent_requests SET cleanup_pending=0 WHERE id=?1",
+            [id],
+        )
+        .is_err()
+    {
+        eprintln!("component=agent_contact stage=cleanup_complete reason=database_error turn={id}");
     }
 }
 
@@ -367,6 +381,31 @@ async fn worker(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cleanup_write_failure_preserves_retry_and_worker_can_claim_more_work() {
+        let mut db = Connection::open_in_memory().unwrap();
+        crate::init(&db).unwrap();
+        db.execute_batch(
+            "INSERT INTO updates(id,agent_id,channel,thread,request,state)
+            VALUES (1,gateway_agent(),'agent-contact','1','fixture','failed');
+            INSERT INTO agent_requests VALUES (1,'source',123,'key','fixture','[]',1);
+            CREATE TRIGGER block_cleanup BEFORE UPDATE ON agent_requests
+                BEGIN SELECT RAISE(FAIL,'fixture failure'); END;",
+        )
+        .unwrap();
+        mark_attachment_cleanup(&db, 1);
+        assert_eq!(crate::agent_contact::cleanup_pending(&db).unwrap(), vec![1]);
+        enqueue(&db, "C1", "1", "other work", None, None).unwrap();
+        assert_eq!(claim(&mut db).unwrap().unwrap().3, "other work");
+        db.execute_batch("DROP TRIGGER block_cleanup").unwrap();
+        mark_attachment_cleanup(&db, 1);
+        assert!(
+            crate::agent_contact::cleanup_pending(&db)
+                .unwrap()
+                .is_empty()
+        );
+    }
 
     #[test]
     fn claims_other_threads_while_preserving_order_in_each_thread() {
