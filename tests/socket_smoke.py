@@ -359,6 +359,7 @@ with tempfile.TemporaryDirectory() as tmp:
                 send(frame("set", "D1", "im", "12.0", SET_MODEL, user="U1"))
                 card = sent.get(timeout=8)
                 assert card["channel"] == "D1" and card["thread_ts"] == "12.0", card
+                assert f'Current value\n"{DEFAULT_MODEL}"\n\nProposed value\n"{NEXT_MODEL}"' in card["text"], card
                 buttons = card["blocks"][1]["elements"]
                 assert [b["action_id"] for b in buttons] == ["bruce_approve", "bruce_deny"]
                 approval_id = buttons[0]["value"]
@@ -394,7 +395,7 @@ with tempfile.TemporaryDirectory() as tmp:
                 click("U5", "unlisted-click", thread="16.0")
                 assert saved_model() is None
                 click("U2", "allowed-click", thread="16.0")
-                check_update("Approved. The default model is now " + NEXT_MODEL + ".")
+                check_update("Approved change to default model.")
                 click("U1", "owner-replayed-click", thread="16.0")
                 assert saved_model() == (NEXT_MODEL,)
                 seen = approval_result("16.0", "Slack decision=approved, state=approved", NEXT_MODEL)
@@ -735,7 +736,7 @@ with tempfile.TemporaryDirectory() as tmp:
             "channel": {"id": "D2"}, "message": {"thread_ts": "25.0", "ts": "10.1"},
             "actions": [{"action_id": "bruce_approve", "value": approval}]}})
         assert secondary_acks.get(timeout=8) == "approve-slack-users"
-        assert secondary_sent.get(timeout=8)["text"].startswith("Approved. The Slack allowed users")
+        assert secondary_sent.get(timeout=8)["text"].startswith("Approved change to Slack allowed users.")
         followup = secondary_sent.get(timeout=8)
         assert (followup["thread_ts"], followup["text"]) == ("25.0", "Received the approval result.")
         with sqlite3.connect(db) as conn:
