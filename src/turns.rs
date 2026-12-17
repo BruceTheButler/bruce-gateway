@@ -162,7 +162,7 @@ fn claim(c: &mut Connection) -> rusqlite::Result<Option<Job>> {
             if let Some((source, target)) = parties
                 && !crate::agent_contact::allowed(&tx, &source, &target)?
             {
-                crate::diagnostics::event("agent_contact", "claim", "contact_revoked");
+                eprintln!("component=agent_contact stage=claim reason=contact_revoked turn={id}");
                 tx.execute("UPDATE updates SET state='cancelled' WHERE id=?1", [id])?;
                 tx.commit()?;
                 return Ok(None);
@@ -202,7 +202,9 @@ async fn attachment_cleanup(db: super::Db) -> Result<(), Box<dyn std::error::Err
                     [id],
                 )?;
             } else {
-                crate::diagnostics::event("agent_contact", "cleanup", "attachment_cleanup_failed");
+                eprintln!(
+                    "component=agent_contact stage=cleanup reason=attachment_cleanup_failed turn={id}"
+                );
             }
         }
         tokio::time::sleep(std::time::Duration::from_secs(30)).await;

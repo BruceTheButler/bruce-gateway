@@ -94,7 +94,7 @@ async fn prepare(
 ) -> rusqlite::Result<Value> {
     let target = args["target_agent"].as_str().unwrap();
     let paths = args["attachments"].as_array().unwrap();
-    let refusal = {
+    let admission = (|| -> rusqlite::Result<Option<&'static str>> {
         let mut connection = db.lock().expect("db lock");
         let tx = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let turn: i64 = tx.query_row(
@@ -109,17 +109,19 @@ async fn prepare(
         } else if !allowed(&tx, source, target)? {
             Some("contact_denied")
         } else {
-            tx.execute(
+            let changed = tx.execute(
                 "UPDATE updates SET state='publishing' WHERE id=?1 AND state='preparing'",
                 [id],
             )?;
-            None
+            (changed != 1).then_some("attachment_admission_state_changed")
         };
         tx.commit()?;
-        refusal
-    };
-    if let Some(reason) = refusal {
-        return finish_preparation(db, id, reason);
+        Ok(refusal)
+    })();
+    match admission {
+        Ok(None) => {}
+        Ok(Some(reason)) => return finish_preparation(db, id, reason),
+        Err(_) => return finish_preparation(db, id, "attachment_admission_database_error"),
     }
     for (index, path) in paths.iter().enumerate() {
         if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
@@ -233,18 +235,18 @@ fn send(db: &mut Connection, source: &str, turn: i64, args: &Value) -> rusqlite:
     if !allowed(&tx, source, target)? {
         return Ok(failure("contact_denied"));
     }
-    let prior: Option<(i64, String, String, String)> = tx
+    let prior: Option<(i64, String, String, String, String)> = tx
         .query_row(
-            "SELECT c.id,u.agent_id,c.message,c.manifest FROM agent_requests c JOIN updates u USING(id)
+            "SELECT c.id,u.agent_id,c.message,c.manifest,u.state FROM agent_requests c JOIN updates u USING(id)
          WHERE c.source_agent=?1 AND c.source_turn=?2 AND c.request_key=?3",
             params![source, turn, key],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?,r.get(3)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?,r.get(3)?,r.get(4)?)),
         )
         .optional()?;
-    if let Some((id, prior_target, prior_message, prior_manifest)) = prior {
+    if let Some((id, prior_target, prior_message, prior_manifest, state)) = prior {
         return Ok(
             if prior_target == target && prior_message == message && manifest == prior_manifest {
-                json!({"ok":true,"request_id":id})
+                json!({"ok":true,"request_id":id,"state":state})
             } else {
                 failure("request_key_conflict")
             },
