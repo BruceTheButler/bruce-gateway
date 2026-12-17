@@ -95,9 +95,14 @@ async fn prepare(
     let target = args["target_agent"].as_str().unwrap();
     let paths = args["attachments"].as_array().unwrap();
     if let Err(reason) = stage_attachments(db, source, target, paths, id, cancelled).await {
+        let state = if reason == "attachment_preparation_cancelled" {
+            "cancelled"
+        } else {
+            "failed"
+        };
         db.lock().expect("db lock").execute(
-            "UPDATE updates SET state='failed' WHERE id=?1 AND state='preparing'",
-            [id],
+            "UPDATE updates SET state=?2 WHERE id=?1 AND state='preparing'",
+            params![id, state],
         )?;
         return Ok(failure(reason));
     }
@@ -126,13 +131,25 @@ async fn prepare(
     }
     let mut connection = db.lock().expect("db lock");
     let tx = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    if cancelled.load(std::sync::atomic::Ordering::Relaxed) || !allowed(&tx, source, target)? {
+    let source_active: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM agent_requests a JOIN updates source ON source.id=a.source_turn
+         WHERE a.id=?1 AND source.agent_id=a.source_agent AND source.state IN ('running','voice_running'))",
+        [id], |row| row.get(0)
+    )?;
+    if cancelled.load(std::sync::atomic::Ordering::Relaxed)
+        || !source_active
+        || !allowed(&tx, source, target)?
+    {
         tx.execute(
             "UPDATE updates SET state='cancelled' WHERE id=?1 AND state='preparing'",
             [id],
         )?;
         tx.commit()?;
-        return Ok(failure("contact_denied"));
+        return Ok(failure(if source_active {
+            "contact_denied"
+        } else {
+            "attachment_preparation_cancelled"
+        }));
     }
     let mut files = Vec::new();
     for (index, path) in paths.iter().enumerate() {
@@ -161,11 +178,17 @@ async fn stage_attachments(
     use std::io::{Seek, SeekFrom};
     let mut staged = Vec::new();
     for path in paths {
+        if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err("attachment_preparation_cancelled");
+        }
         let mut file = tempfile::tempfile().map_err(|_| "attachment_stage_failed")?;
         let writer = file.try_clone().map_err(|_| "attachment_stage_failed")?;
         crate::executor::read_agent_attachment(source, path.as_str().unwrap(), writer)
             .await
             .map_err(|_| "attachment_read_failed")?;
+        if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err("attachment_preparation_cancelled");
+        }
         file.seek(SeekFrom::Start(0))
             .map_err(|_| "attachment_stage_failed")?;
         staged.push(file);
