@@ -155,11 +155,13 @@ fn claim(c: &mut Connection) -> rusqlite::Result<Option<Job>> {
             ).optional()?;
     if let Some((id, channel, ..)) = &row {
         if channel == crate::agent_contact::ORIGIN {
-            let (source, target): (String, String) = tx.query_row(
+            let parties: Option<(String, String)> = tx.query_row(
                 "SELECT c.source_agent,u.agent_id FROM agent_requests c JOIN updates u USING(id) WHERE id=?1",
                 [id], |r| Ok((r.get(0)?,r.get(1)?))
-            )?;
-            if !crate::agent_contact::allowed(&tx, &source, &target)? {
+            ).optional()?;
+            if let Some((source, target)) = parties
+                && !crate::agent_contact::allowed(&tx, &source, &target)?
+            {
                 crate::diagnostics::event("agent_contact", "claim", "contact_revoked");
                 tx.execute("UPDATE updates SET state='cancelled' WHERE id=?1", [id])?;
                 tx.commit()?;

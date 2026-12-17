@@ -71,17 +71,12 @@ pub async fn call(db: &crate::Db, turn: i64, args: &Value) -> Value {
 async fn prepare(db: &crate::Db, source: &str, args: &Value, id: i64) -> rusqlite::Result<Value> {
     let target = args["target_agent"].as_str().unwrap();
     let paths = args["attachments"].as_array().unwrap();
-    for (index, path) in paths.iter().enumerate() {
-        if crate::executor::copy_agent_attachment(source, target, path.as_str().unwrap(), id, index)
-            .await
-            .is_err()
-        {
-            db.lock().expect("db lock").execute(
-                "UPDATE updates SET state='failed' WHERE id=?1 AND state='preparing'",
-                [id],
-            )?;
-            return Ok(failure("attachment_copy_failed"));
-        }
+    if let Err(reason) = stage_attachments(db, source, target, paths, id).await {
+        db.lock().expect("db lock").execute(
+            "UPDATE updates SET state='failed' WHERE id=?1 AND state='preparing'",
+            [id],
+        )?;
+        return Ok(failure(reason));
     }
     let still_allowed = allowed(&db.lock().expect("db lock"), source, target)?;
     if !still_allowed
@@ -123,6 +118,36 @@ async fn prepare(db: &crate::Db, source: &str, args: &Value, id: i64) -> rusqlit
     )?;
     tx.commit()?;
     Ok(json!({"ok":true,"request_id":id}))
+}
+
+async fn stage_attachments(
+    db: &crate::Db,
+    source: &str,
+    target: &str,
+    paths: &[Value],
+    id: i64,
+) -> Result<(), &'static str> {
+    use std::io::{Seek, SeekFrom};
+    let mut staged = Vec::new();
+    for path in paths {
+        let mut file = tempfile::tempfile().map_err(|_| "attachment_stage_failed")?;
+        let writer = file.try_clone().map_err(|_| "attachment_stage_failed")?;
+        crate::executor::read_agent_attachment(source, path.as_str().unwrap(), writer)
+            .await
+            .map_err(|_| "attachment_read_failed")?;
+        file.seek(SeekFrom::Start(0))
+            .map_err(|_| "attachment_stage_failed")?;
+        staged.push(file);
+    }
+    if !allowed(&db.lock().expect("db lock"), source, target).map_err(|_| "database_error")? {
+        return Err("contact_denied");
+    }
+    for (index, file) in staged.into_iter().enumerate() {
+        crate::executor::write_agent_attachment(target, id, index, file)
+            .await
+            .map_err(|_| "attachment_write_failed")?;
+    }
+    Ok(())
 }
 
 pub fn cleanup_pending(db: &Connection) -> rusqlite::Result<Vec<i64>> {
