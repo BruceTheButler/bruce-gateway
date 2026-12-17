@@ -1140,7 +1140,7 @@ impl Connection {
 
 // Keep plain text available to existing callers and preserve richer MCP data
 // as inert, untrusted JSON. Tool results never cause automatic resource reads.
-fn project_tool_result(result: &Value) -> Result<Value, &'static str> {
+pub(crate) fn project_tool_result(result: &Value) -> Result<Value, &'static str> {
     let content = result["content"]
         .as_array()
         .ok_or("invalid_content_array")?;

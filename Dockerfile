@@ -64,5 +64,6 @@ USER 1000:1000
 COPY --from=codex-cli /usr/local/bin/codex /usr/local/bin/codex-code-mode-host /usr/local/bin/
 COPY --from=compile /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
 COPY --from=docker-cli /usr/local/bin/docker /usr/local/bin/docker
+COPY browser-desktop/seccomp.json /opt/bruce-browser-seccomp.json
 COPY --from=release /source/target/release/bruce-gateway /opt/bruce-gateway
 CMD ["/opt/bruce-gateway"]

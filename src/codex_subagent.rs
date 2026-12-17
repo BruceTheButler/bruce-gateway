@@ -274,10 +274,18 @@ async fn run(
                     .call(tool, &args, tools, instructions, depth)
                     .await;
                 let success = result.get("error").is_none() && result["ok"] != false;
+                let (_, content_items) = super::tool_output(
+                    result,
+                    tool == crate::browser_desktop::KEY
+                        || dispatcher
+                            .connectors
+                            .iter()
+                            .any(|server| server.find(tool).is_some()),
+                );
                 server
                     .send(json!({"id": id, "result": {
                         "success": success,
-                        "contentItems": [{"type": "inputText", "text": result.to_string()}]
+                        "contentItems": content_items
                     }}))
                     .await
                     .map_err(|_| ("turn", "tool_result_send_failed"))?;

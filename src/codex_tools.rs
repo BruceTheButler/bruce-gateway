@@ -71,6 +71,7 @@ impl ToolDispatcher<'_> {
                 "run_subagent" => subagent::call(self, args, catalog, instructions, depth).await,
                 "read_workspace_file" => subagent::read_file(args).await,
                 "sandbox_exec" => self.sandbox_exec(args).await,
+                "browser_desktop" => crate::browser_desktop::call(self.db, args).await,
                 _ => json!({"ok": false, "error": "tool is unavailable"}),
             }
         })

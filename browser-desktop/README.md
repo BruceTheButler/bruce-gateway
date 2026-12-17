@@ -1,0 +1,30 @@
+# On-demand Chrome desktop
+
+Build the browser image on the Docker host with
+`docker build -t bruce-browser:local browser-desktop`. The image targets amd64.
+Provision a private host data directory owned by UID 1000 and bind it into
+the gateway at `/run/bruce-browser-data`. This is a gateway mount. The browser
+container is created on demand by the gateway, with a bind to the agent's own
+subdirectory. The setting `browser_desktop` accepts
+`{"image":"bruce-browser:local"}` through the regular per-agent approval flow.
+The image must already be available to the host daemon.
+
+Ask the agent to open its desktop. From the laptop use
+`python3 connect.py SSH-HOST AGENT` with TigerVNC's `vncviewer` on the path.
+The SSH account needs operator access to inspect that container and read its
+VNC credential file. Run the client as the deployment operator over the LAN.
+The launcher reads the Docker-assigned loopback port and generated VNC
+credential, opens an SSH tunnel and starts TigerVNC. The agent sees only the
+port and container name. The password file stays with the private agent profile.
+
+For deployment acceptance, use the gateway tool to open a benign HTTP page,
+capture a screenshot, then click a page control and capture a second screenshot.
+Confirm the Codex turn can see the change. Join through VNC from the laptop
+and confirm it is the same tab. Recreate the browser container with the same
+bind mount and check a persistent test cookie. Verify Chrome starts with
+its sandbox enabled under the target host's Docker security configuration.
+
+The gateway ships Playwright's [Docker seccomp profile](https://github.com/microsoft/playwright/blob/v1.56.1/utils/docker/seccomp_profile.json)
+to allow Chrome's unprivileged user namespace sandbox. The target host
+must also permit unprivileged user namespaces. The container runs as
+UID 1000 and never passes Chrome's no-sandbox option.

@@ -1,0 +1,46 @@
+name: Build and verify Chrome desktop
+on:
+  pull_request:
+    paths: [browser-desktop/**, .github/workflows/browser-desktop.yml]
+  push:
+    branches: [main]
+    paths: [browser-desktop/**, .github/workflows/browser-desktop.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  browser:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Build Google Chrome desktop image
+        run: docker build -t bruce-chrome-desktop:ci browser-desktop
+      - name: Exercise CDP, desktop image delivery and input
+        shell: bash
+        run: |
+          set -euo pipefail
+          profile=$(mktemp -d)
+          trap 'docker rm -f browser-smoke >/dev/null 2>&1 || true; sudo rm -rf "$profile"' EXIT
+          sudo chown 1000:1000 "$profile"
+          docker run -d --name browser-smoke --shm-size 512m \
+            --security-opt seccomp=browser-desktop/seccomp.json \
+            --mount "type=bind,source=$profile,target=/profile" bruce-chrome-desktop:ci
+          python3 browser-desktop/smoke.py
+      - name: Publish verified browser image
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="ghcr.io/${GITHUB_REPOSITORY,,}-browser:$GITHUB_SHA"
+          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          trap 'docker logout ghcr.io >/dev/null' EXIT
+          docker tag bruce-chrome-desktop:ci "$tag"
+          docker push "$tag"

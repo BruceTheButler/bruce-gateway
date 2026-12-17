@@ -23,6 +23,7 @@ mod auth;
 mod authenticated_http;
 mod automations;
 mod behavior;
+mod browser_desktop;
 mod codex;
 mod credential_services;
 mod database;

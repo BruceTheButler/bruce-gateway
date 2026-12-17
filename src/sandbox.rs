@@ -249,6 +249,19 @@ fn valid_mount_path(value: &str) -> bool {
             .any(|c| c.is_control() || matches!(c, ',' | '"'))
 }
 
+pub(crate) async fn writable_host_bind(source: &Path) -> io::Result<String> {
+    let source = source
+        .to_str()
+        .ok_or_else(|| io::Error::other("Non-UTF-8 mount path"))?;
+    let mut binds = resolve_mounts(vec![Bind {
+        source: source.to_owned(),
+        target: "/profile".into(),
+        read_only: false,
+    }])
+    .await?;
+    Ok(binds.remove(0).source)
+}
+
 async fn resolve_mounts(mounts: Vec<Bind>) -> io::Result<Vec<Bind>> {
     if mounts.is_empty() {
         return Ok(mounts);

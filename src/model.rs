@@ -291,7 +291,18 @@ pub fn web_settings(db: &Connection) -> rusqlite::Result<Option<String>> {
     WEB_SETTINGS.read(db)
 }
 
+const BROWSER_DESKTOP: Setting = Setting {
+    key: crate::browser_desktop::KEY,
+    label: "browser desktop",
+    description: "Enable the agent's on-demand Chrome desktop with an installed Docker image. Set null to disable.",
+    value_schema: crate::browser_desktop::schema,
+    default_raw: "null",
+    decode: |raw| serde_json::from_str(&raw),
+    encode: crate::browser_desktop::encode,
+};
+
 const SETTINGS: &[Setting] = &[
+    BROWSER_DESKTOP,
     WEB_SETTINGS,
     SLACK_DENIED_METHODS,
     MODEL,
