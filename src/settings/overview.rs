@@ -176,6 +176,9 @@ fn snapshot(
         agents.push(agent);
     }
     let mut data = json!({"agents": agents, "linked": viewer.linked, "admin": viewer.admin, "version": env!("CARGO_PKG_VERSION")});
+    if page == "agents" {
+        data["deployment_sandbox_image"] = json!(crate::sandbox::deployment_image());
+    }
     if page == "configuration" && viewer.admin {
         data["settings"] = json!(crate::model::overview_settings(db, primary, false, true)?);
     }
@@ -269,6 +272,10 @@ mod tests {
         assert_eq!(get("overview", false)["agents"][0]["id"], "closed");
         assert!(get("overview", true)["agents"][0]["activity"].is_null());
         let agents = get("agents", false);
+        assert_eq!(
+            agents["deployment_sandbox_image"],
+            crate::sandbox::deployment_image()
+        );
         assert_eq!(
             agents["agents"][0]["settings"]["sandbox"]["mounts"][0]["source"],
             "/srv/archive"

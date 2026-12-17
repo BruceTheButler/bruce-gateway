@@ -152,6 +152,9 @@ function agents(data) {
     if (agent.id !== agent.name) node.append(element('p', agent.id, 'hint'));
     const settings = agent.settings;
     const sandbox = settings.sandbox ?? {};
+    const image = element('div', undefined, 'sandbox-image');
+    image.append(element('code', sandbox.image || data.deployment_sandbox_image));
+    if (!sandbox.image) image.append(element('small', 'Inherited from deployment'));
     const people = (agent.people ?? []).map(person => {
       const member = link(person.name || person.id, 'https://app.slack.com/team/' + encodeURIComponent(person.id));
       const row = element('span');
@@ -162,7 +165,7 @@ function agents(data) {
     node.append(fields([
       ['Model', settings.model],
       ['Browser desktop', settings.browser_desktop?.enabled ? settings.browser_desktop.image || 'Enabled' : 'Disabled'],
-      ['Sandbox image', sandbox.image || 'Deployment default'],
+      ['Sandbox image', image],
       ['Sandbox network', sandbox.network || 'None'],
       ['Additional mounts', mounts(sandbox.mounts)],
       ['Slack access', people.length ? list(people) : 'No members listed'],

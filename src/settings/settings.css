@@ -117,6 +117,7 @@ button.danger { color: #8a352c; }
 .gateway-fields dd { margin: .2rem 0 0; }
 .gateway-list { margin: .2rem 0; gap: .25rem; }
 .gateway-list li { border: 0; padding: .15rem 0; border-radius: 0; justify-content: start; }
+.sandbox-image small { display: block; margin-top: .2rem; color: var(--muted); }
 .mount { border-left: 2px solid var(--border); padding-left: .6rem; }
 .mount span { font-size: .85rem; }
 .mount code { display: block; }

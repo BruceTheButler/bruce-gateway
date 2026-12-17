@@ -355,14 +355,15 @@ pub async fn container() -> io::Result<String> {
     provision().await
 }
 
-fn resolve_image(override_image: Option<String>) -> String {
-    override_image
-        .or_else(|| {
-            env::var("BRUCE_SANDBOX_IMAGE")
-                .ok()
-                .filter(|image| !image.is_empty())
-        })
+pub(crate) fn deployment_image() -> String {
+    env::var("BRUCE_SANDBOX_IMAGE")
+        .ok()
+        .filter(|image| !image.is_empty())
         .unwrap_or_else(|| IMAGE.into())
+}
+
+fn resolve_image(override_image: Option<String>) -> String {
+    override_image.unwrap_or_else(deployment_image)
 }
 
 pub fn repository_image() -> io::Result<String> {
