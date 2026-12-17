@@ -3,6 +3,7 @@ use serde_json::json;
 
 pub fn recover(c: &Connection) -> rusqlite::Result<()> {
     c.execute_batch("BEGIN IMMEDIATE;
+UPDATE updates SET state='interrupted' WHERE agent_id=gateway_agent() AND channel='agent-contact' AND state='running';
 INSERT OR IGNORE INTO resumed_updates SELECT id FROM updates WHERE agent_id=gateway_agent() AND state='running';
 UPDATE updates SET state='steered' WHERE agent_id=gateway_agent() AND state='steering' AND id IN (
     SELECT s.id FROM turn_steers s JOIN updates u ON u.id=s.turn_id WHERE u.state='running'
@@ -120,6 +121,7 @@ pub fn queue_progress(
         [turn], |row| Ok((row.get::<_, String>(0)?,row.get::<_, String>(1)?)),
     ).optional()?;
     origin
+        .filter(|(channel, _)| channel != crate::agent_contact::ORIGIN)
         .map(|(channel, thread)| {
             crate::automations::queue_message(
                 c,
@@ -150,7 +152,19 @@ fn claim(c: &mut Connection) -> rusqlite::Result<Option<Job>> {
                 "SELECT id,channel,thread,request,(SELECT sender FROM update_senders WHERE id=queued.id),(SELECT tagged FROM shared_updates WHERE id=queued.id),automation_run IS NOT NULL,(SELECT destination FROM automation_runs WHERE id=queued.automation_run) FROM updates AS queued WHERE queued.agent_id=gateway_agent() AND state='queued' AND NOT EXISTS (SELECT 1 FROM updates AS active WHERE active.agent_id=queued.agent_id AND active.channel=queued.channel AND active.thread=queued.thread AND active.state IN ('running','cancelling')) AND NOT EXISTS (SELECT 1 FROM automation_runs current JOIN automation_runs older USING(job_id) JOIN updates prior ON prior.automation_run=older.id WHERE current.id=queued.automation_run AND older.id<current.id AND prior.state IN ('queued','running','cancelling')) ORDER BY id LIMIT 1",
                 [], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?, r.get::<_, Option<String>>(4)?, r.get::<_, Option<bool>>(5)?,r.get::<_, bool>(6)?,r.get::<_,Option<String>>(7)?)),
             ).optional()?;
-    if let Some((id, ..)) = &row {
+    if let Some((id, channel, ..)) = &row {
+        if channel == crate::agent_contact::ORIGIN {
+            let (source, target): (String, String) = tx.query_row(
+                "SELECT c.source_agent,u.agent_id FROM agent_requests c JOIN updates u USING(id) WHERE id=?1",
+                [id], |r| Ok((r.get(0)?,r.get(1)?))
+            )?;
+            if !crate::agent_contact::allowed(&tx, &source, &target)? {
+                crate::diagnostics::event("agent_contact", "claim", "contact_revoked");
+                tx.execute("UPDATE updates SET state='cancelled' WHERE id=?1", [id])?;
+                tx.commit()?;
+                return Ok(None);
+            }
+        }
         tx.execute("UPDATE updates SET state='running' WHERE id=?1", [id])?;
     }
     tx.commit()?;
@@ -257,7 +271,7 @@ async fn worker(
                     history,
                     db.clone(),
                     (&channel, &thread),
-                    crate::behavior::SlackTurn { identity, tagged, scheduled, scheduled_destination: scheduled_destination.as_deref(), api: Some(slack_api), requester: sender.as_deref() },
+                    crate::behavior::SlackTurn { identity, tagged, scheduled, scheduled_destination: scheduled_destination.as_deref(), api: (channel != crate::agent_contact::ORIGIN).then_some(slack_api), requester: sender.as_deref() },
                 )) => Some(reply),
             };
             let mut c = db.lock().expect("db lock");
@@ -304,6 +318,10 @@ async fn worker(
                     "INSERT INTO turn_replies(id,answer) VALUES (?1,?2)",
                     params![id, body],
                 )?;
+            }
+            if channel == crate::agent_contact::ORIGIN {
+                tx.commit()?;
+                continue;
             }
             crate::automations::queue_message(
                 &tx,

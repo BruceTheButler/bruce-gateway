@@ -62,6 +62,7 @@ impl ToolDispatcher<'_> {
                     )
                     .await
                 }
+                "agent_contact" => crate::agent_contact::call(self.db, self.gateway_turn, args),
                 "automation" => crate::automations::call(self.db, self.origin, args),
                 "configuration" => {
                     crate::model::config_call(self.db, args, self.models, self.origin)

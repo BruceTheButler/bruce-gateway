@@ -17,6 +17,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+mod agent_contact;
 mod agents;
 mod approvals;
 mod auth;
