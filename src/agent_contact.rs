@@ -94,87 +94,92 @@ async fn prepare(
 ) -> rusqlite::Result<Value> {
     let target = args["target_agent"].as_str().unwrap();
     let paths = args["attachments"].as_array().unwrap();
-    if let Err(reason) = stage_attachments(db, source, target, paths, id, cancelled).await {
-        let state = if reason == "attachment_preparation_cancelled" {
-            "cancelled"
-        } else {
-            "failed"
-        };
-        db.lock().expect("db lock").execute(
-            "UPDATE updates SET state=?2 WHERE id=?1 AND state='preparing'",
-            params![id, state],
-        )?;
-        return Ok(failure(reason));
-    }
-    if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
-        db.lock().expect("db lock").execute(
-            "UPDATE updates SET state='cancelled' WHERE id=?1 AND state='preparing'",
+    let staged = match stage_attachments(source, paths, cancelled).await {
+        Ok(files) => files,
+        Err(reason) => return finish_preparation(db, id, reason),
+    };
+    let refusal = {
+        let mut connection = db.lock().expect("db lock");
+        let tx = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let turn: i64 = tx.query_row(
+            "SELECT source_turn FROM agent_requests WHERE id=?1",
             [id],
+            |r| r.get(0),
         )?;
-        return Ok(failure("attachment_preparation_cancelled"));
+        let refusal = if cancelled.load(std::sync::atomic::Ordering::Relaxed)
+            || !source_active(&tx, source, turn)?
+        {
+            Some("attachment_preparation_cancelled")
+        } else if !allowed(&tx, source, target)? {
+            Some("contact_denied")
+        } else {
+            tx.execute(
+                "UPDATE updates SET state='publishing' WHERE id=?1 AND state='preparing'",
+                [id],
+            )?;
+            None
+        };
+        tx.commit()?;
+        refusal
+    };
+    if let Some(reason) = refusal {
+        return finish_preparation(db, id, reason);
     }
-    let still_allowed = allowed(&db.lock().expect("db lock"), source, target)?;
-    if !still_allowed
-        || crate::executor::publish_agent_attachments(target, id)
+    for (index, file) in staged.into_iter().enumerate() {
+        if crate::executor::write_agent_attachment(target, id, index, file)
             .await
             .is_err()
-    {
-        db.lock().expect("db lock").execute(
-            "UPDATE updates SET state='failed' WHERE id=?1 AND state='preparing'",
-            [id],
-        )?;
-        return Ok(failure(if still_allowed {
-            "attachment_publication_failed"
-        } else {
-            "contact_denied"
-        }));
+        {
+            return finish_preparation(db, id, "attachment_write_failed");
+        }
     }
-    let mut connection = db.lock().expect("db lock");
-    let tx = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    let source_active: bool = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM agent_requests a JOIN updates source ON source.id=a.source_turn
-         WHERE a.id=?1 AND source.agent_id=a.source_agent AND source.state IN ('running','voice_running'))",
-        [id], |row| row.get(0)
-    )?;
-    if cancelled.load(std::sync::atomic::Ordering::Relaxed)
-        || !source_active
-        || !allowed(&tx, source, target)?
+    if crate::executor::publish_agent_attachments(target, id)
+        .await
+        .is_err()
     {
-        tx.execute(
-            "UPDATE updates SET state='cancelled' WHERE id=?1 AND state='preparing'",
-            [id],
-        )?;
-        tx.commit()?;
-        return Ok(failure(if source_active {
-            "contact_denied"
-        } else {
-            "attachment_preparation_cancelled"
-        }));
+        return finish_preparation(db, id, "attachment_publication_failed");
     }
     let mut files = Vec::new();
     for (index, path) in paths.iter().enumerate() {
         files.push(json!({"filename":path.as_str().unwrap().rsplit('/').next(),
             "path":format!("tmp/agent-requests/{id}/{index}")}));
     }
-    tx.execute(
-        "UPDATE updates SET state='queued',request=request || ?2 WHERE id=?1 AND state='preparing'",
+    db.lock().expect("db lock").execute(
+        "UPDATE updates SET state='queued',request=request || ?2 WHERE id=?1 AND state='publishing'",
         params![
             id,
             format!("\n\nRequest attachments (JSON): {}", json!(files))
         ],
     )?;
-    tx.commit()?;
     Ok(json!({"ok":true,"request_id":id}))
 }
 
+fn source_active(db: &Connection, source: &str, turn: i64) -> rusqlite::Result<bool> {
+    db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM updates WHERE id=?1 AND agent_id=?2
+         AND state IN ('running','voice_running'))",
+        params![turn, source],
+        |row| row.get(0),
+    )
+}
+
+fn finish_preparation(db: &crate::Db, id: i64, reason: &'static str) -> rusqlite::Result<Value> {
+    let state = match reason {
+        "attachment_preparation_cancelled" | "contact_denied" => "cancelled",
+        _ => "failed",
+    };
+    db.lock().expect("db lock").execute(
+        "UPDATE updates SET state=?2 WHERE id=?1 AND state IN ('preparing','publishing')",
+        params![id, state],
+    )?;
+    Ok(failure(reason))
+}
+
 async fn stage_attachments(
-    db: &crate::Db,
     source: &str,
-    target: &str,
     paths: &[Value],
-    id: i64,
     cancelled: &std::sync::atomic::AtomicBool,
-) -> Result<(), &'static str> {
+) -> Result<Vec<std::fs::File>, &'static str> {
     use std::io::{Seek, SeekFrom};
     let mut staged = Vec::new();
     for path in paths {
@@ -193,18 +198,7 @@ async fn stage_attachments(
             .map_err(|_| "attachment_stage_failed")?;
         staged.push(file);
     }
-    if !allowed(&db.lock().expect("db lock"), source, target).map_err(|_| "database_error")? {
-        return Err("contact_denied");
-    }
-    for (index, file) in staged.into_iter().enumerate() {
-        if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
-            return Err("attachment_preparation_cancelled");
-        }
-        crate::executor::write_agent_attachment(target, id, index, file)
-            .await
-            .map_err(|_| "attachment_write_failed")?;
-    }
-    Ok(())
+    Ok(staged)
 }
 
 pub fn cleanup_pending(db: &Connection) -> rusqlite::Result<Vec<i64>> {
@@ -269,6 +263,9 @@ fn send(db: &mut Connection, source: &str, turn: i64, args: &Value) -> rusqlite:
             },
         );
     }
+    if !source_active(&tx, source, turn)? {
+        return Ok(failure("source_turn_inactive"));
+    }
     let task = format!("Agent request from {source}. Reply to the requesting agent.\n\n{message}");
     tx.execute(
         "INSERT INTO updates(agent_id,channel,thread,request,state) VALUES (?1,?2,'',?3,?4)",
@@ -319,6 +316,28 @@ fn status(db: &Connection, source: &str, args: &Value) -> rusqlite::Result<Value
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn denied_requests_are_counted_in_metrics_scrape() {
+        let connection = Connection::open_in_memory().unwrap();
+        crate::init(&connection).unwrap();
+        let db = std::sync::Arc::new(std::sync::Mutex::new(connection));
+        let response = crate::diagnostics::TURN.scope(314, call(&db, 314, &json!({
+            "action":"send", "target_agent":"unregistered", "message":"fixture private content",
+            "request_key":"private fixture key"
+        }))).await;
+        assert_eq!(response["error"], "request_unavailable");
+        let response = crate::metrics::scrape(axum::extract::State(db)).await;
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body = std::str::from_utf8(&body).unwrap();
+        assert!(
+            body.contains("bruce_gateway_agent_contact_operations_total{outcome=\"rejected\"} 1")
+        );
+        assert!(body.contains("bruce_gateway_agent_contact_queued 0"));
+        assert!(!body.contains("fixture private content"));
+    }
+
     #[test]
     fn directional_grant_deduplicates_and_protects_reply() {
         let target = crate::agents::id();
@@ -330,6 +349,12 @@ mod tests {
             send(&mut db, source, 1, &args).unwrap()["error"],
             "contact_denied"
         );
+        db.execute(
+            "INSERT INTO updates(id,agent_id,channel,thread,request,state)
+            VALUES (1,?1,'C1','1','test','running')",
+            [source],
+        )
+        .unwrap();
         let grants = json!({source:[target]});
         db.execute(
             "INSERT INTO settings VALUES ('agent_contacts',?1)",

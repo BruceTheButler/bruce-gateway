@@ -4,7 +4,7 @@ use serde_json::json;
 pub fn recover(c: &Connection) -> rusqlite::Result<()> {
     c.execute_batch("BEGIN IMMEDIATE;
 UPDATE updates SET state='interrupted' WHERE agent_id=gateway_agent() AND channel='agent-contact' AND state='running';
-UPDATE updates SET state='failed' WHERE channel='agent-contact' AND state='preparing' AND id IN (SELECT id FROM agent_requests WHERE source_agent=gateway_agent());
+UPDATE updates SET state='failed' WHERE channel='agent-contact' AND state IN ('preparing','publishing') AND id IN (SELECT id FROM agent_requests WHERE source_agent=gateway_agent());
 INSERT OR IGNORE INTO resumed_updates SELECT id FROM updates WHERE agent_id=gateway_agent() AND state='running';
 UPDATE updates SET state='steered' WHERE agent_id=gateway_agent() AND state='steering' AND id IN (
     SELECT s.id FROM turn_steers s JOIN updates u ON u.id=s.turn_id WHERE u.state='running'
