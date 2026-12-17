@@ -120,12 +120,12 @@ async fn prepare(
     })();
     match admission {
         Ok(None) => {}
-        Ok(Some(reason)) => return finish_preparation(db, id, reason),
-        Err(_) => return finish_preparation(db, id, "attachment_admission_database_error"),
+        Ok(Some(reason)) => return finish_preparation(db, id, reason).await,
+        Err(_) => return finish_preparation(db, id, "attachment_admission_database_error").await,
     }
     for (index, path) in paths.iter().enumerate() {
         if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
-            return finish_preparation(db, id, "attachment_preparation_cancelled");
+            return finish_preparation(db, id, "attachment_preparation_cancelled").await;
         }
         if let Err(reason) = crate::executor::copy_agent_attachment(
             source,
@@ -136,35 +136,51 @@ async fn prepare(
         )
         .await
         {
-            return finish_preparation(db, id, reason);
+            return finish_preparation(db, id, reason).await;
         }
     }
     if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
-        return finish_preparation(db, id, "attachment_preparation_cancelled");
+        return finish_preparation(db, id, "attachment_preparation_cancelled").await;
     }
     if crate::executor::publish_agent_attachments(target, id)
         .await
         .is_err()
     {
-        return finish_preparation(db, id, "attachment_publication_failed");
+        return finish_preparation(db, id, "attachment_publication_failed").await;
     }
     let mut files = Vec::new();
     for (index, path) in paths.iter().enumerate() {
         files.push(json!({"filename":path.as_str().unwrap().rsplit('/').next(),
             "path":format!("tmp/agent-requests/{id}/{index}")}));
     }
-    let update = db.lock().expect("db lock").execute(
-        "UPDATE updates SET state='queued',request=request || ?2 WHERE id=?1 AND state='publishing'",
-        params![id, format!("\n\nRequest attachments (JSON): {}", json!(files))],
-    );
-    if !matches!(update, Ok(1)) {
-        if crate::executor::cleanup_agent_attachments(target, id)
-            .await
-            .is_err()
+    let queued = (|| -> rusqlite::Result<Result<(), &'static str>> {
+        let mut connection = db.lock().expect("db lock");
+        let tx = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let turn: i64 = tx.query_row(
+            "SELECT source_turn FROM agent_requests WHERE id=?1",
+            [id],
+            |r| r.get(0),
+        )?;
+        if cancelled.load(std::sync::atomic::Ordering::Relaxed)
+            || !source_active(&tx, source, turn)?
         {
-            crate::diagnostics::event("agent_contact", "cleanup", "attachment_cleanup_failed");
+            return Ok(Err("attachment_preparation_cancelled"));
         }
-        return finish_preparation(db, id, "attachment_queue_update_failed");
+        if !allowed(&tx, source, target)? {
+            return Ok(Err("contact_denied"));
+        }
+        let updated = tx.execute(
+            "UPDATE updates SET state='queued',request=request || ?2 WHERE id=?1 AND state='publishing'",
+            params![id, format!("\n\nRequest attachments (JSON): {}", json!(files))],
+        )?;
+        if updated != 1 {
+            return Ok(Err("attachment_queue_update_failed"));
+        }
+        tx.commit()?;
+        Ok(Ok(()))
+    })();
+    if let Err(reason) = queued.unwrap_or(Err("attachment_queue_update_failed")) {
+        return finish_preparation(db, id, reason).await;
     }
     Ok(json!({"ok":true,"request_id":id}))
 }
@@ -178,16 +194,28 @@ fn source_active(db: &Connection, source: &str, turn: i64) -> rusqlite::Result<b
     )
 }
 
-fn finish_preparation(db: &crate::Db, id: i64, reason: &'static str) -> rusqlite::Result<Value> {
+async fn finish_preparation(
+    db: &crate::Db,
+    id: i64,
+    reason: &'static str,
+) -> rusqlite::Result<Value> {
     let state = match reason {
         "attachment_preparation_cancelled" | "contact_denied" => "cancelled",
         _ => "failed",
     };
-    db.lock().expect("db lock").execute(
-        "UPDATE updates SET state=?2 WHERE id=?1 AND state IN ('preparing','publishing')",
-        params![id, state],
-    )?;
-    Ok(failure(reason))
+    loop {
+        let result = db.lock().expect("db lock").execute(
+            "UPDATE updates SET state=?2 WHERE id=?1 AND state IN ('preparing','publishing')",
+            params![id, state],
+        );
+        if result.is_ok() {
+            return Ok(failure(reason));
+        }
+        eprintln!(
+            "component=agent_contact stage=terminal_transition reason=database_error turn={id}"
+        );
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    }
 }
 
 pub fn cleanup_pending(db: &Connection) -> rusqlite::Result<Vec<i64>> {
