@@ -3,11 +3,11 @@ use super::*;
 pub fn spec() -> Value {
     json!({
         "type":"function","name":"integration_credentials",
-        "description":"List managed credentials, edit labels and agent access, or delete credentials. Create a managed bearer credential and write it to a new private workspace file, or list, update or delete managed credentials. Updates and deletions require Slack approval. Never pass secrets. For manual secret entry use connect_integration.",
+        "description":"List managed credentials, edit labels and agent access, or delete credentials. Create a managed bearer credential and write it to a new private workspace file, import an existing bearer token or API key from a private workspace file, or list, update or delete managed credentials. Updates and deletions require Slack approval. Never pass secrets. For manual secret entry use connect_integration.",
         "inputSchema":{"type":"object","additionalProperties":false,"required":["action"],"properties":{
-            "action":{"type":"string","enum":["create","list","update","delete"]},
+            "action":{"type":"string","enum":["create","import","list","update","delete"]},
             "connector":{"type":"string"},
-            "path":{"type":"string","description":"For create, a new private file under /workspace"},
+            "path":{"type":"string","description":"Private file under /workspace. Create writes a new file. Import reads an existing file."},
             "account":{"type":"string","description":"Stable account ID from list"},
             "label":{"type":"string"},
             "all_agents":{"type":"boolean"},
@@ -54,6 +54,25 @@ pub async fn call(db: &crate::Db, turn: i64, origin: (&str, &str), args: &Value)
                 turn,
             )
             .await);
+        }
+        if input.action == "import" {
+            let connector = input.connector.ok_or(invalid)?;
+            let path = input.path.ok_or(invalid)?;
+            if input.account.is_some() || input.all_agents.is_some() || input.agents.is_some() {
+                return Err(invalid);
+            }
+            let result =
+                crate::workspace_token::import(db, &connector, &path, input.label, turn).await;
+            crate::metrics::credential_request(db, "import_workspace_token", result.is_ok());
+            return Ok(result.unwrap_or_else(|reason| {
+                crate::diagnostics::detail(
+                    "credentials",
+                    "import_workspace_token",
+                    reason,
+                    format_args!("gateway_turn={turn}"),
+                );
+                json!({"ok":false,"error":reason})
+            }));
         }
         if input.path.is_some() {
             return Err(invalid);
@@ -181,6 +200,19 @@ mod tests {
         assert!(
             !crate::model::credential_admin_enabled(&db.lock().unwrap(), "other-agent").unwrap()
         );
+
+        let invalid_import = json!({"action":"import","connector":"fixture","path":"../outside"});
+        assert_eq!(
+            call(&db, 728, origins[0], &invalid_import).await["error"],
+            "invalid_workspace_path"
+        );
+        let response = crate::metrics::scrape(axum::extract::State(db.clone())).await;
+        let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        assert!(std::str::from_utf8(&body).unwrap().contains(
+            r#"bruce_gateway_credential_requests_total{outcome="failure",transport="import_workspace_token"} 1"#
+        ));
 
         for origin in origins {
             assert_eq!(call(&db, 1, origin, &args).await["agent"], agent);

@@ -282,7 +282,12 @@ fn credential_request_metrics(db: &Connection, registry: &Registry) -> rusqlite:
         &["transport", "outcome"],
     )
     .unwrap();
-    for transport in ["http", "https_git", "create_workspace_token"] {
+    for transport in [
+        "http",
+        "https_git",
+        "create_workspace_token",
+        "import_workspace_token",
+    ] {
         for outcome in ["success", "failure"] {
             let count = db.query_row(
                 "SELECT COALESCE((SELECT count FROM credential_request_metrics WHERE transport=?1 AND outcome=?2),0)",

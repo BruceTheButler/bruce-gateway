@@ -183,12 +183,23 @@ pub fn save_account(
     access: &AccountAccess,
     secret: Option<&AccountSecret>,
 ) -> rusqlite::Result<()> {
-    use rusqlite::{TransactionBehavior, params};
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    save_account_in_transaction(&tx, service, endpoint, access, secret)?;
+    tx.commit()
+}
+
+pub fn save_account_in_transaction(
+    tx: &rusqlite::Transaction<'_>,
+    service: &str,
+    endpoint: &str,
+    access: &AccountAccess,
+    secret: Option<&AccountSecret>,
+) -> rusqlite::Result<()> {
+    use rusqlite::params;
     let secret = secret
         .map(serde_json::to_string)
         .transpose()
         .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
-    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     if let Some(secret) = secret {
         tx.execute(
             "INSERT INTO integration_accounts (service,endpoint,account,secret,all_agents,label) VALUES (?1,?2,?3,?4,?5,?6)
@@ -211,7 +222,7 @@ pub fn save_account(
             params![service, endpoint, access.account, agent],
         )?;
     }
-    tx.commit()
+    Ok(())
 }
 
 pub fn delete_account(

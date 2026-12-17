@@ -496,6 +496,13 @@ an integration, configure its named bearer service and select the account ID.
 The primary `/metrics` listener reports creation attempts in
 `bruce_gateway_credential_requests_total{transport="create_workspace_token"}`.
 
+Use `import` with `connector` and `path` to save an existing token or API key
+to a configured bearer or header service. The source must be a private regular
+file in the calling agent's workspace. The tool returns account metadata and
+grants access to that agent. Remove the staging file after a successful import.
+The primary `/metrics` listener reports attempts under
+`bruce_gateway_credential_requests_total{transport="import_workspace_token"}`.
+
 ## Native voice
 
 Bruce’s native app can use the Settings listener through its Cloudflare Access

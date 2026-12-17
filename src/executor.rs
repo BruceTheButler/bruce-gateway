@@ -350,6 +350,94 @@ fn workspace_token_exit(
     Err(reason)
 }
 
+pub async fn read_workspace_token(
+    path: &str,
+    turn: i64,
+) -> std::result::Result<Vec<u8>, &'static str> {
+    const LIMIT: usize = 4096;
+    let (status, (bytes, truncated), (stderr, _)) = crate::diagnostics::TURN
+        .scope(
+            turn,
+            run(
+                &[
+                    "/usr/bin/python3",
+                    "-I",
+                    "-c",
+                    r#"
+import os
+import stat
+import sys
+
+def mount_id(fd):
+    with open(f"/proc/self/fdinfo/{fd}") as info:
+        return next(line for line in info if line.startswith("mnt_id:"))
+
+try:
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    directory = os.open("/workspace", flags)
+    workspace_mount = mount_id(directory)
+    parents = sys.argv[1].split("/")
+    name = parents.pop()
+    for part in parents:
+        child = os.open(part, flags, dir_fd=directory)
+        os.close(directory)
+        directory = child
+        if mount_id(directory) != workspace_mount:
+            sys.exit(24)
+    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+    with os.fdopen(fd, "rb") as source:
+        info = os.fstat(fd)
+        if (mount_id(fd) != workspace_mount or not stat.S_ISREG(info.st_mode)
+                or info.st_uid != os.geteuid() or info.st_nlink != 1
+                or info.st_mode & 0o077):
+            sys.exit(24)
+        sys.stdout.buffer.write(source.read(int(sys.argv[2]) + 1))
+except FileNotFoundError:
+    sys.exit(26)
+except OSError:
+    sys.exit(22)
+"#,
+                    path,
+                    &LIMIT.to_string(),
+                ],
+                None,
+                Some(15),
+                LIMIT,
+                None,
+            ),
+        )
+        .await
+        .map_err(|_| "workspace_token_reader_failed")?;
+    workspace_token_read_outcome(status.code(), truncated, &stderr, turn)?;
+    Ok(bytes)
+}
+
+fn workspace_token_read_outcome(
+    code: Option<i32>,
+    truncated: bool,
+    stderr: &[u8],
+    turn: i64,
+) -> std::result::Result<(), &'static str> {
+    let reason = match code {
+        Some(0) if truncated => "workspace_token_too_large",
+        Some(0) => return Ok(()),
+        Some(22) => "workspace_token_file_unreadable",
+        Some(24) => "workspace_token_file_not_private",
+        Some(26) => "workspace_token_file_missing",
+        Some(124) => "workspace_token_reader_timeout",
+        Some(137) | None => "workspace_token_reader_killed",
+        Some(126 | 127) => "workspace_token_reader_command_unavailable",
+        _ => failure_class(stderr),
+    };
+    crate::diagnostics::detail(
+        "credentials",
+        "workspace_token_reader",
+        reason,
+        format_args!("gateway_turn={turn} exit_code={code:?}"),
+    );
+    Err(reason)
+}
+
 pub async fn read_upload(path: &str) -> Result<Vec<u8>> {
     let path = path.strip_prefix("/workspace/").unwrap_or(path);
     if path.is_empty()
@@ -382,6 +470,30 @@ pub async fn read_upload(path: &str) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn workspace_token_reader_distinguishes_file_and_sandbox_failures() {
+        for (exit, stderr, expected) in [
+            (
+                22,
+                "fixture-private-payload",
+                "workspace_token_file_unreadable",
+            ),
+            (124, "", "workspace_token_reader_timeout"),
+            (137, "", "workspace_token_reader_killed"),
+            (127, "", "workspace_token_reader_command_unavailable"),
+            (
+                1,
+                "No such container: fixture-private-payload",
+                "sandbox_container_unavailable",
+            ),
+        ] {
+            assert_eq!(
+                workspace_token_read_outcome(Some(exit), false, stderr.as_bytes(), 729),
+                Err(expected)
+            );
+        }
+    }
 
     #[test]
     fn workspace_writer_reports_cleanup_and_write_errors() {

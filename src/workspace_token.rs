@@ -35,16 +35,7 @@ async fn create(
     use crate::auth::{AccountAccess, AccountSecret};
     let input: Input =
         serde_json::from_value(args.clone()).map_err(|_| ("invalid_arguments", None))?;
-    let path = input
-        .path
-        .strip_prefix("/workspace/")
-        .unwrap_or(&input.path);
-    if path.len() > 4096
-        || path.contains('\0')
-        || path.split('/').any(|part| matches!(part, "" | "." | ".."))
-    {
-        return Err(("invalid_workspace_path", None));
-    }
+    let path = workspace_path(&input.path).map_err(|reason| (reason, None))?;
     if !crate::credential_services::valid_name(&input.service) {
         return Err(("invalid_credential_service_name", None));
     }
@@ -102,11 +93,133 @@ async fn create(
     }
 }
 
+fn workspace_path(path: &str) -> Result<&str, &'static str> {
+    let path = path.strip_prefix("/workspace/").unwrap_or(path);
+    if path.len() > 4096
+        || path.contains('\0')
+        || path.split('/').any(|part| matches!(part, "" | "." | ".."))
+    {
+        return Err("invalid_workspace_path");
+    }
+    Ok(path)
+}
+
+pub async fn import(
+    db: &crate::Db,
+    service: &str,
+    path: &str,
+    label: Option<String>,
+    turn: i64,
+) -> Result<Value, &'static str> {
+    let path = workspace_path(path)?;
+    if !crate::credential_services::valid_name(service) {
+        return Err("invalid_credential_service_name");
+    }
+    let bytes = crate::executor::read_workspace_token(path, turn).await?;
+    let value = String::from_utf8(bytes).map_err(|_| "invalid_workspace_token")?;
+    let value = value
+        .strip_suffix("\r\n")
+        .or_else(|| value.strip_suffix('\n'))
+        .unwrap_or(&value);
+    if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_graphic()) {
+        return Err("invalid_workspace_token");
+    }
+
+    store_import(db, service, value, label)
+}
+
+fn store_import(
+    db: &crate::Db,
+    service: &str,
+    value: &str,
+    label: Option<String>,
+) -> Result<Value, &'static str> {
+    use crate::auth::{AccountAccess, AccountSecret, SelectionError};
+    use crate::credential_services::{self, Kind};
+    let agent = crate::agents::id();
+    let mut db = db.lock().expect("db lock");
+    let tx = db
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|_| "credential_save_failed")?;
+    if !crate::model::credential_admin_enabled(&tx, &agent)
+        .map_err(|_| "credential_tool_grant_lookup_failed")?
+    {
+        return Err("credential_tool_disabled");
+    }
+    let service_config = credential_services::lookup(&tx, &agent, service)
+        .map_err(|_| "credential_service_lookup_failed")?
+        .ok_or("credential_service_missing")?;
+    let secret = match service_config.kind {
+        Kind::Bearer => AccountSecret::Bearer {
+            token: value.to_owned(),
+        },
+        Kind::Header => AccountSecret::Header {
+            value: value.to_owned(),
+        },
+        _ => return Err("credential_service_requires_bearer_or_header"),
+    };
+    match crate::auth::select_account(&tx, service, &agent) {
+        Ok(account) => {
+            let current = crate::auth::account_secret(&tx, service, "", &agent, &account)
+                .map_err(|_| "credential_account_lookup_failed")?;
+            if current.as_ref() == Some(&secret) {
+                return Ok(json!({"ok":true,"credential":{"service":service,"account":account}}));
+            }
+            return Err("credential_account_already_exists");
+        }
+        Err(SelectionError::Unavailable) => {}
+        Err(error) => return Err(error.reason()),
+    }
+    let access = AccountAccess {
+        account: crate::auth::new_account_id(&tx).map_err(|_| "account_id_failed")?,
+        label,
+        all_agents: false,
+        agents: vec![agent],
+    };
+    crate::auth::save_account_in_transaction(&tx, service, "", &access, Some(&secret))
+        .map_err(|_| "credential_save_failed")?;
+    tx.commit().map_err(|_| "credential_save_failed")?;
+    Ok(json!({"ok":true,"credential":{"service":service,"account":access.account}}))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use axum::extract::State;
     use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn import_grants_a_header_key_only_to_the_calling_agent() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        crate::init(&conn).unwrap();
+        let agent = crate::agents::id();
+        crate::model::write_setting(
+            &conn,
+            "credential_admin_agents",
+            &json!([agent]).to_string(),
+        )
+        .unwrap();
+        crate::credential_services::seed(&conn, &agent, json!({"fixture":{"kind":"header"}}));
+        let db = Arc::new(Mutex::new(conn));
+
+        let first = store_import(&db, "fixture", "fixture-token", None).unwrap();
+        assert_eq!(
+            store_import(&db, "fixture", "fixture-token", None).unwrap(),
+            first
+        );
+        assert_eq!(
+            store_import(&db, "fixture", "new-token", None),
+            Err("credential_account_already_exists")
+        );
+        assert!(!first.to_string().contains("fixture-token"));
+        let db = db.lock().unwrap();
+        let account = crate::auth::select_account(&db, "fixture", &agent).unwrap();
+        assert!(matches!(
+            crate::auth::account_secret(&db, "fixture", "", &agent, &account).unwrap(),
+            Some(crate::auth::AccountSecret::Header { value }) if value == "fixture-token"
+        ));
+        assert!(crate::auth::select_account(&db, "fixture", "another-agent").is_err());
+    }
 
     #[tokio::test]
     async fn invalid_path_is_rejected_and_counted_on_primary_scrape() {
