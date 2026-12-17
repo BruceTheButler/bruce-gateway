@@ -20,7 +20,14 @@ pub(super) const ALL: &[super::Migration] = &[
     version_016,
     version_017,
     version_018,
+    version_019,
 ];
+
+fn version_019(db: &Connection) -> rusqlite::Result<()> {
+    db.execute_batch(
+        "ALTER TABLE automation_metrics ADD COLUMN completed_removed INTEGER NOT NULL DEFAULT 0",
+    )
+}
 
 fn version_018(db: &Connection) -> rusqlite::Result<()> {
     // Remove disabled registrations so upgrading cannot activate them.

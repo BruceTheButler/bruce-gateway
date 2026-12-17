@@ -63,7 +63,7 @@ mod tests {
     fn removes_legacy_mcp_enable_flags() {
         let db = Connection::open_in_memory().unwrap();
         configure(&db, "primary").unwrap();
-        let previous = &migrations::ALL[..migrations::ALL.len() - 1];
+        let previous = &migrations::ALL[..17];
         run_migrations(&db, previous).unwrap();
         let old = serde_json::json!({
             "on": {"executable":"on", "enabled":true},

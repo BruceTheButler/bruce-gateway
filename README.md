@@ -75,6 +75,8 @@ the proxy if the listener is published.
   scrape omits the queue series while still serving other metrics.
 - `bruce_gateway_codex_subagent_runs_total` counts delegated Codex runs across
   workers by outcome (`success`, `failure`, or `timeout`).
+- `bruce_gateway_automation_completed_removed_total` counts automation schedules
+  automatically removed after their final run and delivery attempts settle.
 - `bruce_gateway_automation_dispatch_total` reports scheduled enqueue and
   scheduler failure totals across agent workers.
 - Standard Linux `process_*` metrics describe the primary gateway process.

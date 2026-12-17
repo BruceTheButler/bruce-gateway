@@ -43,7 +43,9 @@ with tempfile.TemporaryDirectory() as tmp:
             return exc.code, exc.read()
 
     for restart in (False, True):
-        proc = subprocess.Popen([sys.argv[1]], env=env, cwd=tmp)
+        log_path = pathlib.Path(tmp) / "gateway.stderr"
+        with log_path.open("w") as log:
+            proc = subprocess.Popen([sys.argv[1]], env=env, cwd=tmp, stderr=log)
         try:
             for _ in range(100):
                 try:
@@ -84,6 +86,7 @@ with tempfile.TemporaryDirectory() as tmp:
             assert 'bruce_gateway_mcp_discovery_duration_seconds_count{outcome="partial"} 0' in metrics
             for outcome in ("success", "failure", "timeout"):
                 assert f'bruce_gateway_codex_subagent_runs_total{{outcome="{outcome}"}} 0' in metrics
+            assert "bruce_gateway_automation_completed_removed_total 0" in metrics
             for outcome in ("enqueued", "failure"):
                 assert f'bruce_gateway_automation_dispatch_total{{outcome="{outcome}"}} 0' in metrics
             for transport in ("http", "https_git"):
@@ -117,6 +120,31 @@ with tempfile.TemporaryDirectory() as tmp:
                         metrics = response.read().decode()
                     if ('bruce_gateway_automation_dispatch_total{outcome="failure"} 1' in metrics
                             and 'bruce_gateway_outbox_messages{state="failed"} 2' in metrics):
+                        break
+                    assert time.monotonic() < deadline, metrics
+                    time.sleep(.05)
+                with sqlite3.connect(db) as conn:
+                    conn.execute("CREATE TRIGGER block_automation_cleanup BEFORE DELETE ON automation_jobs "
+                                 "BEGIN SELECT RAISE(ABORT, 'private fixture payload'); END")
+                    conn.execute("INSERT INTO automation_jobs"
+                                 "(agent_id,definition,channel,thread,enabled,last_turn) "
+                                 "VALUES ('bruce','{}','D1','1.0',1,101)")
+                deadline = time.monotonic() + 5
+                while True:
+                    logs = log_path.read_text()
+                    if "component=automation stage=remove_completed outcome=database_error" in logs:
+                        assert "private fixture payload" not in logs
+                        break
+                    assert time.monotonic() < deadline, logs
+                    time.sleep(.05)
+                with sqlite3.connect(db) as conn:
+                    assert conn.execute("SELECT COUNT(*) FROM automation_jobs").fetchone() == (2,)
+                    conn.execute("DROP TRIGGER block_automation_cleanup")
+                deadline = time.monotonic() + 5
+                while True:
+                    with opener.open(base + "/metrics", timeout=2) as response:
+                        metrics = response.read().decode()
+                    if "bruce_gateway_automation_completed_removed_total 1" in metrics:
                         break
                     assert time.monotonic() < deadline, metrics
                     time.sleep(.05)

@@ -251,23 +251,27 @@ fn apply(
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             json!({"automations":rows})
         }
-        Action::Get { id, outbox_id } => match job(&tx, id)? {
-            Some(job) => {
-                let turn = job.last_turn;
-                let mut result = view(&tx, job)?;
-                let messages = tx.prepare(
-                    "SELECT o.id,o.state,o.receipt FROM outbox o JOIN automation_runs r ON r.id=o.automation_run
-                     WHERE r.job_id=?1 AND o.agent_id=gateway_agent()
-                       AND ((?3 IS NULL AND r.id=?2) OR o.id=?3) ORDER BY o.id DESC LIMIT 20"
-                )?
-                    .query_map(params![id,turn,outbox_id], |row| Ok(json!({"outbox_id":row.get::<_,i64>(0)?,
-                        "state":row.get::<_,String>(1)?,"ts":row.get::<_,Option<String>>(2)?})))?
-                    .collect::<rusqlite::Result<Vec<_>>>()?;
-                result["recent_delivery"] = json!(messages);
-                result
+        Action::Get { id, outbox_id } => {
+            let job = job(&tx, id)?;
+            let last_turn = job.as_ref().and_then(|job| job.last_turn);
+            let messages = tx.prepare(
+                "SELECT o.id,o.state,o.receipt FROM outbox o JOIN automation_runs r ON r.id=o.automation_run
+                 WHERE r.job_id=?1 AND o.agent_id=gateway_agent()
+                   AND ((?3 IS NULL AND r.id=?2) OR o.id=?3) ORDER BY o.id DESC LIMIT 20"
+            )?
+                .query_map(params![id,last_turn,outbox_id], |row| Ok(json!({"outbox_id":row.get::<_,i64>(0)?,
+                    "state":row.get::<_,String>(1)?,"ts":row.get::<_,Option<String>>(2)?})))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            match job {
+                Some(job) => {
+                    let mut result = view(&tx, job)?;
+                    result["recent_delivery"] = json!(messages);
+                    result
+                }
+                None if !messages.is_empty() => json!({"id":id,"recent_delivery":messages}),
+                None => json!({"error":"Automation not found."}),
             }
-            None => json!({"error":"Automation not found."}),
-        },
+        }
         Action::Create { definition } => {
             if origin.0 == crate::voice::ORIGIN && definition.delivery.channel().is_none() {
                 crate::diagnostics::event("automation", "create", "voice_delivery_unavailable");
@@ -469,6 +473,38 @@ fn enqueue_job(c: &mut Connection, id: i64, cutoff: i64) -> rusqlite::Result<()>
     tx.commit()
 }
 
+fn remove_completed(c: &mut Connection) -> rusqlite::Result<()> {
+    let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let removed = tx.execute(
+        "DELETE FROM automation_jobs
+         WHERE agent_id=gateway_agent() AND next_due IS NULL AND last_turn IS NOT NULL
+           AND schedule_error IS NULL
+           AND NOT EXISTS (
+             SELECT 1 FROM automation_runs r JOIN updates u ON u.automation_run=r.id
+             WHERE r.job_id=automation_jobs.id AND u.state IN ('queued','running','cancelling')
+           )
+           AND NOT EXISTS (
+             SELECT 1 FROM automation_runs r JOIN outbox o ON o.automation_run=r.id
+             WHERE r.job_id=automation_jobs.id AND o.state IN ('pending','sending')
+           )
+           AND NOT EXISTS (
+             SELECT 1 FROM automation_runs r
+             JOIN outbox o ON o.automation_run=r.id
+             JOIN config_approvals a ON a.outbox_id=o.id
+             WHERE r.job_id=automation_jobs.id AND a.status IN ('pending','authorized','pushing')
+           )",
+        [],
+    )?;
+    if removed > 0 {
+        tx.execute(
+            "INSERT INTO automation_metrics(agent_id,completed_removed) VALUES (gateway_agent(),?1)
+             ON CONFLICT(agent_id) DO UPDATE SET completed_removed=completed_removed+excluded.completed_removed",
+            [removed as i64],
+        )?;
+    }
+    tx.commit()
+}
+
 fn record_failure(c: &Connection) {
     if c.execute(
         "INSERT INTO automation_metrics(agent_id,failures) VALUES (gateway_agent(),1)
@@ -487,6 +523,15 @@ pub async fn run(db: crate::Db) {
             let mut c = db.lock().expect("db lock");
             if enqueue_due(&mut c, crate::unix() as i64).is_err() {
                 crate::diagnostics::event("automation", "enqueue_due", "database_error");
+                record_failure(&c);
+            }
+            if let Err(error) = remove_completed(&mut c) {
+                crate::diagnostics::detail(
+                    "automation",
+                    "remove_completed",
+                    "database_error",
+                    format_args!("sqlite_code={:?}", error.sqlite_error_code()),
+                );
                 record_failure(&c);
             }
         }
@@ -644,6 +689,86 @@ mod tests {
     }
 
     #[test]
+    fn exhausted_schedule_is_removed_after_delivery_settles() {
+        let mut c = Connection::open_in_memory().unwrap();
+        crate::init(&c).unwrap();
+        let schedule = Schedule::Once {
+            at: "1970-01-01T00:00:05Z".into(),
+        };
+        let finished = create(&mut c, schedule.clone(), Delivery::Thread);
+        let paused = create(&mut c, schedule, Delivery::Thread);
+        apply(&mut c, ("D1", "1.0"), Action::Pause { id: paused }, 0).unwrap();
+        enqueue_due(&mut c, 10).unwrap();
+        remove_completed(&mut c).unwrap();
+        let turn = job(&c, finished).unwrap().unwrap().last_turn.unwrap();
+        c.execute("UPDATE updates SET state='answered' WHERE id=?1", [turn])
+            .unwrap();
+        let outbox_id = queue_message(&c, Some(turn), ("D1", "1.0"), "Done", None, None).unwrap();
+        remove_completed(&mut c).unwrap();
+        assert!(job(&c, finished).unwrap().is_some());
+        c.execute("UPDATE outbox SET state='sent' WHERE id=?1", [outbox_id])
+            .unwrap();
+
+        crate::database::configure(&c, "another-agent").unwrap();
+        remove_completed(&mut c).unwrap();
+        crate::database::configure(&c, &crate::agents::id()).unwrap();
+        assert!(job(&c, finished).unwrap().is_some());
+        remove_completed(&mut c).unwrap();
+        remove_completed(&mut c).unwrap();
+        assert!(job(&c, finished).unwrap().is_none());
+        assert!(job(&c, paused).unwrap().is_some());
+        let receipt = apply(
+            &mut c,
+            ("D1", "1.0"),
+            Action::Get {
+                id: finished,
+                outbox_id: Some(outbox_id),
+            },
+            10,
+        )
+        .unwrap();
+        assert_eq!(receipt["recent_delivery"][0]["state"], "sent");
+        assert_eq!(
+            c.query_row(
+                "SELECT completed_removed FROM automation_metrics",
+                [],
+                |row| row.get::<_, i64>(0)
+            )
+            .unwrap(),
+            1
+        );
+    }
+
+    #[test]
+    fn a_schedule_error_remains_visible_after_the_run_settles() {
+        let mut c = Connection::open_in_memory().unwrap();
+        crate::init(&c).unwrap();
+        let id = create(
+            &mut c,
+            Schedule::Cron {
+                expression: "* * * * *".into(),
+                timezone: "UTC".into(),
+            },
+            Delivery::Thread,
+        );
+        enqueue_due(&mut c, 60).unwrap();
+        let turn = job(&c, id).unwrap().unwrap().last_turn.unwrap();
+        c.execute("UPDATE updates SET state='silent' WHERE id=?1", [turn])
+            .unwrap();
+        c.execute(
+            "UPDATE automation_jobs SET next_due=NULL, enabled=0, schedule_error='no_future_occurrence'
+             WHERE id=?1",
+            [id],
+        )
+        .unwrap();
+        remove_completed(&mut c).unwrap();
+        assert_eq!(
+            job(&c, id).unwrap().unwrap().schedule_error.as_deref(),
+            Some("no_future_occurrence")
+        );
+    }
+
+    #[test]
     fn an_invalid_job_records_failure_without_blocking_other_due_jobs() {
         let mut c = Connection::open_in_memory().unwrap();
         crate::init(&c).unwrap();
@@ -727,6 +852,17 @@ mod tests {
             [root.0],
         )
         .unwrap();
+        c.execute("UPDATE updates SET state='answered' WHERE id=?1", [turn])
+            .unwrap();
+        for status in ["authorized", "pushing", "pending"] {
+            c.execute(
+                "UPDATE config_approvals SET status=?1 WHERE outbox_id=?2",
+                params![status, root.0],
+            )
+            .unwrap();
+            remove_completed(&mut c).unwrap();
+            assert!(job(&c, id).unwrap().is_some());
+        }
         let app = crate::App {
             db: std::sync::Arc::new(std::sync::Mutex::new(c)),
             secret: "test".into(),
