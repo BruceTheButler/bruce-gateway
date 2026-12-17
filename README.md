@@ -468,9 +468,9 @@ uses Slack's external upload flow. Provide `channel_id` and optionally
 ### Bruce Settings through Cloudflare Access
 
 The Settings site opens at `/settings` and lists every configured agent for
-all verified Cloudflare Access users. Recorded activity, agent setup,
-connector registrations and automation definitions are scoped to agents
-that admit the viewer’s linked Slack identity. The existing
+all verified Cloudflare Access users, alongside agent setup and connector
+registrations. Recorded activity and automation definitions are scoped to
+agents that admit the viewer’s linked Slack identity. The existing
 `web_settings.admins` list controls access to gateway-wide configuration.
 
 The overview links to dedicated Agents, Automations and Connectors pages.

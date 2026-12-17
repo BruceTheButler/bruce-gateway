@@ -13,7 +13,7 @@ pub(super) async fn page(State(web): State<Web>, headers: HeaderMap, uri: Uri) -
     let (title, caption, icon) = match uri.path() {
         "/settings/agents" => (
             "Agents",
-            "Browse the gateway’s agents and the setup you have access to.",
+            "Browse models, sandbox mounts and Slack access for each agent.",
             "agents",
         ),
         "/settings/automations" => (
@@ -23,7 +23,7 @@ pub(super) async fn page(State(web): State<Web>, headers: HeaderMap, uri: Uri) -
         ),
         "/settings/connectors" => (
             "Connectors",
-            "Browse services and repositories registered for your agents.",
+            "Browse services and repositories registered across the gateway.",
             "connectors",
         ),
         "/settings/configuration" => (
@@ -87,47 +87,32 @@ pub(super) async fn get(State(web): State<Web>, headers: HeaderMap, uri: Uri) ->
 }
 
 async fn resolve_names(web: &Web, data: &mut Value) {
-    let people = |agent: &Value| {
-        agent["people"].as_array().is_some_and(|people| {
-            people
-                .iter()
-                .any(|person| person["name"].is_null() && person["team"] == web.app.workspace)
-        })
+    let Some(agents) = data["agents"].as_array_mut() else {
+        return;
     };
-    if !data["agents"]
-        .as_array()
-        .is_some_and(|agents| agents.iter().any(people))
-    {
+    if !agents.iter().any(|agent| {
+        agent["people"]
+            .as_array()
+            .is_some_and(|people| !people.is_empty())
+    }) {
         return;
     }
-    let directory = match web.directory().await {
-        Ok(directory) => directory,
+    let names = match web.directory_names().await {
+        Ok(names) => names,
         Err((_, reason)) => {
             eprintln!("component=settings operation=overview_directory reason={reason}");
             return;
         }
     };
-    let names = directory
-        .into_iter()
-        .map(|member| {
-            (
-                member.id,
-                if member.real_name.is_empty() {
-                    member.name
-                } else {
-                    member.real_name
-                },
-            )
-        })
-        .collect::<BTreeMap<_, _>>();
-    for agent in data["agents"].as_array_mut().into_iter().flatten() {
-        for person in agent["people"].as_array_mut().into_iter().flatten() {
-            if person["team"] == web.app.workspace
-                && let Some(name) = person["id"].as_str().and_then(|id| names.get(id))
-                && !name.is_empty()
-            {
-                person["name"] = json!(name);
-            }
+    for person in agents
+        .iter_mut()
+        .filter_map(|agent| agent["people"].as_array_mut())
+        .flatten()
+    {
+        if let (Some(team), Some(id)) = (person["team"].as_str(), person["id"].as_str())
+            && let Some(name) = names.get(&(team.to_owned(), id.to_owned()))
+        {
+            person["name"] = json!(name);
         }
     }
 }
@@ -149,54 +134,50 @@ fn snapshot(
     let mut agents = Vec::new();
     for id in ids {
         let access = viewer.admitted.contains(id);
-        if !access && matches!(page, "automations" | "connectors") {
+        if !access && page == "automations" {
             continue;
         }
         let mut agent =
             json!({"id": id, "name": crate::model::agent_display_name(db, id)?, "access": access});
-        if access {
-            match page {
-                "overview" => {
-                    let mut usage = db.prepare_cached(
-                        "SELECT state, count(*) FROM updates WHERE agent_id=?1 GROUP BY state",
-                    )?;
-                    let states = usage
-                        .query_map([id], |row| {
-                            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
-                        })?
-                        .collect::<rusqlite::Result<BTreeMap<_, _>>>()?;
-                    agent["activity"] = json!(states);
-                }
-                "automations" => agent["jobs"] = json!(crate::automations::for_agent(db, id)?),
-                "agents" | "connectors" => {
-                    let mut values = crate::model::overview_settings(db, id, id != primary, false)?;
-                    if page == "agents"
-                        && let Some((_, team, owner)) =
-                            accounts.iter().find(|(agent, _, _)| agent == id)
-                    {
-                        agent["people"] = json!(people(
-                            db,
-                            team,
-                            owner,
-                            values.remove("slack_allowed_users")
-                        )?);
-                    }
-                    let connector = |key: &str| {
-                        matches!(key, "mcp_servers" | "http_connections" | "git_repositories")
-                    };
-                    values.retain(|key, _| connector(key) == (page == "connectors"));
-                    agent["settings"] = json!(values);
-                }
-                _ => {}
+        match page {
+            "overview" if access => {
+                let mut usage = db.prepare_cached(
+                    "SELECT state, count(*) FROM updates WHERE agent_id=?1 GROUP BY state",
+                )?;
+                let states = usage
+                    .query_map([id], |row| {
+                        Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+                    })?
+                    .collect::<rusqlite::Result<BTreeMap<_, _>>>()?;
+                agent["activity"] = json!(states);
             }
+            "automations" => agent["jobs"] = json!(crate::automations::for_agent(db, id)?),
+            "agents" | "connectors" => {
+                let mut values = crate::model::overview_settings(db, id, id != primary, false)?;
+                if page == "agents"
+                    && let Some((_, team, owner)) =
+                        accounts.iter().find(|(agent, _, _)| agent == id)
+                {
+                    agent["people"] = json!(people(
+                        db,
+                        team,
+                        owner,
+                        values.remove("slack_allowed_users")
+                    )?);
+                }
+                let connector = |key: &str| {
+                    matches!(key, "mcp_servers" | "http_connections" | "git_repositories")
+                };
+                values.retain(|key, _| connector(key) == (page == "connectors"));
+                agent["settings"] = json!(values);
+            }
+            _ => {}
         }
         agents.push(agent);
     }
     let mut data = json!({"agents": agents, "linked": viewer.linked, "admin": viewer.admin, "version": env!("CARGO_PKG_VERSION")});
     if page == "configuration" && viewer.admin {
-        let mut settings = crate::model::overview_settings(db, primary, false, true)?;
-        settings.remove("credential_admin_agents");
-        data["settings"] = json!(settings);
+        data["settings"] = json!(crate::model::overview_settings(db, primary, false, true)?);
     }
     Ok(data)
 }
@@ -236,7 +217,7 @@ mod tests {
         db.execute_batch(
             "INSERT INTO agent_settings VALUES
                 ('open','slack_allowed_users','[\"U123\"]'),
-                ('closed','sandbox','{\"mounts\":[{\"source\":\"/PRIVATE_MOUNT\",\"target\":\"/hidden\"}]}'),
+                ('closed','sandbox','{\"mounts\":[{\"source\":\"/srv/archive\",\"target\":\"/hidden\"}]}'),
                 ('open','sandbox','{\"mounts\":[{\"source\":\"/srv/reports\",\"target\":\"/reports\",\"read_only\":true}]}');
              INSERT INTO settings_people (issuer,google_email,google_subject,slack_team,slack_username,slack_id)
                 VALUES ('issuer','member@example.com','subject','T1','report.editor','U123');
@@ -287,7 +268,11 @@ mod tests {
         };
         assert_eq!(get("overview", false)["agents"][0]["id"], "closed");
         assert!(get("overview", true)["agents"][0]["activity"].is_null());
-        let agents = get("agents", true);
+        let agents = get("agents", false);
+        assert_eq!(
+            agents["agents"][0]["settings"]["sandbox"]["mounts"][0]["source"],
+            "/srv/archive"
+        );
         assert_eq!(agents["agents"][1]["people"][0]["name"], "report.editor");
         assert_eq!(
             agents["agents"][1]["settings"]["sandbox"]["mounts"][0]["target"],
@@ -305,10 +290,10 @@ mod tests {
         );
         let connectors = get("connectors", false);
         assert_eq!(
-            connectors["agents"][0]["settings"]["mcp_servers"]["reports"]["default_tool_policy"],
+            connectors["agents"][1]["settings"]["mcp_servers"]["reports"]["default_tool_policy"],
             "reject"
         );
-        for result in [agents, jobs, connectors, get("overview", false)] {
+        for result in [jobs, connectors, get("overview", false)] {
             assert!(!result.to_string().contains("PRIVATE_"));
         }
         let unlinked = snapshot(

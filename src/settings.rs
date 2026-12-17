@@ -307,6 +307,25 @@ impl Web {
         Ok((config, claims))
     }
 
+    async fn directory_names(
+        &self,
+    ) -> ResultWeb<std::collections::BTreeMap<(String, String), String>> {
+        Ok(self
+            .directory()
+            .await?
+            .into_iter()
+            .filter_map(|member| {
+                let team = member.team_id?;
+                let name = if member.real_name.is_empty() {
+                    member.name
+                } else {
+                    member.real_name
+                };
+                (!name.is_empty()).then_some(((team, member.id), name))
+            })
+            .collect())
+    }
+
     async fn directory(&self) -> ResultWeb<Vec<Member>> {
         let mut members = Vec::new();
         let mut cursor = String::new();

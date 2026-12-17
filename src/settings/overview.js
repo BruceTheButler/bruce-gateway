@@ -141,31 +141,28 @@ function agents(data) {
     const node = card();
     node.append(title(agent.name, agent.access ? 'You have access' : 'Restricted', agent.access));
     if (agent.id !== agent.name) node.append(element('p', agent.id, 'hint'));
-    if (agent.access) {
-      const settings = agent.settings;
-      const sandbox = settings.sandbox ?? {};
-      const people = (agent.people ?? []).map(person => {
-        const member = link(person.name || 'Unresolved Slack member', 'https://app.slack.com/team/' + encodeURIComponent(person.id));
-        if (!person.name) member.title = person.id;
-        const row = element('span');
-        row.append(member);
-        if (person.owner) row.append(' · Default member');
-        return row;
-      });
-      node.append(fields([
-        ['Model', settings.model],
-        ['Browser desktop', settings.browser_desktop?.enabled ? settings.browser_desktop.image || 'Enabled' : 'Disabled'],
-        ['Sandbox image', sandbox.image || 'Deployment default'],
-        ['Sandbox network', sandbox.network || 'None'],
-        ['Additional mounts', mounts(sandbox.mounts)],
-        ['Slack access', people.length ? list(people) : 'No members listed'],
-        ['Additional blocked Slack methods', settings.slack_denied_methods?.length ? list(settings.slack_denied_methods) : 'None'],
-      ]));
-    }
+    const settings = agent.settings;
+    const sandbox = settings.sandbox ?? {};
+    const people = (agent.people ?? []).map(person => {
+      const member = link(person.name || 'Unresolved Slack member', 'https://app.slack.com/team/' + encodeURIComponent(person.id));
+      if (!person.name) member.title = person.id;
+      const row = element('span');
+      row.append(member);
+      if (person.owner) row.append(' · Default member');
+      return row;
+    });
+    node.append(fields([
+      ['Model', settings.model],
+      ['Browser desktop', settings.browser_desktop?.enabled ? settings.browser_desktop.image || 'Enabled' : 'Disabled'],
+      ['Sandbox image', sandbox.image || 'Deployment default'],
+      ['Sandbox network', sandbox.network || 'None'],
+      ['Additional mounts', mounts(sandbox.mounts)],
+      ['Slack access', people.length ? list(people) : 'No members listed'],
+      ['Additional blocked Slack methods', settings.slack_denied_methods?.length ? list(settings.slack_denied_methods) : 'None'],
+    ]));
     grid.append(node);
   }
   content.append(grid);
-  if (!data.linked) status.append('A Settings administrator can link your Slack identity to unlock the details of agents you can use. ', link('Identity links', '/settings/identities'));
 }
 
 function schedule(value) {
@@ -275,6 +272,7 @@ function configuration(data) {
   node.append(fields([
     ['Settings website', settings.web_settings.enabled ? 'Enabled' : 'Disabled'],
     ['Deployment instructions', settings.additional_instructions],
+    ['Agents that can manage credentials', settings.credential_admin_agents?.length ? list(settings.credential_admin_agents) : 'None'],
   ]), link('View integration credentials', '/settings/connections'));
   content.append(node);
 }
