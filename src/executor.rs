@@ -512,7 +512,13 @@ with os.fdopen(fd, 'wb') as f:
         .stdout(Stdio::piped())
         .spawn()?;
     let mut writer = attachment_command(&target, true)
-        .args(["python3", "-c", WRITE, &id.to_string(), &index.to_string()])
+        .args([
+            "python3",
+            "-c",
+            WRITE,
+            &format!(".pending-{id}"),
+            &index.to_string(),
+        ])
         .stdin(Stdio::piped())
         .spawn()?;
     let mut input = reader.stdout.take().ok_or("missing source output")?;
@@ -552,6 +558,29 @@ fn attachment_command(container: &str, interactive: bool) -> Command {
     cmd
 }
 
+pub async fn publish_agent_attachments(target: &str, id: i64) -> Result<()> {
+    const PUBLISH: &str = r#"
+import os, sys
+directory = os.open('/workspace', os.O_DIRECTORY)
+for part in ['tmp', 'agent-requests']:
+    next_dir = os.open(part, os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=directory)
+    os.close(directory)
+    directory = next_dir
+request = sys.argv[1]
+os.rename('.pending-' + request, request, src_dir_fd=directory, dst_dir_fd=directory)
+"#;
+    let target = crate::sandbox::provision(target).await?;
+    if !attachment_command(&target, false)
+        .args(["python3", "-c", PUBLISH, &id.to_string()])
+        .status()
+        .await?
+        .success()
+    {
+        return Err("attachment publication failed".into());
+    }
+    Ok(())
+}
+
 pub async fn cleanup_agent_attachments(target: &str, id: i64) -> Result<()> {
     const CLEAN: &str = r#"
 import os, shutil, sys
@@ -563,10 +592,11 @@ for part in ['tmp', 'agent-requests']:
         sys.exit(0)
     os.close(directory)
     directory = next_dir
-try:
-    shutil.rmtree(sys.argv[1], dir_fd=directory)
-except FileNotFoundError:
-    pass
+for name in [sys.argv[1], ".pending-" + sys.argv[1]]:
+    try:
+        shutil.rmtree(name, dir_fd=directory)
+    except FileNotFoundError:
+        pass
 "#;
     let target = crate::sandbox::provision(target).await?;
     if !attachment_command(&target, false)

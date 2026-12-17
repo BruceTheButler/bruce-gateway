@@ -355,6 +355,7 @@ const BROWSER_DESKTOP: Setting = Setting {
 };
 
 const AGENT_CONTACTS: Setting = Setting {
+    web_view: |value| value,
     key: "agent_contacts",
     label: "agent contact grants",
     description: "Allowed recipients by initiating agent ID. An empty object denies all contact.",

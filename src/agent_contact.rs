@@ -83,6 +83,22 @@ async fn prepare(db: &crate::Db, source: &str, args: &Value, id: i64) -> rusqlit
             return Ok(failure("attachment_copy_failed"));
         }
     }
+    let still_allowed = allowed(&db.lock().expect("db lock"), source, target)?;
+    if !still_allowed
+        || crate::executor::publish_agent_attachments(target, id)
+            .await
+            .is_err()
+    {
+        db.lock().expect("db lock").execute(
+            "UPDATE updates SET state='failed' WHERE id=?1 AND state='preparing'",
+            [id],
+        )?;
+        return Ok(failure(if still_allowed {
+            "attachment_publication_failed"
+        } else {
+            "contact_denied"
+        }));
+    }
     let mut connection = db.lock().expect("db lock");
     let tx = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     if !allowed(&tx, source, target)? {
@@ -131,7 +147,12 @@ fn send(db: &mut Connection, source: &str, turn: i64, args: &Value) -> rusqlite:
     ) else {
         return Ok(failure("invalid_request"));
     };
-    if !crate::agents::valid_id(target) || message.trim().is_empty() || key.is_empty() {
+    if !crate::agents::valid_id(target)
+        || message.trim().is_empty()
+        || message.len() > 4000
+        || key.is_empty()
+        || key.len() > 4000
+    {
         return Ok(failure("invalid_request"));
     }
     if !crate::agents::configured_ids().is_ok_and(|ids| ids.contains(target)) {

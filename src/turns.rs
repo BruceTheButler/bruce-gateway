@@ -293,7 +293,7 @@ async fn worker(
                     history,
                     db.clone(),
                     (&channel, &thread),
-                    crate::behavior::SlackTurn { identity, tagged, scheduled, scheduled_destination: scheduled_destination.as_deref(), api: (channel != crate::agent_contact::ORIGIN).then_some(slack_api), requester: sender.as_deref() },
+                    crate::behavior::SlackTurn { identity, tagged, scheduled, scheduled_destination: scheduled_destination.as_deref(), api: Some(slack_api), requester: sender.as_deref() },
                 )) => Some(reply),
             };
             let mut c = db.lock().expect("db lock");
