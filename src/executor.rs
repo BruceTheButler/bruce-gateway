@@ -467,6 +467,119 @@ pub async fn read_upload(path: &str) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+pub async fn copy_agent_attachment(
+    source: &str,
+    target: &str,
+    path: &str,
+    id: i64,
+    index: usize,
+) -> Result<()> {
+    const READ: &str = r#"
+import os, shutil, stat, sys
+parts = sys.argv[1].split('/')
+if any(p in ('', '.', '..') for p in parts):
+    raise ValueError()
+directory = os.open('/workspace', os.O_DIRECTORY)
+for part in parts[:-1]:
+    next_dir = os.open(part, os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=directory)
+    os.close(directory)
+    directory = next_dir
+fd = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+if not stat.S_ISREG(os.fstat(fd).st_mode):
+    raise ValueError()
+with os.fdopen(fd, 'rb') as f:
+    shutil.copyfileobj(f, sys.stdout.buffer)
+"#;
+    const WRITE: &str = r#"
+import os, shutil, sys
+directory = os.open('/workspace', os.O_DIRECTORY)
+for part in ['tmp', 'agent-requests', sys.argv[1]]:
+    try:
+        os.mkdir(part, 0o700, dir_fd=directory)
+    except FileExistsError:
+        pass
+    next_dir = os.open(part, os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=directory)
+    os.close(directory)
+    directory = next_dir
+fd = os.open(sys.argv[2], os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=directory)
+with os.fdopen(fd, 'wb') as f:
+    shutil.copyfileobj(sys.stdin.buffer, f)
+"#;
+    let source = crate::sandbox::provision(source).await?;
+    let target = crate::sandbox::provision(target).await?;
+    let mut reader = attachment_command(&source, false)
+        .args(["python3", "-c", READ, path])
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let mut writer = attachment_command(&target, true)
+        .args(["python3", "-c", WRITE, &id.to_string(), &index.to_string()])
+        .stdin(Stdio::piped())
+        .spawn()?;
+    let mut input = reader.stdout.take().ok_or("missing source output")?;
+    let mut output = writer.stdin.take().ok_or("missing destination input")?;
+    tokio::time::timeout(Duration::from_secs(135), async {
+        tokio::io::copy(&mut input, &mut output).await?;
+        drop(output);
+        let (read, write) = tokio::try_join!(reader.wait(), writer.wait())?;
+        if !read.success() || !write.success() {
+            return Err(io::Error::other("attachment reader or writer failed"));
+        }
+        Ok(())
+    })
+    .await??;
+    Ok(())
+}
+
+fn attachment_command(container: &str, interactive: bool) -> Command {
+    let mut cmd = Command::new("docker");
+    cmd.args(["--host", "unix:///var/run/docker.sock", "exec"]);
+    if interactive {
+        cmd.arg("--interactive");
+    }
+    cmd.args([
+        "--user",
+        "1000:1000",
+        container,
+        "/usr/bin/timeout",
+        "--kill-after=5s",
+        "120s",
+    ])
+    .env_remove("DOCKER_CONTEXT")
+    .stdin(Stdio::null())
+    .stdout(Stdio::null())
+    .stderr(Stdio::null())
+    .kill_on_drop(true);
+    cmd
+}
+
+pub async fn cleanup_agent_attachments(target: &str, id: i64) -> Result<()> {
+    const CLEAN: &str = r#"
+import os, shutil, sys
+directory = os.open('/workspace', os.O_DIRECTORY)
+for part in ['tmp', 'agent-requests']:
+    try:
+        next_dir = os.open(part, os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=directory)
+    except FileNotFoundError:
+        sys.exit(0)
+    os.close(directory)
+    directory = next_dir
+try:
+    shutil.rmtree(sys.argv[1], dir_fd=directory)
+except FileNotFoundError:
+    pass
+"#;
+    let target = crate::sandbox::provision(target).await?;
+    if !attachment_command(&target, false)
+        .args(["python3", "-c", CLEAN, &id.to_string()])
+        .status()
+        .await?
+        .success()
+    {
+        return Err("attachment cleanup failed".into());
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -4,6 +4,7 @@ use serde_json::json;
 pub fn recover(c: &Connection) -> rusqlite::Result<()> {
     c.execute_batch("BEGIN IMMEDIATE;
 UPDATE updates SET state='interrupted' WHERE agent_id=gateway_agent() AND channel='agent-contact' AND state='running';
+UPDATE updates SET state='failed' WHERE channel='agent-contact' AND state='preparing' AND id IN (SELECT id FROM agent_requests WHERE source_agent=gateway_agent());
 INSERT OR IGNORE INTO resumed_updates SELECT id FROM updates WHERE agent_id=gateway_agent() AND state='running';
 UPDATE updates SET state='steered' WHERE agent_id=gateway_agent() AND state='steering' AND id IN (
     SELECT s.id FROM turn_steers s JOIN updates u ON u.id=s.turn_id WHERE u.state='running'
@@ -177,12 +178,33 @@ pub async fn run(
     slack_api: &crate::slack_api::SlackApi,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     tokio::try_join!(
+        attachment_cleanup(db.clone()),
         worker(db.clone(), identity, slack_api),
         worker(db.clone(), identity, slack_api),
         worker(db.clone(), identity, slack_api),
         worker(db, identity, slack_api),
     )?;
     Ok(())
+}
+
+async fn attachment_cleanup(db: super::Db) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    loop {
+        let ids = crate::agent_contact::cleanup_pending(&db.lock().expect("db lock"))?;
+        for id in ids {
+            if crate::executor::cleanup_agent_attachments(&crate::agents::id(), id)
+                .await
+                .is_ok()
+            {
+                db.lock().expect("db lock").execute(
+                    "UPDATE agent_requests SET cleanup_pending=0 WHERE id=?1",
+                    [id],
+                )?;
+            } else {
+                crate::diagnostics::event("agent_contact", "cleanup", "attachment_cleanup_failed");
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+    }
 }
 
 async fn worker(

@@ -53,6 +53,14 @@ pub fn valid_id(id: &str) -> bool {
 
 pub fn configured_ids() -> io::Result<BTreeSet<String>> {
     let mut ids = BTreeSet::from([id()]);
+    if let Ok(configured) = env::var("BRUCE_INTERNAL_CONFIGURED_AGENT_IDS") {
+        ids.extend(
+            configured
+                .split(',')
+                .filter(|id| valid_id(id))
+                .map(str::to_owned),
+        );
+    }
     if let Some(path) = env::var_os("BRUCE_AGENTS_CONFIG") {
         let config: Config = serde_json::from_reader(fs::File::open(path)?)?;
         ids.extend(config.agents.into_iter().map(|agent| agent.id));
@@ -119,6 +127,7 @@ pub fn start(
     let mut apps: BTreeSet<_> = main_app.into_iter().map(str::to_owned).collect();
     let mut bots = BTreeSet::from([main_bot.to_owned()]);
     let executable = env::current_exe()?;
+    let configured_ids = configured_ids()?.into_iter().collect::<Vec<_>>().join(",");
     let mut commands = Vec::new();
     let mut accounts = Vec::new();
     for (index, agent) in config.agents.into_iter().enumerate() {
@@ -153,6 +162,7 @@ pub fn start(
                 .arg("--agent-worker")
                 .kill_on_drop(true)
                 .env("BRUCE_INTERNAL_AGENT_ID", &agent.id)
+                .env("BRUCE_INTERNAL_CONFIGURED_AGENT_IDS", &configured_ids)
                 .env("SLACK_TEAM_ID", &agent.slack.team_id)
                 .env_remove("SLACK_USER_ID")
                 .env("BRUCE_INTERNAL_AGENT_SLACK_USER_ID", &agent.slack.user_id)

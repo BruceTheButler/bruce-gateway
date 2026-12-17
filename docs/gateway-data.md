@@ -152,3 +152,18 @@ supply the header name and session check under their old `authentication` field.
 
 `bruce_gateway_credential_requests_total` counts managed HTTP and HTTPS Git
 request outcomes across workers. The labels are `transport` and `outcome`.
+
+## Agent contact
+
+The primary agent can propose the global `agent_contacts` configuration setting
+through the normal approved settings workflow. It maps each initiating agent ID
+to the exact recipient IDs it can contact. An empty object denies all contact.
+Use `agent_contact` to submit a message and optional workspace-relative file paths,
+or to retrieve status and the reply by request ID. Each reply is available only
+to its requesting agent. Attachments are copied into the recipient's
+`tmp/agent-requests/<request-id>/` workspace directory and cleaned up after the
+turn reaches a terminal state.
+
+The primary Prometheus scrape exposes
+`bruce_gateway_agent_contact_operations_total{outcome="accepted|rejected"}`
+and `bruce_gateway_agent_contact_queued` (requests).

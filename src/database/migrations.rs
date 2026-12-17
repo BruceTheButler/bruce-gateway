@@ -401,7 +401,9 @@ fn version_016(db: &Connection) -> rusqlite::Result<()> {
         source_turn INTEGER NOT NULL,
         request_key TEXT NOT NULL,
         message TEXT NOT NULL,
+        manifest TEXT NOT NULL,
+        cleanup_pending INTEGER NOT NULL,
         UNIQUE(source_agent, source_turn, request_key)
-    )",
+    ); CREATE TABLE agent_contact_metrics (outcome TEXT PRIMARY KEY, count INTEGER NOT NULL)",
     )
 }

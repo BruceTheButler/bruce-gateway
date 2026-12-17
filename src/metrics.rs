@@ -352,6 +352,7 @@ pub(crate) async fn scrape(State(db): State<Db>) -> Response {
         let registry = queue_metrics(&db)?;
         subagent_metrics(&db, &registry)?;
         mcp_tool_result_metrics(&db, &registry)?;
+        agent_contact_metrics(&db, &registry)?;
         credential_request_metrics(&db, &registry)?;
         automation_metrics(&db, &registry)?;
         if let Err(error) = credential_service_read_metrics(&db, &registry) {
@@ -400,6 +401,38 @@ pub(crate) async fn scrape(State(db): State<Db>) -> Response {
             StatusCode::INTERNAL_SERVER_ERROR.into_response()
         }
     }
+}
+
+fn agent_contact_metrics(db: &Connection, registry: &Registry) -> rusqlite::Result<()> {
+    let counter = prometheus::IntCounterVec::new(
+        Opts::new(
+            "bruce_gateway_agent_contact_operations_total",
+            "Agent contact tool outcomes across gateway workers",
+        ),
+        &["outcome"],
+    )
+    .unwrap();
+    for outcome in ["accepted", "rejected"] {
+        let count: i64 = db.query_row(
+            "SELECT COALESCE((SELECT count FROM agent_contact_metrics WHERE outcome=?1),0)",
+            [outcome],
+            |row| row.get(0),
+        )?;
+        counter.with_label_values(&[outcome]).inc_by(count as u64);
+    }
+    registry.register(Box::new(counter)).unwrap();
+    let queued = prometheus::IntGauge::new(
+        "bruce_gateway_agent_contact_queued",
+        "Agent requests waiting to be executed",
+    )
+    .unwrap();
+    queued.set(db.query_row(
+        "SELECT count(*) FROM updates JOIN agent_requests USING(id) WHERE state='queued'",
+        [],
+        |row| row.get(0),
+    )?);
+    registry.register(Box::new(queued)).unwrap();
+    Ok(())
 }
 
 #[cfg(test)]

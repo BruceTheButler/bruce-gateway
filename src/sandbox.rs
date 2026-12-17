@@ -140,6 +140,10 @@ fn reserved_repo_mount(mount: &Bind, root: Option<&str>) -> bool {
 }
 
 fn repo_bind() -> io::Result<Option<Bind>> {
+    repo_bind_for(&crate::agents::id())
+}
+
+fn repo_bind_for(agent: &str) -> io::Result<Option<Bind>> {
     let Some(root) = env::var_os("BRUCE_REPOS_ROOT") else {
         return Ok(None);
     };
@@ -153,7 +157,6 @@ fn repo_bind() -> io::Result<Option<Bind>> {
             "repository root must be an existing canonical gateway bind path",
         ));
     }
-    let agent = crate::agents::id();
     if agent.is_empty()
         || !agent
             .bytes()
@@ -198,7 +201,7 @@ pub fn encode_settings(value: Value, _: &[String]) -> Result<String, &'static st
     Ok(value.to_string())
 }
 
-fn sandbox_config() -> io::Result<SandboxConfig> {
+fn sandbox_config(agent: &str) -> io::Result<SandboxConfig> {
     // The runtime agent ID selects its sandbox settings in the shared database.
     let db = env::var_os("BRUCE_DB").ok_or_else(|| {
         invalid(
@@ -219,7 +222,10 @@ fn sandbox_config() -> io::Result<SandboxConfig> {
                 "could not open gateway database",
             )
         })?;
-    let raw = crate::model::sandbox_settings(&db).map_err(|_| {
+    let raw: String = db.query_row(
+        "SELECT COALESCE((SELECT value FROM agent_settings WHERE agent_id=?1 AND key='sandbox'),'{}')",
+        [agent], |row| row.get(0)
+    ).map_err(|_| {
         invalid(
             "settings",
             "db_read_failed",
@@ -352,7 +358,7 @@ async fn resolve_mounts(mounts: Vec<Bind>) -> io::Result<Vec<Bind>> {
 }
 
 pub async fn container() -> io::Result<String> {
-    provision().await
+    provision(&crate::agents::id()).await
 }
 
 fn resolve_image(override_image: Option<String>) -> String {
@@ -366,7 +372,7 @@ fn resolve_image(override_image: Option<String>) -> String {
 }
 
 pub fn repository_image() -> io::Result<String> {
-    Ok(resolve_image(sandbox_config()?.image))
+    Ok(resolve_image(sandbox_config(&crate::agents::id())?.image))
 }
 
 pub async fn repository_source() -> io::Result<String> {
@@ -381,11 +387,10 @@ pub async fn repository_source() -> io::Result<String> {
     Ok(mounts.remove(0).source)
 }
 
-async fn provision() -> io::Result<String> {
-    let agent = crate::agents::id();
+pub(crate) async fn provision(agent: &str) -> io::Result<String> {
     let name = format!("bruce-managed-sandbox-{agent}");
     let _guard = PROVISION.lock().await;
-    let config = sandbox_config()?;
+    let config = sandbox_config(agent)?;
     let network = config.network.unwrap_or_else(|| "none".into());
     let image = resolve_image(config.image);
 
@@ -419,12 +424,12 @@ async fn provision() -> io::Result<String> {
 
     // SQLite sources are literal paths on the Docker daemon's host.
     let mut mounts = config.mounts;
-    mounts.extend(resolve_mounts(repo_bind()?.into_iter().collect()).await?);
+    mounts.extend(resolve_mounts(repo_bind_for(agent)?.into_iter().collect()).await?);
     let inspected = docker(&["container", "inspect", &name]).await?;
     if inspected.status.success() {
         let details: Value = serde_json::from_slice(&inspected.stdout)?;
         let sandbox = &details[0];
-        if sandbox["Config"]["Labels"][OWNER].as_str() != Some(agent.as_str()) {
+        if sandbox["Config"]["Labels"][OWNER].as_str() != Some(agent) {
             return Err(io::Error::other(
                 "sandbox name is already in use by an unmanaged container",
             ));

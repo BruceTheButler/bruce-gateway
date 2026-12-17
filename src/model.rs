@@ -409,12 +409,6 @@ const SETTINGS: &[Setting] = &[
     SANDBOX,
 ];
 
-pub fn sandbox_settings(db: &Connection) -> rusqlite::Result<String> {
-    Ok(SANDBOX
-        .read(db)?
-        .unwrap_or_else(|| SANDBOX.default_raw.into()))
-}
-
 pub fn default_raw(key: &str) -> Option<&'static str> {
     SETTINGS
         .iter()
