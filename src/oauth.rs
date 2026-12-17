@@ -471,7 +471,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn github_token_rejection_keeps_the_provider_code() {
+    async fn token_rejection_normalizes_provider_error_without_exposing_response() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let token_url = format!("http://{}/token", listener.local_addr().unwrap());
         let server = Router::new().route(

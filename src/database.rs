@@ -130,6 +130,7 @@ mod tests {
         configure(&db, "primary").unwrap();
         run_migrations(&db, &migrations::ALL[..7]).unwrap();
         let long_name = "a".repeat(63);
+        // Migration v8 recognizes historical provider keys and endpoints literally.
         let mcp = json!({
             (long_name.clone()): {"url":"https://collision.example/mcp"},
             "disabled": {"enabled":false,"oauth_account":"missing"},
@@ -175,7 +176,7 @@ mod tests {
         if existing_device {
             db.execute(
                 r#"INSERT INTO integration_accounts VALUES
-                   ('github-device','https://github.com/',?1,'{"kind":"bearer","token":"device-token"}',?2,'octocat')"#,
+                   ('github-device','https://github.com/',?1,'{"kind":"bearer","token":"device-token"}',?2,'fixture-user')"#,
                 rusqlite::params![current_agent, all_agents],
             ).unwrap();
             if !all_agents {
@@ -188,7 +189,7 @@ mod tests {
             }
             db.execute(
                 "INSERT INTO agent_settings VALUES (?1,'github_username',?2)",
-                rusqlite::params![current_agent, r#""octocat""#],
+                rusqlite::params![current_agent, r#""fixture-user""#],
             )
             .unwrap();
         }
