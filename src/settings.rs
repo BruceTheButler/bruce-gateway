@@ -709,10 +709,19 @@ async fn voice_agents(State(web): State<Web>, headers: HeaderMap) -> Response {
         let db = web.app.db.lock().expect("db lock");
         let display_names = agents
             .iter()
-            .map(|id| Ok((id, crate::model::agent_display_name(&db, id)?)))
+            .map(|id| Ok((id.as_str(), crate::model::agent_display_name(&db, id)?)))
             .collect::<rusqlite::Result<std::collections::BTreeMap<_, _>>>()
             .map_err(|_| DATABASE)?;
-        Ok(Json(json!({"agents": agents, "display_names": display_names})).into_response())
+        let mut avatar_urls = std::collections::BTreeMap::new();
+        if display_names.contains_key("bruce") {
+            avatar_urls.insert("bruce", "/settings/icons/akubra.svg?v=2");
+        }
+        Ok(Json(json!({
+            "agents": agents,
+            "display_names": display_names,
+            "avatar_urls": avatar_urls,
+        }))
+        .into_response())
     });
     let outcome = match &result {
         Ok(_) => "ok",
@@ -963,6 +972,33 @@ mod tests {
         let roster = serde_json::from_slice::<Value>(&body).unwrap();
         assert_eq!(roster["agents"], json!([id]));
         assert_eq!(roster["display_names"][&id], id);
+        if id == "bruce" {
+            assert_eq!(
+                roster["avatar_urls"],
+                json!({"bruce":"/settings/icons/akubra.svg?v=2"})
+            );
+        } else {
+            assert_eq!(roster["avatar_urls"], json!({}));
+        }
+        let response = icon(
+            State(web.clone()),
+            headers.clone(),
+            Path("akubra.svg".into()),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[header::CONTENT_TYPE], "image/svg+xml");
+        let body = axum::body::to_bytes(response.into_body(), 32 * 1024)
+            .await
+            .unwrap();
+        assert_eq!(body.as_ref(), include_bytes!("settings/icons/akubra.svg"));
+        let response = icon(
+            State(web.clone()),
+            HeaderMap::new(),
+            Path("akubra.svg".into()),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
 
         crate::model::write_setting(
             &web.app.db.lock().unwrap(),

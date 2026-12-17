@@ -507,7 +507,17 @@ preference, so a gateway default and per-agent voice overrides need a
 session-scoped voice selector in Codex.
 
 - `GET /voice/agents` returns IDs for call requests and display names for the
-  call list, for example `{"agents":["bruce"],"display_names":{"bruce":"Bruce 2.0"}}`.
+  call list. The `avatar_urls` object maps admitted agent IDs to available
+  avatar paths. Resolve each path against the Settings origin and use the same
+  Access credential to fetch the image. Use the app's fallback for IDs with no
+  entry.
+  ```json
+  {
+    "agents": ["bruce"],
+    "display_names": {"bruce": "Bruce 2.0"},
+    "avatar_urls": {"bruce": "/settings/icons/akubra.svg?v=2"}
+  }
+  ```
   Set `agent_display_name` through `configuration` in the agent’s conversation.
   The label takes effect after Slack approval. An empty or unset label uses the ID.
   With a valid Access identity but no admitted agents, the roster returns HTTP
