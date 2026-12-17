@@ -221,8 +221,8 @@ async fn attachment_cleanup(db: super::Db) -> Result<(), Box<dyn std::error::Err
         let pending = crate::agent_contact::cleanup_pending(&db.lock().expect("db lock"));
         match pending {
             Ok(ids) => {
-                for id in ids {
-                    if crate::executor::cleanup_agent_attachments(&crate::agents::id(), id)
+                for (id, token) in ids {
+                    if crate::executor::cleanup_agent_attachments(&crate::agents::id(), id, &token)
                         .await
                         .is_ok()
                     {
@@ -416,7 +416,7 @@ mod tests {
         db.execute_batch(
             "INSERT INTO updates(id,agent_id,channel,thread,request,state)
             VALUES (1,gateway_agent(),'agent-contact','1','fixture','queued');
-            INSERT INTO agent_requests VALUES (1,'source',123,'key','fixture','[]',0);
+            INSERT INTO agent_requests VALUES (1,'source',123,'key','fixture','[]',0,'token');
             CREATE TRIGGER block_cancel BEFORE UPDATE ON updates WHEN NEW.state='cancelled'
                 BEGIN SELECT RAISE(FAIL,'fixture failure'); END;",
         )
@@ -446,13 +446,16 @@ mod tests {
         db.execute_batch(
             "INSERT INTO updates(id,agent_id,channel,thread,request,state)
             VALUES (1,gateway_agent(),'agent-contact','1','fixture','failed');
-            INSERT INTO agent_requests VALUES (1,'source',123,'key','fixture','[]',1);
+            INSERT INTO agent_requests VALUES (1,'source',123,'key','fixture','[]',1,'token');
             CREATE TRIGGER block_cleanup BEFORE UPDATE ON agent_requests
                 BEGIN SELECT RAISE(FAIL,'fixture failure'); END;",
         )
         .unwrap();
         mark_attachment_cleanup(&db, 1);
-        assert_eq!(crate::agent_contact::cleanup_pending(&db).unwrap(), vec![1]);
+        assert_eq!(
+            crate::agent_contact::cleanup_pending(&db).unwrap(),
+            vec![(1, "token".into())]
+        );
         enqueue(&db, "C1", "1", "other work", None, None).unwrap();
         assert_eq!(claim(&mut db).unwrap().unwrap().3, "other work");
         db.execute_batch("DROP TRIGGER block_cleanup").unwrap();

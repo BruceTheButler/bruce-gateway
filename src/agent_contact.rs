@@ -92,6 +92,11 @@ async fn prepare(
     id: i64,
     cancelled: &std::sync::atomic::AtomicBool,
 ) -> rusqlite::Result<Value> {
+    let token: String = db.lock().expect("db lock").query_row(
+        "SELECT attachment_token FROM agent_requests WHERE id=?1",
+        [id],
+        |row| row.get(0),
+    )?;
     let target = args["target_agent"].as_str().unwrap();
     let paths = args["attachments"].as_array().unwrap();
     let admission = (|| -> rusqlite::Result<Option<&'static str>> {
@@ -133,6 +138,7 @@ async fn prepare(
             path.as_str().unwrap(),
             id,
             index,
+            &token,
         )
         .await
         {
@@ -142,7 +148,7 @@ async fn prepare(
     if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
         return finish_preparation(db, id, "attachment_preparation_cancelled").await;
     }
-    if crate::executor::publish_agent_attachments(target, id)
+    if crate::executor::publish_agent_attachments(target, id, &token)
         .await
         .is_err()
     {
@@ -218,13 +224,14 @@ async fn finish_preparation(
     }
 }
 
-pub fn cleanup_pending(db: &Connection) -> rusqlite::Result<Vec<i64>> {
+pub fn cleanup_pending(db: &Connection) -> rusqlite::Result<Vec<(i64, String)>> {
     let mut rows = db.prepare(
-        "SELECT u.id FROM updates u JOIN agent_requests a USING(id)
+        "SELECT u.id,a.attachment_token FROM updates u JOIN agent_requests a USING(id)
         WHERE u.agent_id=gateway_agent() AND a.cleanup_pending AND u.state IN
         ('answered','silent','failed','cancelled','interrupted') ORDER BY u.id",
     )?;
-    rows.query_map([], |row| row.get(0))?.collect()
+    rows.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect()
 }
 
 fn failure(reason: &'static str) -> Value {
@@ -303,7 +310,7 @@ fn send(db: &mut Connection, source: &str, turn: i64, args: &Value) -> rusqlite:
         params![id.to_string(), id],
     )?;
     tx.execute(
-        "INSERT INTO agent_requests(id,source_agent,source_turn,request_key,message,manifest,cleanup_pending) VALUES (?1,?2,?3,?4,?5,?6,?7)",
+        "INSERT INTO agent_requests(id,source_agent,source_turn,request_key,message,manifest,cleanup_pending,attachment_token) VALUES (?1,?2,?3,?4,?5,?6,?7,lower(hex(randomblob(16))))",
         params![id, source, turn, key, message, manifest, !paths.is_empty()],
     )?;
     tx.commit()?;

@@ -473,6 +473,7 @@ pub async fn copy_agent_attachment(
     path: &str,
     id: i64,
     index: usize,
+    token: &str,
 ) -> std::result::Result<(), &'static str> {
     const READ: &str = r#"
 import os, shutil, stat, sys
@@ -493,7 +494,7 @@ with os.fdopen(fd, 'rb') as f:
     const WRITE: &str = r#"
 import os, shutil, sys
 directory = os.open('/workspace', os.O_DIRECTORY)
-for part in ['tmp', 'agent-requests', sys.argv[1]]:
+for part in ['tmp', 'agent-requests']:
     try:
         os.mkdir(part, 0o700, dir_fd=directory)
     except FileExistsError:
@@ -501,6 +502,13 @@ for part in ['tmp', 'agent-requests', sys.argv[1]]:
     next_dir = os.open(part, os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=directory)
     os.close(directory)
     directory = next_dir
+if sys.argv[2] == '0':
+    os.mkdir(sys.argv[1], 0o700, dir_fd=directory)
+directory = os.open(sys.argv[1], os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=directory)
+if sys.argv[2] == '0':
+    marker = os.open('.attachment-transfer', os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=directory)
+    with os.fdopen(marker, 'w') as f:
+        f.write(sys.argv[3])
 fd = os.open(sys.argv[2], os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=directory)
 with os.fdopen(fd, 'wb') as f:
     shutil.copyfileobj(sys.stdin.buffer, f)
@@ -521,8 +529,9 @@ with os.fdopen(fd, 'wb') as f:
             "python3",
             "-c",
             WRITE,
-            &format!(".pending-{id}"),
+            &format!(".pending-{id}-{token}"),
             &index.to_string(),
+            token,
         ])
         .stdin(Stdio::piped())
         .spawn()
@@ -593,27 +602,30 @@ fn attachment_command(container: &str, interactive: bool) -> Command {
     cmd
 }
 
-pub async fn publish_agent_attachments(target: &str, id: i64) -> Result<()> {
+pub async fn publish_agent_attachments(target: &str, id: i64, token: &str) -> Result<()> {
     const PUBLISH: &str = r#"
-import os, sys
+import ctypes, os, sys
 directory = os.open('/workspace', os.O_DIRECTORY)
 for part in ['tmp', 'agent-requests']:
     next_dir = os.open(part, os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=directory)
     os.close(directory)
     directory = next_dir
 request = sys.argv[1]
-os.rename('.pending-' + request, request, src_dir_fd=directory, dst_dir_fd=directory)
+pending = '.pending-' + request + '-' + sys.argv[2]
+libc = ctypes.CDLL(None, use_errno=True)
+if libc.renameat2(directory, os.fsencode(pending), directory, os.fsencode(request), 1) != 0:
+    raise OSError(ctypes.get_errno(), 'attachment publication failed')
 "#;
     let target = crate::sandbox::provision(target).await?;
     attachment_status(
-        attachment_command(&target, false).args(["python3", "-c", PUBLISH, &id.to_string()]),
+        attachment_command(&target, false).args(["python3", "-c", PUBLISH, &id.to_string(), token]),
         "attachment_publication",
         "attachment_publication_failed",
     )
     .await
 }
 
-pub async fn cleanup_agent_attachments(target: &str, id: i64) -> Result<()> {
+pub async fn cleanup_agent_attachments(target: &str, id: i64, token: &str) -> Result<()> {
     const CLEAN: &str = r#"
 import os, shutil, sys
 directory = os.open('/workspace', os.O_DIRECTORY)
@@ -624,15 +636,23 @@ for part in ['tmp', 'agent-requests']:
         sys.exit(0)
     os.close(directory)
     directory = next_dir
-for name in [sys.argv[1], ".pending-" + sys.argv[1]]:
+for name in [sys.argv[1], ".pending-" + sys.argv[1] + "-" + sys.argv[2]]:
     try:
-        shutil.rmtree(name, dir_fd=directory)
+        candidate = os.open(name, os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=directory)
+        try:
+            marker = os.open('.attachment-transfer', os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=candidate)
+            with os.fdopen(marker, 'rb') as f:
+                owned = f.read(33) == sys.argv[2].encode()
+        finally:
+            os.close(candidate)
+        if owned:
+            shutil.rmtree(name, dir_fd=directory)
     except FileNotFoundError:
         pass
 "#;
     let target = crate::sandbox::provision(target).await?;
     attachment_status(
-        attachment_command(&target, false).args(["python3", "-c", CLEAN, &id.to_string()]),
+        attachment_command(&target, false).args(["python3", "-c", CLEAN, &id.to_string(), token]),
         "attachment_cleanup",
         "attachment_cleanup_failed",
     )
