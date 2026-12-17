@@ -318,6 +318,9 @@ async fn worker(
             )? == 1
             {
                 tx.commit()?;
+                if channel == crate::agent_contact::ORIGIN {
+                    crate::agent_contact::schedule_cleanup(&c, id);
+                }
                 continue;
             }
             let reply = reply.expect("cancelled turn must be marked cancelling");
@@ -341,6 +344,9 @@ async fn worker(
             )?;
             if state == "silent" {
                 tx.commit()?;
+                if channel == crate::agent_contact::ORIGIN {
+                    crate::agent_contact::schedule_cleanup(&c, id);
+                }
                 continue;
             }
             if state == "answered" {
@@ -351,6 +357,7 @@ async fn worker(
             }
             if channel == crate::agent_contact::ORIGIN {
                 tx.commit()?;
+                crate::agent_contact::schedule_cleanup(&c, id);
                 continue;
             }
             crate::automations::queue_message(
@@ -379,7 +386,7 @@ mod tests {
         db.execute_batch(
             "INSERT INTO updates(id,agent_id,channel,thread,request,state)
             VALUES (1,gateway_agent(),'agent-contact','1','fixture','queued');
-            INSERT INTO agent_requests VALUES (1,'source',123,'key','fixture','[]','token');
+            INSERT INTO agent_requests VALUES (1,'source',123,'key','fixture','[]');
             CREATE TRIGGER block_cancel BEFORE UPDATE ON updates WHEN NEW.state='cancelled'
                 BEGIN SELECT RAISE(FAIL,'fixture failure'); END;",
         )

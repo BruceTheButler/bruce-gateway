@@ -161,8 +161,7 @@ to the exact recipient IDs it can contact. An empty object denies all contact.
 Use `agent_contact` to submit a message and optional workspace-relative file paths,
 or to retrieve status and the reply by request ID. Each reply is available only
 to its requesting agent. Attachments are copied into the recipient's
-`tmp/agent-requests/<request-id>/` workspace directory. Published files and abandoned staging directories follow
-the recipient workspace’s normal temporary-file retention.
+`tmp/agent-request-<request-id>/` workspace directory. The gateway deletes the directory when the recipient turn ends. The prompt tells the recipient to copy anything it wants to keep. Workspace temporary-file retention handles directories left after interruptions.
 
 The primary Prometheus scrape exposes
 `bruce_gateway_agent_contact_operations_total{outcome="accepted|rejected"}`

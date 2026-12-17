@@ -473,7 +473,6 @@ pub async fn copy_agent_attachment(
     path: &str,
     id: i64,
     index: usize,
-    token: &str,
 ) -> std::result::Result<(), &'static str> {
     const READ: &str = r#"
 import os, shutil, stat, sys
@@ -494,7 +493,7 @@ with os.fdopen(fd, 'rb') as f:
     const WRITE: &str = r#"
 import os, shutil, sys
 directory = os.open('/workspace', os.O_DIRECTORY)
-for part in ['tmp', 'agent-requests']:
+for part in ['tmp']:
     try:
         os.mkdir(part, 0o700, dir_fd=directory)
     except FileExistsError:
@@ -525,7 +524,7 @@ with os.fdopen(fd, 'wb') as f:
             "python3",
             "-c",
             WRITE,
-            &format!(".pending-{id}-{token}"),
+            &format!("agent-request-{id}"),
             &index.to_string(),
         ])
         .stdin(Stdio::piped())
@@ -597,25 +596,26 @@ fn attachment_command(container: &str, interactive: bool) -> Command {
     cmd
 }
 
-pub async fn publish_agent_attachments(target: &str, id: i64, token: &str) -> Result<()> {
-    const PUBLISH: &str = r#"
-import ctypes, os, sys
-directory = os.open('/workspace', os.O_DIRECTORY)
-for part in ['tmp', 'agent-requests']:
-    next_dir = os.open(part, os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=directory)
-    os.close(directory)
-    directory = next_dir
-request = sys.argv[1]
-pending = '.pending-' + request + '-' + sys.argv[2]
-libc = ctypes.CDLL(None, use_errno=True)
-if libc.renameat2(directory, os.fsencode(pending), directory, os.fsencode(request), 1) != 0:
-    raise OSError(ctypes.get_errno(), 'attachment publication failed')
+pub async fn remove_agent_attachments(target: &str, id: i64) -> Result<()> {
+    const CLEAN: &str = r#"
+import os, shutil, sys
+root = os.open('/workspace', os.O_DIRECTORY)
+try:
+    tmp = os.open('tmp', os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=root)
+    shutil.rmtree(sys.argv[1], dir_fd=tmp)
+except FileNotFoundError:
+    pass
 "#;
     let target = crate::sandbox::provision(target).await?;
     attachment_status(
-        attachment_command(&target, false).args(["python3", "-c", PUBLISH, &id.to_string(), token]),
-        "attachment_publication",
-        "attachment_publication_failed",
+        attachment_command(&target, false).args([
+            "python3",
+            "-c",
+            CLEAN,
+            &format!("agent-request-{id}"),
+        ]),
+        "attachment_cleanup",
+        "attachment_cleanup_failed",
     )
     .await
 }

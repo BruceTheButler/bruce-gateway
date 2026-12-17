@@ -92,11 +92,6 @@ async fn prepare(
     id: i64,
     cancelled: &std::sync::atomic::AtomicBool,
 ) -> rusqlite::Result<Value> {
-    let token: String = db.lock().expect("db lock").query_row(
-        "SELECT attachment_token FROM agent_requests WHERE id=?1",
-        [id],
-        |row| row.get(0),
-    )?;
     let target = args["target_agent"].as_str().unwrap();
     let paths = args["attachments"].as_array().unwrap();
     let admission = (|| -> rusqlite::Result<Option<&'static str>> {
@@ -138,7 +133,6 @@ async fn prepare(
             path.as_str().unwrap(),
             id,
             index,
-            &token,
         )
         .await
         {
@@ -148,16 +142,10 @@ async fn prepare(
     if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
         return finish_preparation(db, id, "attachment_preparation_cancelled").await;
     }
-    if crate::executor::publish_agent_attachments(target, id, &token)
-        .await
-        .is_err()
-    {
-        return finish_preparation(db, id, "attachment_publication_failed").await;
-    }
     let mut files = Vec::new();
     for (index, path) in paths.iter().enumerate() {
         files.push(json!({"filename":path.as_str().unwrap().rsplit('/').next(),
-            "path":format!("tmp/agent-requests/{id}/{index}")}));
+            "path":format!("tmp/agent-request-{id}/{index}")}));
     }
     let queued = (|| -> rusqlite::Result<Result<(), &'static str>> {
         let mut connection = db.lock().expect("db lock");
@@ -177,7 +165,7 @@ async fn prepare(
         }
         let updated = tx.execute(
             "UPDATE updates SET state='queued',request=request || ?2 WHERE id=?1 AND state='publishing'",
-            params![id, format!("\n\nRequest attachments (JSON): {}", json!(files))],
+            params![id, format!("\n\nRequest attachments (JSON): {}\nThis attachment directory is deleted when the turn ends. Copy anything you want to keep elsewhere in your workspace.", json!(files))],
         )?;
         if updated != 1 {
             return Ok(Err("attachment_queue_update_failed"));
@@ -189,6 +177,38 @@ async fn prepare(
         return finish_preparation(db, id, reason).await;
     }
     Ok(json!({"ok":true,"request_id":id}))
+}
+
+pub fn schedule_cleanup(db: &Connection, id: i64) {
+    if clean_up(db, id).is_err() {
+        eprintln!(
+            "component=agent_contact stage=attachment_cleanup reason=database_error turn={id}"
+        );
+    }
+}
+
+fn clean_up(db: &Connection, id: i64) -> rusqlite::Result<()> {
+    let target: Option<String> = db
+        .query_row(
+            "SELECT u.agent_id FROM updates u JOIN agent_requests a USING(id)
+         WHERE u.id=?1 AND json_array_length(a.manifest)>0",
+            [id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if let Some(target) = target {
+        tokio::spawn(async move {
+            if crate::executor::remove_agent_attachments(&target, id)
+                .await
+                .is_err()
+            {
+                eprintln!(
+                    "component=agent_contact stage=attachment_cleanup reason=cleanup_failed turn={id}"
+                );
+            }
+        });
+    }
+    Ok(())
 }
 
 fn source_active(db: &Connection, source: &str, turn: i64) -> rusqlite::Result<bool> {
@@ -215,6 +235,7 @@ async fn finish_preparation(
             params![id, state],
         );
         if result.is_ok() {
+            schedule_cleanup(&db.lock().expect("db lock"), id);
             return Ok(failure(reason));
         }
         eprintln!(
@@ -300,7 +321,7 @@ fn send(db: &mut Connection, source: &str, turn: i64, args: &Value) -> rusqlite:
         params![id.to_string(), id],
     )?;
     tx.execute(
-        "INSERT INTO agent_requests(id,source_agent,source_turn,request_key,message,manifest,attachment_token) VALUES (?1,?2,?3,?4,?5,?6,lower(hex(randomblob(16))))",
+        "INSERT INTO agent_requests(id,source_agent,source_turn,request_key,message,manifest) VALUES (?1,?2,?3,?4,?5,?6)",
         params![id, source, turn, key, message, manifest],
     )?;
     tx.commit()?;
