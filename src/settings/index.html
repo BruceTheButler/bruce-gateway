@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Bruce Settings</title>
+<title>Bruce Gateway</title>
 <link rel="icon" type="image/svg+xml" href="/settings/icons/akubra.svg?v=2">
 <link rel="apple-touch-icon" sizes="180x180" href="/settings/icons/apple-touch-icon.png">
 <link rel="manifest" crossorigin="use-credentials" href="/settings/icons/settings.webmanifest">
@@ -11,16 +11,26 @@
 <link rel="stylesheet" href="/settings/settings.css">
 </head>
 <body>
+<script src="/settings/overview.js" defer></script>
 <header>
   <div class="shell masthead"><a class="brand" href="/settings">Bruce</a></div>
-  <nav class="shell settings-nav" aria-label="Settings">
-    <a href="/settings" aria-current="page">Overview</a>
+  <nav class="shell settings-nav" aria-label="Gateway">
+    <a href="/settings" aria-current="page">System overview</a>
     <a href="/settings/connections">Integration credentials</a>
     <a href="/settings/identities">Identity links</a>
   </nav>
 </header>
 <main class="shell">
-  <h1>Settings</h1>
+  <h1>System overview</h1>
+  <p id="overview-status" class="intro" role="status">Loading gateway overview…</p>
+  <nav id="overview-nav" class="overview-nav" aria-label="System overview sections" hidden>
+    <a class="card" href="#agents"><img src="/settings/icons/agents.webp" width="64" height="64" alt="">Agents and usage</a>
+    <a class="card" href="#connectors"><img src="/settings/icons/connectors.webp" width="64" height="64" alt="">Connectors</a>
+    <a class="card" href="#configuration"><img src="/settings/icons/configuration.webp" width="64" height="64" alt="">Configuration</a>
+  </nav>
+  <section id="agents" class="overview-section"></section>
+  <section id="connectors" class="overview-section"></section>
+  <section id="configuration" class="overview-section"></section>
   <div class="settings-grid">
     <a class="card settings-tile" href="/settings/connections">
       <img class="settings-icon" src="/settings/icons/credentials.webp" width="68" height="68" alt="">

@@ -451,8 +451,17 @@ uses Slack's external upload flow. Provide `channel_id` and optionally
 
 ### Bruce Settings through Cloudflare Access
 
-The Settings site starts with account linking at `/settings/identities`. It runs
-on a separate optional listener. Give `BRUCE_SETTINGS_BIND` a private address
+The Settings site opens at `/settings`. Its read-only system overview and
+`GET /settings/api/overview` use the existing `web_settings.admins` list.
+The overview shows configured agents, activity by update state over retained
+history, automation counts, credential grant counts and registered MCP, HTTP
+and Git connections. It also summarises agent and global configuration.
+Credentials, raw connection destinations and instruction text are excluded.
+The existing HTTP metrics include the overview API under the
+`/settings/api/overview` route label. Identity links remain at
+`/settings/identities`.
+
+The site runs on a separate optional listener. Give `BRUCE_SETTINGS_BIND` a private address
 reachable from cloudflared, and point a dedicated Cloudflare Tunnel hostname at
 that listener. Do not publish the listener port on the host. Configure a
 self-hosted Access application covering the entire hostname with Google as its

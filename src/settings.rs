@@ -1,5 +1,6 @@
 mod managed;
 mod oauth;
+mod overview;
 use crate::{App, slack_api::SlackApi};
 use axum::{
     Json, Router,
@@ -130,9 +131,13 @@ const DIRECTORY: Failure = (StatusCode::BAD_GATEWAY, "slack_directory_unavailabl
 const CONFLICT: Failure = (StatusCode::CONFLICT, "account_already_linked");
 
 fn reply(result: ResultWeb<Response>) -> Response {
+    reply_for("request", result)
+}
+
+fn reply_for(operation: &'static str, result: ResultWeb<Response>) -> Response {
     let mut response = result.unwrap_or_else(|(status, reason)| {
         eprintln!(
-            "component=settings operation=request reason={reason} status={}",
+            "component=settings operation={operation} reason={reason} status={}",
             status.as_u16()
         );
         (status, Json(json!({"error":reason}))).into_response()
@@ -170,6 +175,8 @@ impl Web {
         let router = Router::new()
             .route("/", get(home_page))
             .route("/settings", get(home_page))
+            .route("/settings/overview.js", get(overview::script))
+            .route("/settings/api/overview", get(overview::get))
             .route("/voice/agents", get(voice_agents))
             .route("/voice/call", get(voice_call))
             .route("/settings/connections", get(managed::index_page))
@@ -528,6 +535,9 @@ async fn icon(State(web): State<Web>, headers: HeaderMap, Path(name): Path<Strin
         return asset(web, headers, "image/svg+xml", svg).await;
     }
     let body = match name.as_str() {
+        "agents.webp" => include_bytes!("settings/icons/agents.webp").as_slice(),
+        "connectors.webp" => include_bytes!("settings/icons/connectors.webp").as_slice(),
+        "configuration.webp" => include_bytes!("settings/icons/configuration.webp").as_slice(),
         "overview.webp" => include_bytes!("settings/icons/overview.webp").as_slice(),
         "credentials.webp" => include_bytes!("settings/icons/credentials.webp").as_slice(),
         "identities.webp" => include_bytes!("settings/icons/identities.webp").as_slice(),
@@ -829,7 +839,7 @@ mod tests {
         assert_eq!(stored(&db), ("subject-one".into(), Some("U123".into())));
     }
 
-    async fn voice_control_round_trip(web: &Web, assertion: &str) {
+    async fn settings_http_round_trip(web: &Web, assertion: &str) {
         use futures_util::{SinkExt, StreamExt};
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
         use tokio_tungstenite::tungstenite::{Message, client::IntoClientRequest};
@@ -843,6 +853,62 @@ mod tests {
             .with_voice_directory(Some(workers.path().to_owned()));
         state.client = web.client.clone();
         let server = tokio::spawn(state.serve(local));
+        let url = format!("http://{address}/settings/api/overview");
+        let response = web.client.get(&url).send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        let response = web
+            .client
+            .get(&url)
+            .header("cf-access-jwt-assertion", assertion)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        assert!(response.json::<Value>().await.unwrap()["agents"].is_array());
+        web.app.db.lock().unwrap().execute(
+            "UPDATE settings SET value=json_set(value, '$.admins', json_array('another@example.com')) WHERE key='web_settings'",
+            [],
+        ).unwrap();
+        let denied = web
+            .client
+            .get(&url)
+            .header("cf-access-jwt-assertion", assertion)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+        web.app.db.lock().unwrap().execute(
+            "UPDATE settings SET value=json_set(value, '$.admins', json_array('owner@example.com')) WHERE key='web_settings'",
+            [],
+        ).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let metrics_address = listener.local_addr().unwrap();
+        let router = Router::new()
+            .route("/metrics", get(crate::metrics::scrape))
+            .with_state(web.app.db.clone());
+        let metrics_server = tokio::spawn(async move { axum::serve(listener, router).await });
+        let metrics = web
+            .client
+            .get(format!("http://{metrics_address}/metrics"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        for code in ["200", "401", "403"] {
+            assert!(
+                metrics.lines().any(
+                    |line| line.starts_with("bruce_gateway_http_requests_total{")
+                        && line.contains("route=\"/settings/api/overview\"")
+                        && line.contains(&format!("status=\"{code}\""))
+                ),
+                "missing overview metric for {code}"
+            );
+        }
+        metrics_server.abort();
+
         let connect = || async {
             let mut request = format!("ws://{address}/voice/call")
                 .into_client_request()
@@ -1037,12 +1103,12 @@ mod tests {
                 "bruce_gateway_voice_roster_requests_total{{outcome=\"{outcome}\"}}"
             )));
         }
-        voice_control_round_trip(&web, assertion).await;
+        settings_http_round_trip(&web, assertion).await;
         for (response, expected) in [
             (
                 home_page(State(web.clone()), headers.clone()).await,
                 &[
-                    "<h1>Settings</h1>",
+                    "<h1>System overview</h1>",
                     "href=\"/settings/connections\"",
                     "href=\"/settings/identities\"",
                 ][..],

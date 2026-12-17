@@ -372,11 +372,20 @@ fn global_setting(key: &str) -> bool {
 }
 
 pub fn read_setting(db: &Connection, key: &str) -> rusqlite::Result<Option<String>> {
-    if !global_setting(key) && (key != MODEL.key || crate::agents::secondary()) {
+    read_setting_for(db, key, &crate::agents::id(), crate::agents::secondary())
+}
+
+fn read_setting_for(
+    db: &Connection,
+    key: &str,
+    agent: &str,
+    secondary: bool,
+) -> rusqlite::Result<Option<String>> {
+    if !global_setting(key) && (key != MODEL.key || secondary) {
         let value = db
             .query_row(
                 "SELECT value FROM agent_settings WHERE agent_id=?1 AND key=?2",
-                rusqlite::params![crate::agents::id(), key],
+                rusqlite::params![agent, key],
                 |row| row.get(0),
             )
             .optional()?;
@@ -388,6 +397,43 @@ pub fn read_setting(db: &Connection, key: &str) -> rusqlite::Result<Option<Strin
         row.get(0)
     })
     .optional()
+}
+
+pub(crate) struct OverviewSetting {
+    pub key: &'static str,
+    pub label: &'static str,
+    pub value: Option<Value>,
+    pub configured: bool,
+}
+
+pub(crate) fn overview_settings(
+    db: &Connection,
+    agent: &str,
+    secondary: bool,
+    global: bool,
+) -> rusqlite::Result<Vec<OverviewSetting>> {
+    SETTINGS
+        .iter()
+        .filter(|setting| global_setting(setting.key) == global)
+        .map(|setting| {
+            let stored = read_setting_for(db, setting.key, agent, secondary)?;
+            let configured = stored.is_some();
+            let value = (setting.decode)(stored.unwrap_or_else(|| setting.default_raw.into()))
+                .inspect_err(|_| {
+                    eprintln!(
+                        "component=settings operation=overview reason=setting_decode_failed setting={} agent={agent:?}",
+                        setting.key
+                    );
+                })
+                .ok();
+            Ok(OverviewSetting {
+                key: setting.key,
+                label: setting.label,
+                value,
+                configured,
+            })
+        })
+        .collect()
 }
 
 pub fn write_setting(db: &Connection, key: &str, value: &str) -> rusqlite::Result<()> {
