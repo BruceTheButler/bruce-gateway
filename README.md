@@ -118,13 +118,17 @@ authorised member comes from `SLACK_USER_ID` for the default agent and
 members added through the setting. An empty list or `null` admits only
 the initial member.
 
-Use `configuration` to add or update one connector in `mcp_servers` or
-`http_connections`. Use `entry_id` for the exact connector name. With
+Use `configuration` to add or update one entry in `mcp_servers`,
+`http_connections`, `git_repositories` or `credential_services`. Use `entry_id`
+for the exact entry name. With
 `add_entry`, supply the new connector object as `value`. With `update_entry`,
 supply only the top-level fields to replace. A supplied nested object or list
 replaces that field in full. Use `propose` for whole-map replacement.
 
-The Slack card names each affected connector and shows the new entry or the
+Use `add_member` and `remove_member` with one string value for
+`slack_allowed_users` and `slack_denied_methods`.
+
+The Slack card names each affected entry and shows the new entry or the
 before and after values of changed fields, with sensitive fields redacted.
 Approve the request to apply it. If the setting changed while the request was
 pending, submit a fresh proposal. Each agent keeps its approved settings in
@@ -219,7 +223,7 @@ mounts change. A local image tag that resolves to a new image ID also triggers
 replacement. Bind-mounted data persists across replacements.
 
 The `bruce_gateway_connector_proposals_total` counter records targeted proposal
-attempts by operation and outcome (`pending`, `unchanged`, or `rejected`).
+configuration attempts by operation and outcome (`pending`, `unchanged`, or `rejected`).
 
 ## Git repositories
 

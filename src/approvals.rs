@@ -80,7 +80,7 @@ pub fn queue_config(
             )
         };
         let render = |compact| {
-            connector_changes(key, previous, proposed, compact)
+            collection_changes(key, previous, proposed, compact)
                 .map(|changes| format!("Approval requested: change {label} ({key})\n\n{changes}"))
                 .unwrap_or_else(|| {
                     card(
@@ -118,37 +118,70 @@ pub fn queue_config(
     )
 }
 
-fn connector_changes(key: &str, previous: &str, proposed: &str, compact: bool) -> Option<String> {
+fn collection_changes(key: &str, previous: &str, proposed: &str, compact: bool) -> Option<String> {
     use serde_json::Map;
     use std::collections::BTreeSet;
     use std::fmt::Write as _;
 
-    if !crate::model::connector_map(key) {
+    if crate::model::membership_list(key) {
+        let old = serde_json::from_str::<Option<Vec<String>>>(previous);
+        let new = serde_json::from_str::<Option<Vec<String>>>(proposed);
+        let (Ok(old), Ok(new)) = (old, new) else {
+            crate::diagnostics::event(
+                "approval",
+                "render_membership_changes",
+                "invalid_membership_list",
+            );
+            return Some("Stored or proposed membership list is invalid.".into());
+        };
+        let old = old.unwrap_or_default();
+        let new = new.unwrap_or_default();
+        let mut text = String::new();
+        for (label, source, other) in [("Add", &new, &old), ("Remove", &old, &new)] {
+            for member in source.iter().collect::<BTreeSet<_>>() {
+                if !other
+                    .iter()
+                    .any(|other| crate::model::same_member(key, member, other))
+                {
+                    let _ = writeln!(text, "{label} {}", json!(member));
+                }
+            }
+        }
+        return Some(if text.is_empty() {
+            "No membership changes".into()
+        } else {
+            text.trim_end().into()
+        });
+    }
+    if !crate::model::entry_map(key) {
         return None;
     }
-    // Avoid falling back to the unredacted generic renderer for connector data.
+    // Avoid falling back to the unredacted generic renderer for entry data.
     let old = serde_json::from_str::<Map<String, Value>>(previous);
     let new = serde_json::from_str::<Map<String, Value>>(proposed);
     let (Ok(old), Ok(new)) = (old, new) else {
-        crate::diagnostics::event(
-            "approval",
-            "render_connector_changes",
-            "invalid_connector_map",
-        );
-        return Some("Stored or proposed connector data is invalid.".into());
+        crate::diagnostics::event("approval", "render_collection_changes", "invalid_entry_map");
+        return Some("Stored or proposed entry data is invalid.".into());
     };
     let render = |value: &Value| {
         if !value.is_object() {
-            return "Invalid connector entry".to_owned();
+            return "Invalid entry".to_owned();
         }
         let mut safe = value.clone();
-        for (field, value) in safe.as_object_mut().expect("connector object") {
+        for (field, value) in safe.as_object_mut().expect("entry object") {
             // These fields can contain literals, file references or protocol payloads.
             if matches!(
                 field.as_str(),
                 "args" | "env" | "secret_files" | "authentication" | "account"
             ) {
                 *value = json!("[redacted]");
+            } else if field == "oauth" {
+                if let Some(params) = value.get_mut("authorization_params") {
+                    *params = json!("[redacted]");
+                }
+                if let Some(secret) = value.get_mut("client_secret") {
+                    *secret = json!("[redacted]");
+                }
             } else if field == "session_check" {
                 if let Some(equals) = value.get_mut("equals") {
                     *equals = json!("[redacted]");
@@ -157,7 +190,7 @@ fn connector_changes(key: &str, previous: &str, proposed: &str, compact: bool) -
                 if let Some(auth) = value.get_mut("auth") {
                     *auth = json!("[redacted]");
                 }
-            } else if field == "url" {
+            } else if matches!(field.as_str(), "url" | "remote") {
                 if let Some(url) = value.as_str().and_then(|url| reqwest::Url::parse(url).ok()) {
                     if !url.username().is_empty()
                         || url.password().is_some()

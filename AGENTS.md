@@ -56,6 +56,13 @@ Register runtime settings with the gateway's existing agent-facing
 `configuration` tool and use its Slack approval flow for changes. Keep only the
 minimum bootstrap inputs in `.env`.
 
+Expose targeted edits for settings with stable entry IDs or independently
+editable membership lists. Use the shared configuration operations and
+approval renderer. Validate proposals with the setting codec, preserve
+unrelated values and show only affected entries or members. Redact sensitive
+values before rendering and keep the stale-approval check. Document supported
+operations in the setting metadata.
+
 ## Prometheus metrics
 
 Add appropriate Prometheus metrics for every new feature in the same change.

@@ -516,7 +516,15 @@ impl Setting {
     }
 
     fn metadata(&self, models: &[String]) -> Value {
+        let operations = if entry_map(self.key) {
+            &["propose", "add_entry", "update_entry"][..]
+        } else if membership_list(self.key) {
+            &["propose", "add_member", "remove_member"][..]
+        } else {
+            &["propose"][..]
+        };
         json!({
+            "operations":operations,
             "key":self.key,"label":self.label,"description":self.description,
             "value_schema":(self.value_schema)(models),"default":self.default()
         })
@@ -614,6 +622,14 @@ enum ConfigArgs {
         entry_id: String,
         value: serde_json::Map<String, Value>,
     },
+    AddMember {
+        key: String,
+        value: String,
+    },
+    RemoveMember {
+        key: String,
+        value: String,
+    },
     UpdateEntry {
         key: String,
         entry_id: String,
@@ -621,24 +637,31 @@ enum ConfigArgs {
     },
 }
 
-pub(crate) fn connector_map(key: &str) -> bool {
-    matches!(key, "mcp_servers" | "http_connections")
+pub(crate) fn entry_map(key: &str) -> bool {
+    matches!(
+        key,
+        "mcp_servers" | "http_connections" | "git_repositories" | crate::credential_services::KEY
+    )
 }
 
-fn edit_connector(
+fn edit_entry(
+    key: &str,
     collection: &mut Value,
     id: &str,
     fields: serde_json::Map<String, Value>,
     add: bool,
 ) -> Result<(), &'static str> {
     let entries = collection.as_object_mut().ok_or_else(|| {
-        crate::diagnostics::event("configuration", "edit_connector", "invalid_stored_map");
-        "stored connectors must be an object"
+        crate::diagnostics::event("configuration", "edit_entry", "invalid_stored_map");
+        "stored entries must be an object"
     })?;
     if add {
-        if entries.keys().any(|name| name.eq_ignore_ascii_case(id)) {
-            crate::diagnostics::event("configuration", "edit_connector", "duplicate_entry_id");
-            return Err("connector ID already exists");
+        if entries.contains_key(id)
+            || (matches!(key, "mcp_servers" | "http_connections")
+                && entries.keys().any(|name| name.eq_ignore_ascii_case(id)))
+        {
+            crate::diagnostics::event("configuration", "edit_entry", "duplicate_entry_id");
+            return Err("entry ID already exists");
         }
         entries.insert(id.into(), Value::Object(fields));
     } else {
@@ -646,11 +669,11 @@ fn edit_connector(
             .get_mut(id)
             .and_then(Value::as_object_mut)
             .ok_or_else(|| {
-                crate::diagnostics::event("configuration", "edit_connector", "entry_id_not_found");
-                "connector ID not found; use the exact ID returned by get"
+                crate::diagnostics::event("configuration", "edit_entry", "entry_id_not_found");
+                "entry ID not found; use the exact ID returned by get"
             })?;
         if fields.is_empty() {
-            crate::diagnostics::event("configuration", "edit_connector", "empty_field_update");
+            crate::diagnostics::event("configuration", "edit_entry", "empty_field_update");
             return Err("supply at least one field to update");
         }
         entry.extend(fields);
@@ -658,13 +681,48 @@ fn edit_connector(
     Ok(())
 }
 
+pub(crate) fn membership_list(key: &str) -> bool {
+    matches!(key, "slack_allowed_users" | "slack_denied_methods")
+}
+
+pub(crate) fn same_member(key: &str, left: &str, right: &str) -> bool {
+    left == right || (key == SLACK_DENIED_METHODS.key && left.eq_ignore_ascii_case(right))
+}
+
+fn edit_membership(
+    setting: &Setting,
+    previous: &str,
+    member: &Value,
+    add: bool,
+) -> Result<String, &'static str> {
+    if !membership_list(setting.key) {
+        return Err("this setting does not support membership edits");
+    }
+    (setting.encode)(json!([member]), &[])?;
+    let mut members: Option<Vec<String>> =
+        serde_json::from_str(previous).map_err(|_| "could not decode stored membership list")?;
+    let member = member.as_str().expect("membership value is a string");
+    let matches = |candidate: &String| same_member(setting.key, candidate, member);
+    let exists = members.iter().flatten().any(matches);
+    if exists == add {
+        return Ok(previous.into());
+    }
+    let members = members.get_or_insert_with(Vec::new);
+    if add {
+        members.push(member.to_owned());
+    } else {
+        members.retain(|candidate| !matches(candidate));
+    }
+    (setting.encode)(json!(members), &[])
+}
+
 pub fn config_schema() -> Value {
     json!({
         "type":"object",
         "properties":{
-            "action":{"type":"string","enum":["list","get","propose","add_entry","update_entry"]},
+            "action":{"type":"string","enum":["list","get","propose","add_entry","update_entry","add_member","remove_member"]},
             "key":{"type":"string"},
-            "entry_id":{"type":"string","description":"Stable connector name for add_entry or update_entry"},
+            "entry_id":{"type":"string","description":"Stable entry ID for add_entry or update_entry"},
             "value":{"type":["string","boolean","number","object","array","null"]}
         },
         "additionalProperties":false,
@@ -682,6 +740,8 @@ pub fn config_call(
     let operation = match args["action"].as_str() {
         Some("add_entry") => "add_entry",
         Some("update_entry") => "update_entry",
+        Some("add_member") => "add_member",
+        Some("remove_member") => "remove_member",
         _ => return result,
     };
     let outcome = if result["approval_id"].is_number() {
@@ -703,27 +763,39 @@ fn config_call_inner(
 ) -> Value {
     let Ok(args) = serde_json::from_value::<ConfigArgs>(args.clone()) else {
         crate::diagnostics::event("configuration", "parse", "invalid_operation");
-        return json!({"error":"Use list, get with key, propose with key and value, or add_entry/update_entry with key, entry_id and an object value."});
+        return json!({"error":"Use list or get to discover supported operations. Supply key and value for proposals, plus entry_id for entry edits."});
     };
     let mut settings = SETTINGS
         .iter()
         .filter(|setting| !global_setting(setting.key) || !crate::agents::secondary());
-    let (key, proposal, entry) = match args {
+    let (key, proposal, entry, membership) = match args {
         ConfigArgs::List {} => {
             return json!({"settings": settings.map(|setting| setting.metadata(available_models)).collect::<Vec<_>>()});
         }
-        ConfigArgs::Get { key } => (key, None, None),
-        ConfigArgs::Propose { key, value } => (key, Some(value), None),
+        ConfigArgs::Get { key } => (key, None, None, None),
+        ConfigArgs::Propose { key, value } => (key, Some(value), None, None),
+        ConfigArgs::AddMember { key, value } => (key, Some(json!(value)), None, Some(true)),
+        ConfigArgs::RemoveMember { key, value } => (key, Some(json!(value)), None, Some(false)),
         ConfigArgs::AddEntry {
             key,
             entry_id,
             value,
-        } => (key, Some(Value::Object(value)), Some((entry_id, true))),
+        } => (
+            key,
+            Some(Value::Object(value)),
+            Some((entry_id, true)),
+            None,
+        ),
         ConfigArgs::UpdateEntry {
             key,
             entry_id,
             value,
-        } => (key, Some(Value::Object(value)), Some((entry_id, false))),
+        } => (
+            key,
+            Some(Value::Object(value)),
+            Some((entry_id, false)),
+            None,
+        ),
     };
     let Some(setting) = settings.find(|setting| setting.key == key) else {
         crate::diagnostics::event(
@@ -741,20 +813,16 @@ fn config_call_inner(
     if let Some(proposal) = proposal {
         let previous = stored.as_deref().unwrap_or(setting.default_raw);
         let next = if let Some((id, add)) = &entry {
-            if !connector_map(setting.key) {
-                crate::diagnostics::event("configuration", "edit_connector", "unsupported_setting");
-                return json!({"error":"Entry operations support mcp_servers and http_connections."});
+            if !entry_map(setting.key) {
+                crate::diagnostics::event("configuration", "edit_entry", "unsupported_setting");
+                return json!({"error":"This setting does not support entry edits. Use list to discover supported operations."});
             }
             let Ok(mut collection) = (setting.decode)(previous.into()) else {
-                crate::diagnostics::event(
-                    "configuration",
-                    "edit_connector",
-                    "setting_decode_failed",
-                );
-                return json!({"error":"Could not decode stored connectors."});
+                crate::diagnostics::event("configuration", "edit_entry", "setting_decode_failed");
+                return json!({"error":"Could not decode stored entries."});
             };
             let fields = proposal.as_object().expect("entry fields are an object");
-            if let Err(error) = edit_connector(&mut collection, id, fields.clone(), *add) {
+            if let Err(error) = edit_entry(setting.key, &mut collection, id, fields.clone(), *add) {
                 return json!({"error":error});
             }
             let entry_only = json!({id: collection[id]});
@@ -764,20 +832,37 @@ fn config_call_inner(
                     // The connector codecs return static, content-free diagnostics.
                     crate::diagnostics::detail(
                         "configuration",
-                        "validate_connector",
+                        "validate_entry",
                         "invalid_entry",
                         format_args!("validation={error:?}"),
                     );
                     return json!({"error":error});
                 }
             };
-            let mut normalized: Value =
-                serde_json::from_str(&normalized).expect("encoded connector map");
-            collection[id] = normalized[id].take();
+            // HTTP entries can contain legacy aliases normalized by their codec.
+            // Other codecs validate without requiring a storage shape change.
+            if setting.key == HTTP_CONNECTIONS.key {
+                let mut normalized: Value =
+                    serde_json::from_str(&normalized).expect("encoded HTTP connection map");
+                collection[id] = normalized[id].take();
+            }
             if serde_json::from_str::<Value>(previous).is_ok_and(|old| old == collection) {
                 previous.to_owned()
             } else {
                 collection.to_string()
+            }
+        } else if let Some(add) = membership {
+            match edit_membership(setting, previous, &proposal, add) {
+                Ok(next) => next,
+                Err(reason) => {
+                    crate::diagnostics::detail(
+                        "configuration",
+                        "edit_membership",
+                        "member_edit_rejected",
+                        format_args!("validation={reason:?}"),
+                    );
+                    return json!({"error":reason});
+                }
             }
         } else {
             match (setting.encode)(proposal.clone(), available_models) {
@@ -910,6 +995,91 @@ mod tests {
         assert!(text.contains(r#""timeout_seconds": 20"#));
         for hidden in ["reader", "private argument", "executable", "enabled"] {
             assert!(!text.contains(hidden), "{text}");
+        }
+    }
+
+    #[tokio::test]
+    async fn new_collection_operations_propose_scoped_changes() {
+        let conn = Connection::open_in_memory().unwrap();
+        crate::init(&conn).unwrap();
+        let db = std::sync::Arc::new(std::sync::Mutex::new(conn));
+        let cases = [
+            (
+                "git_repositories",
+                json!({"reports":{"remote":"/var/git/reports","branch":"main"}, "unrelated":{"remote":"/var/git/archive","branch":"main"}}),
+                json!({"action":"update_entry","entry_id":"reports","value":{"branch":"release"}}),
+                json!({"reports":{"remote":"/var/git/reports","branch":"release"}, "unrelated":{"remote":"/var/git/archive","branch":"main"}}),
+                "release",
+                "/var/git/reports",
+            ),
+            (
+                "credential_services",
+                json!({"unrelated":{"kind":"bearer"}}),
+                json!({"action":"add_entry","entry_id":"reports","value":{"kind":"oauth","oauth":{
+                    "authorization_url":"https://example.com/auth","token_url":"https://example.com/token",
+                    "client_id":"reports","scopes":[],"authorization_params":{"hint":"private-fixture"}
+                }}}),
+                json!({"unrelated":{"kind":"bearer"},"reports":{"kind":"oauth","oauth":{
+                    "authorization_url":"https://example.com/auth","token_url":"https://example.com/token",
+                    "client_id":"reports","scopes":[],"authorization_params":{"hint":"private-fixture"}
+                }}}),
+                "Add",
+                "private-fixture",
+            ),
+            (
+                "slack_allowed_users",
+                Value::Null,
+                json!({"action":"add_member","value":"U123"}),
+                json!(["U123"]),
+                "U123",
+                "Current value",
+            ),
+            (
+                "slack_denied_methods",
+                json!(["chat.delete", "CHAT.DELETE", "files.delete"]),
+                json!({"action":"remove_member","value":"Chat.Delete"}),
+                json!(["files.delete"]),
+                "Remove",
+                "files.delete",
+            ),
+        ];
+        for (key, original, mut args, expected, shown, hidden) in cases {
+            write_setting(&db.lock().unwrap(), key, &original.to_string()).unwrap();
+            args["key"] = json!(key);
+            let result = config_call(&db, &args, &[], ("D1", "1.0"));
+            let id = result["approval_id"]
+                .as_i64()
+                .unwrap_or_else(|| panic!("{result}"));
+            let db = db.lock().unwrap();
+            let (raw, text): (String,String) = db.query_row(
+                "SELECT a.proposed,o.text FROM config_approvals a JOIN outbox o ON a.outbox_id=o.id WHERE a.id=?",
+                [id], |row| Ok((row.get(0)?,row.get(1)?)),
+            ).unwrap();
+            assert_eq!(serde_json::from_str::<Value>(&raw).unwrap(), expected);
+            assert!(text.contains(shown), "{text}");
+            assert!(!text.contains(hidden), "{text}");
+            assert!(!text.contains("unrelated"), "{text}");
+        }
+        let rejected = crate::diagnostics::TURN.scope(59, async {
+            config_call(&db, &json!({
+                "action":"add_member", "key":"slack_allowed_users", "value":"private-invalid-fixture"
+            }), &[], ("D1","1.0"))
+        }).await;
+        assert!(rejected["error"].is_string());
+        let metrics = crate::metrics::scrape(axum::extract::State(db)).await;
+        let body = axum::body::to_bytes(metrics.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let metrics = std::str::from_utf8(&body).unwrap();
+        for (operation, outcome) in [
+            ("add_member", "pending"),
+            ("add_member", "rejected"),
+            ("remove_member", "pending"),
+        ] {
+            let expected = format!(
+                "bruce_gateway_connector_proposals_total{{operation=\"{operation}\",outcome=\"{outcome}\"}} 1"
+            );
+            assert!(metrics.lines().any(|line| line == expected), "{expected}");
         }
     }
 

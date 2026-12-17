@@ -63,6 +63,11 @@ Use shared interfaces and workflows for capabilities such as connecting, authent
 
 Store application settings in the gateway's configuration database and expose them through the existing agent-facing configuration mechanism. The only exception is the minimum bootstrap information required to start the gateway and make agent-driven configuration available. Adding a setting is an extension of the existing settings registry.
 
+For collections with stable IDs, support adding an entry and updating selected
+fields. For membership lists, support adding or removing a value. Show the
+scope of the edit and the changed values in approvals, with sensitive values
+redacted. Preserve existing storage compatibility when extending a setting.
+
 ## Make the agent the primary interface
 
 Users should be able to use and configure the full system through the agent, whether they reach it through Slack or another chat surface. After minimal bootstrap, routine setup, operation, and maintenance should work from chat. Minimise the need for SSH, manual file edits, and host-side work.

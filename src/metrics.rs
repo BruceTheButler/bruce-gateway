@@ -45,12 +45,12 @@ fn connector_proposal_metrics(db: &Connection, registry: &Registry) -> rusqlite:
     let counter = prometheus::IntCounterVec::new(
         Opts::new(
             "bruce_gateway_connector_proposals_total",
-            "Targeted connector proposal attempts across gateway workers.",
+            "Targeted configuration proposal attempts across gateway workers.",
         ),
         &["operation", "outcome"],
     )
     .unwrap();
-    for operation in ["add_entry", "update_entry"] {
+    for operation in ["add_entry", "update_entry", "add_member", "remove_member"] {
         for outcome in ["pending", "unchanged", "rejected"] {
             let count = db.query_row(
                 "SELECT COALESCE((SELECT count FROM connector_proposal_metrics
