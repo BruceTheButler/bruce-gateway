@@ -15,3 +15,6 @@
 !sandbox/package-lock.json
 !sandbox/requirements-media.txt
 !sandbox/smoke-media.sh
+
+!browser-desktop/
+!browser-desktop/seccomp.json
