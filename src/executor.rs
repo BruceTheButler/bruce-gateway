@@ -467,7 +467,13 @@ pub async fn read_upload(path: &str) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-pub async fn read_agent_attachment(source: &str, path: &str, file: std::fs::File) -> Result<()> {
+pub async fn copy_agent_attachment(
+    source: &str,
+    target: &str,
+    path: &str,
+    id: i64,
+    index: usize,
+) -> std::result::Result<(), &'static str> {
     const READ: &str = r#"
 import os, shutil, stat, sys
 parts = sys.argv[1].split('/')
@@ -484,20 +490,6 @@ if not stat.S_ISREG(os.fstat(fd).st_mode):
 with os.fdopen(fd, 'rb') as f:
     shutil.copyfileobj(f, sys.stdout.buffer)
 "#;
-    let source = crate::sandbox::provision(source).await?;
-    let mut child = attachment_command(&source, false);
-    child
-        .args(["python3", "-c", READ, path])
-        .stdout(Stdio::from(file));
-    attachment_status(&mut child, "attachment_read", "source_read_failed").await
-}
-
-pub async fn write_agent_attachment(
-    target: &str,
-    id: i64,
-    index: usize,
-    file: std::fs::File,
-) -> Result<()> {
     const WRITE: &str = r#"
 import os, shutil, sys
 directory = os.open('/workspace', os.O_DIRECTORY)
@@ -513,9 +505,18 @@ fd = os.open(sys.argv[2], os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 
 with os.fdopen(fd, 'wb') as f:
     shutil.copyfileobj(sys.stdin.buffer, f)
 "#;
-    let target = crate::sandbox::provision(target).await?;
-    let mut child = attachment_command(&target, true);
-    child
+    let source = crate::sandbox::provision(source)
+        .await
+        .map_err(|_| "source_sandbox_unavailable")?;
+    let target = crate::sandbox::provision(target)
+        .await
+        .map_err(|_| "recipient_sandbox_unavailable")?;
+    let mut reader = attachment_command(&source, false)
+        .args(["python3", "-c", READ, path])
+        .stdout(Stdio::piped())
+        .spawn()
+        .map_err(|_| "attachment_reader_spawn_failed")?;
+    let mut writer = attachment_command(&target, true)
         .args([
             "python3",
             "-c",
@@ -523,8 +524,34 @@ with os.fdopen(fd, 'wb') as f:
             &format!(".pending-{id}"),
             &index.to_string(),
         ])
-        .stdin(Stdio::from(file));
-    attachment_status(&mut child, "attachment_write", "destination_write_failed").await
+        .stdin(Stdio::piped())
+        .spawn()
+        .map_err(|_| "attachment_writer_spawn_failed")?;
+    let mut input = reader
+        .stdout
+        .take()
+        .ok_or("attachment_source_pipe_missing")?;
+    let mut output = writer
+        .stdin
+        .take()
+        .ok_or("attachment_destination_pipe_missing")?;
+    tokio::time::timeout(Duration::from_secs(135), async {
+        let copied = tokio::io::copy(&mut input, &mut output).await;
+        drop(input);
+        drop(output);
+        let (read, write) = tokio::try_join!(reader.wait(), writer.wait())
+            .map_err(|_| "attachment_process_wait_failed")?;
+        for (stage, status) in [("attachment_read", read), ("attachment_write", write)] {
+            if !status.success() {
+                eprintln!("component=agent_contact operation={stage} turn={:?} request={id} exit_code={:?}",
+                    crate::diagnostics::TURN.try_with(|id| *id).ok(), status.code());
+            }
+        }
+        if !write.success() { return Err("attachment_write_failed"); }
+        if !read.success() { return Err("attachment_read_failed"); }
+        copied.map_err(|_| "attachment_stream_failed")?;
+        Ok(())
+    }).await.map_err(|_| "attachment_transfer_timed_out")?
 }
 
 async fn attachment_status(command: &mut Command, stage: &str, reason: &'static str) -> Result<()> {

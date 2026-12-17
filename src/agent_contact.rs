@@ -94,10 +94,6 @@ async fn prepare(
 ) -> rusqlite::Result<Value> {
     let target = args["target_agent"].as_str().unwrap();
     let paths = args["attachments"].as_array().unwrap();
-    let staged = match stage_attachments(source, paths, cancelled).await {
-        Ok(files) => files,
-        Err(reason) => return finish_preparation(db, id, reason),
-    };
     let refusal = {
         let mut connection = db.lock().expect("db lock");
         let tx = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -125,13 +121,24 @@ async fn prepare(
     if let Some(reason) = refusal {
         return finish_preparation(db, id, reason);
     }
-    for (index, file) in staged.into_iter().enumerate() {
-        if crate::executor::write_agent_attachment(target, id, index, file)
-            .await
-            .is_err()
-        {
-            return finish_preparation(db, id, "attachment_write_failed");
+    for (index, path) in paths.iter().enumerate() {
+        if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
+            return finish_preparation(db, id, "attachment_preparation_cancelled");
         }
+        if let Err(reason) = crate::executor::copy_agent_attachment(
+            source,
+            target,
+            path.as_str().unwrap(),
+            id,
+            index,
+        )
+        .await
+        {
+            return finish_preparation(db, id, reason);
+        }
+    }
+    if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
+        return finish_preparation(db, id, "attachment_preparation_cancelled");
     }
     if crate::executor::publish_agent_attachments(target, id)
         .await
@@ -144,13 +151,19 @@ async fn prepare(
         files.push(json!({"filename":path.as_str().unwrap().rsplit('/').next(),
             "path":format!("tmp/agent-requests/{id}/{index}")}));
     }
-    db.lock().expect("db lock").execute(
+    let update = db.lock().expect("db lock").execute(
         "UPDATE updates SET state='queued',request=request || ?2 WHERE id=?1 AND state='publishing'",
-        params![
-            id,
-            format!("\n\nRequest attachments (JSON): {}", json!(files))
-        ],
-    )?;
+        params![id, format!("\n\nRequest attachments (JSON): {}", json!(files))],
+    );
+    if !matches!(update, Ok(1)) {
+        if crate::executor::cleanup_agent_attachments(target, id)
+            .await
+            .is_err()
+        {
+            crate::diagnostics::event("agent_contact", "cleanup", "attachment_cleanup_failed");
+        }
+        return finish_preparation(db, id, "attachment_queue_update_failed");
+    }
     Ok(json!({"ok":true,"request_id":id}))
 }
 
@@ -173,32 +186,6 @@ fn finish_preparation(db: &crate::Db, id: i64, reason: &'static str) -> rusqlite
         params![id, state],
     )?;
     Ok(failure(reason))
-}
-
-async fn stage_attachments(
-    source: &str,
-    paths: &[Value],
-    cancelled: &std::sync::atomic::AtomicBool,
-) -> Result<Vec<std::fs::File>, &'static str> {
-    use std::io::{Seek, SeekFrom};
-    let mut staged = Vec::new();
-    for path in paths {
-        if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
-            return Err("attachment_preparation_cancelled");
-        }
-        let mut file = tempfile::tempfile().map_err(|_| "attachment_stage_failed")?;
-        let writer = file.try_clone().map_err(|_| "attachment_stage_failed")?;
-        crate::executor::read_agent_attachment(source, path.as_str().unwrap(), writer)
-            .await
-            .map_err(|_| "attachment_read_failed")?;
-        if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
-            return Err("attachment_preparation_cancelled");
-        }
-        file.seek(SeekFrom::Start(0))
-            .map_err(|_| "attachment_stage_failed")?;
-        staged.push(file);
-    }
-    Ok(staged)
 }
 
 pub fn cleanup_pending(db: &Connection) -> rusqlite::Result<Vec<i64>> {
