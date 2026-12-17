@@ -112,6 +112,7 @@ function overview(data) {
     tile('Automations', 'automations', 'Schedules, prompts and recent run status.', '/settings/automations'),
     tile('Connectors', 'connectors', 'MCP servers, HTTP connections and Git repositories.', '/settings/connectors'),
     tile('Integration credentials', 'credentials', 'Manage saved credentials and agent grants.', '/settings/connections'),
+    tile('Identity links', 'identities', 'Link Google and Slack accounts.', '/settings/identities'),
   );
   if (data.admin) nav.append(tile('Gateway configuration', 'configuration', 'Gateway-wide settings.', '/settings/configuration'));
   const visible = data.agents.filter(agent => agent.access);
@@ -241,9 +242,13 @@ const connectorTypes = [
   ['git_repositories', 'Git repositories'],
 ];
 
-function connectorFields(key, entry) {
+function connectorFields(key, entry, agentId) {
+  const service = entry.credential_service;
+  const credential = service
+    ? link(service, '/settings/accounts/' + encodeURIComponent(service) + '?' + new URLSearchParams({ agent: agentId }))
+    : null;
   const common = [
-    ['Credential service', entry.credential_service || 'None'],
+    ['Credential service', credential],
     ['Timeout', entry.timeout_seconds == null ? null : entry.timeout_seconds + ' seconds'],
   ];
   if (key === 'mcp_servers') {
@@ -273,8 +278,9 @@ function connectorCards(agent) {
     const grid = element('div', undefined, 'gateway-grid');
     for (const [registration, entry] of entries) {
       const node = card();
-      node.append(title(registration, key === 'mcp_servers' ? (entry.enabled ? 'Enabled' : 'Disabled') : null, entry.enabled),
-        fields(connectorFields(key, entry)));
+      const disabled = key === 'mcp_servers' && entry.enabled === false;
+      node.append(title(registration, disabled ? 'Disabled in configuration' : null),
+        fields(connectorFields(key, entry, agent.id)));
       grid.append(node);
     }
     wrapper.append(grid);
