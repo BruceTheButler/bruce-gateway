@@ -205,33 +205,6 @@ impl SlackApi {
         })
     }
 
-    pub(crate) fn with_bot_token(&self, token: String) -> Self {
-        Self {
-            client: self.client.clone(),
-            endpoint: self.endpoint.clone(),
-            token,
-        }
-    }
-
-    pub(crate) async fn directory_page(&self, db: &crate::Db, agent: &str, cursor: &str) -> Value {
-        let denied = crate::model::slack_denied_methods_for(&db.lock().expect("db lock"), agent);
-        match denied {
-            Ok(denied) if blocked("users.list", &denied) => failure("method_denied"),
-            Ok(_) => {
-                self.request(&Call {
-                    method: "users.list".into(),
-                    params: Map::from_iter([
-                        ("limit".into(), json!(200)),
-                        ("cursor".into(), json!(cursor)),
-                    ]),
-                    get: Some(true),
-                })
-                .await
-            }
-            Err(reason) => failure(reason),
-        }
-    }
-
     pub async fn call(&self, db: &crate::Db, origin: (&str, &str), args: &Value) -> Value {
         let Ok(mut call) = serde_json::from_value::<Call>(args.clone()) else {
             return failure("invalid_arguments");

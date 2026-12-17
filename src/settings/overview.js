@@ -275,7 +275,6 @@ function configuration(data) {
   node.append(fields([
     ['Settings website', settings.web_settings.enabled ? 'Enabled' : 'Disabled'],
     ['Deployment instructions', settings.additional_instructions],
-    ['Agents that can manage credentials', settings.credential_admin_agents?.length ? list(settings.credential_admin_agents) : 'None'],
   ]), link('View integration credentials', '/settings/connections'));
   content.append(node);
 }

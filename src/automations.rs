@@ -164,9 +164,17 @@ const JOB_ROWS: &str =
  FROM automation_jobs a";
 
 fn row_job(row: &rusqlite::Row<'_>) -> rusqlite::Result<Job> {
-    let definition = serde_json::from_str(&row.get::<_, String>(1)?).ok();
+    let id: i64 = row.get(0)?;
+    let definition = serde_json::from_str(&row.get::<_, String>(1)?)
+        .inspect_err(|error| {
+            eprintln!(
+                "component=automation operation=read_job reason=definition_decode_failed job={id} category={:?}",
+                error.classify()
+            );
+        })
+        .ok();
     Ok(Job {
-        id: row.get(0)?,
+        id,
         definition,
         channel: row.get(2)?,
         thread: row.get(3)?,

@@ -87,50 +87,26 @@ pub(super) async fn get(State(web): State<Web>, headers: HeaderMap, uri: Uri) ->
 }
 
 async fn resolve_names(web: &Web, data: &mut Value) {
-    let Some(agents) = data["agents"].as_array_mut() else {
-        return;
+    let people = |agent: &Value| {
+        agent["people"].as_array().is_some_and(|people| {
+            people
+                .iter()
+                .any(|person| person["name"].is_null() && person["team"] == web.app.workspace)
+        })
     };
-    let mut workspaces = BTreeMap::new();
-    let primary = crate::agents::id();
-    for agent in agents.iter() {
-        for person in agent["people"].as_array().into_iter().flatten() {
-            if person["name"].is_null()
-                && let (Some(id), Some(team)) = (agent["id"].as_str(), person["team"].as_str())
-            {
-                let selected = workspaces
-                    .entry(team.to_owned())
-                    .or_insert_with(|| id.to_owned());
-                if id == primary {
-                    *selected = primary.clone();
-                }
-            }
-        }
+    if !data["agents"]
+        .as_array()
+        .is_some_and(|agents| agents.iter().any(people))
+    {
+        return;
     }
-    for (team, agent) in workspaces {
-        let slack = if agent == primary {
-            web.slack.clone()
-        } else {
-            match crate::agents::slack_directory_token(&agent, &team) {
-                Ok(token) => web.slack.with_bot_token(token),
-                Err(error) => {
-                    eprintln!(
-                        "component=settings operation=overview_directory reason=bot_token_unavailable agent={agent:?} kind={:?}",
-                        error.kind()
-                    );
-                    continue;
-                }
-            }
-        };
-        match web.directory_for(&slack, &agent, &team).await {
-            Ok(directory) => apply_names(agents, &team, directory),
-            Err((_, reason)) => eprintln!(
-                "component=settings operation=overview_directory reason={reason} agent={agent:?}"
-            ),
+    let directory = match web.directory().await {
+        Ok(directory) => directory,
+        Err((_, reason)) => {
+            eprintln!("component=settings operation=overview_directory reason={reason}");
+            return;
         }
-    }
-}
-
-fn apply_names(agents: &mut [Value], team: &str, directory: Vec<super::Member>) {
+    };
     let names = directory
         .into_iter()
         .map(|member| {
@@ -144,9 +120,9 @@ fn apply_names(agents: &mut [Value], team: &str, directory: Vec<super::Member>) 
             )
         })
         .collect::<BTreeMap<_, _>>();
-    for agent in agents {
+    for agent in data["agents"].as_array_mut().into_iter().flatten() {
         for person in agent["people"].as_array_mut().into_iter().flatten() {
-            if person["team"] == team
+            if person["team"] == web.app.workspace
                 && let Some(name) = person["id"].as_str().and_then(|id| names.get(id))
                 && !name.is_empty()
             {
@@ -218,7 +194,9 @@ fn snapshot(
     }
     let mut data = json!({"agents": agents, "linked": viewer.linked, "admin": viewer.admin, "version": env!("CARGO_PKG_VERSION")});
     if page == "configuration" && viewer.admin {
-        data["settings"] = json!(crate::model::overview_settings(db, primary, false, true)?);
+        let mut settings = crate::model::overview_settings(db, primary, false, true)?;
+        settings.remove("credential_admin_agents");
+        data["settings"] = json!(settings);
     }
     Ok(data)
 }
@@ -250,63 +228,6 @@ fn people(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[tokio::test]
-    async fn directory_names_are_scoped_to_the_agent_workspace() {
-        use axum::{Router, routing::get};
-        use std::sync::{Arc, Mutex};
-
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let endpoint = format!("http://{}", listener.local_addr().unwrap());
-        let server = tokio::spawn(axum::serve(listener, Router::new().route(
-            "/users.list",
-            get(|headers: HeaderMap| async move {
-                let member = match headers.get("authorization").and_then(|header| header.to_str().ok()) {
-                    Some("Bearer first-fixture") => json!({"id":"U123","team_id":"T1","real_name":"First Workspace"}),
-                    Some("Bearer second-fixture") => json!({"id":"U123","team_id":"T2","real_name":"Second Workspace"}),
-                    _ => return Json(json!({"ok":false,"error":"invalid_auth"})),
-                };
-                Json(json!({"ok":true,"members":[member, {"id":"U999","team_id":"T3","real_name":"Wrong Workspace"}]}))
-            }),
-        )).into_future());
-        let db = Connection::open_in_memory().unwrap();
-        crate::init(&db).unwrap();
-        let primary = crate::slack_api::SlackApi::new(endpoint, "first-fixture".into()).unwrap();
-        let second = primary.with_bot_token("second-fixture".into());
-        let app = Arc::new(crate::App {
-            db: Arc::new(Mutex::new(db)),
-            secret: String::new(),
-            workspace: "T1".into(),
-            user: "U123".into(),
-            identity: crate::behavior::SlackIdentity::resolve(
-                "http://127.0.0.1:1",
-                "fixture",
-                "T1",
-            )
-            .await,
-        });
-        let web = Web::new(app, primary).unwrap();
-        let mut agents = [
-            json!({"people":[{"id":"U123","team":"T1","name":null}]}),
-            json!({"people":[{"id":"U123","team":"T2","name":null},{"id":"U999","team":"T2","name":null}]}),
-        ];
-        apply_names(&mut agents, "T1", web.directory().await.unwrap());
-        assert!(agents[1]["people"][0]["name"].is_null());
-        apply_names(
-            &mut agents,
-            "T2",
-            web.directory_for(&second, "second", "T2").await.unwrap(),
-        );
-        assert_eq!(agents[0]["people"][0]["name"], "First Workspace");
-        assert_eq!(agents[1]["people"][0]["name"], "Second Workspace");
-        assert!(agents[1]["people"][1]["name"].is_null());
-        web.app.db.lock().unwrap().execute(
-            "INSERT INTO agent_settings VALUES ('second','slack_denied_methods','[\"users.list\"]')",
-            [],
-        ).unwrap();
-        assert!(web.directory_for(&second, "second", "T2").await.is_err());
-        server.abort();
-    }
 
     #[test]
     fn full_roster_and_private_details_use_different_access_rules() {

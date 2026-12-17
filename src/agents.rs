@@ -30,14 +30,7 @@ struct Slack {
     bot_token_file: PathBuf,
 }
 
-struct StartedSlackAccount {
-    agent: String,
-    team: String,
-    user: String,
-    bot_token_file: PathBuf,
-}
-
-static STARTED_SLACK_ACCOUNTS: OnceLock<Vec<StartedSlackAccount>> = OnceLock::new();
+static STARTED_SLACK_ACCOUNTS: OnceLock<Vec<(String, String, String)>> = OnceLock::new();
 
 const DEFAULT_AGENT_ID: &str = "bruce";
 
@@ -177,12 +170,7 @@ pub fn start(
         };
         let command =
             prepare().map_err(|e| io::Error::other(format!("agent {}: {e}", agent.id)))?;
-        accounts.push(StartedSlackAccount {
-            agent: agent.id.clone(),
-            team: agent.slack.team_id,
-            user: agent.slack.user_id,
-            bot_token_file: agent.slack.bot_token_file,
-        });
+        accounts.push((agent.id.clone(), agent.slack.team_id, agent.slack.user_id));
         commands.push((agent.id, command));
     }
     let children = commands
@@ -216,27 +204,6 @@ pub fn slack_accounts(
     primary_team: &str,
     primary_user: &str,
 ) -> impl Iterator<Item = (String, String, String)> {
-    std::iter::once((id(), primary_team.into(), primary_user.into())).chain(
-        STARTED_SLACK_ACCOUNTS
-            .get()
-            .into_iter()
-            .flatten()
-            .map(|account| {
-                (
-                    account.agent.clone(),
-                    account.team.clone(),
-                    account.user.clone(),
-                )
-            }),
-    )
-}
-
-pub(crate) fn slack_directory_token(agent: &str, team: &str) -> io::Result<String> {
-    let account = STARTED_SLACK_ACCOUNTS
-        .get()
-        .into_iter()
-        .flatten()
-        .find(|account| account.agent == agent && account.team == team)
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "Slack account unavailable"))?;
-    token(&account.bot_token_file)
+    std::iter::once((id(), primary_team.into(), primary_user.into()))
+        .chain(STARTED_SLACK_ACCOUNTS.get().into_iter().flatten().cloned())
 }
