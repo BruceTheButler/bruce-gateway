@@ -221,10 +221,15 @@ async fn attachment_cleanup(db: super::Db) -> Result<(), Box<dyn std::error::Err
         let pending = crate::agent_contact::cleanup_pending(&db.lock().expect("db lock"));
         match pending {
             Ok(ids) => {
-                for (id, token) in ids {
-                    if crate::executor::cleanup_agent_attachments(&crate::agents::id(), id, &token)
-                        .await
-                        .is_ok()
+                for (id, token, count) in ids {
+                    if crate::executor::cleanup_agent_attachments(
+                        &crate::agents::id(),
+                        id,
+                        &token,
+                        count,
+                    )
+                    .await
+                    .is_ok()
                     {
                         mark_attachment_cleanup(&db.lock().expect("db lock"), id);
                     } else {
@@ -454,7 +459,7 @@ mod tests {
         mark_attachment_cleanup(&db, 1);
         assert_eq!(
             crate::agent_contact::cleanup_pending(&db).unwrap(),
-            vec![(1, "token".into())]
+            vec![(1, "token".into(), 0)]
         );
         enqueue(&db, "C1", "1", "other work", None, None).unwrap();
         assert_eq!(claim(&mut db).unwrap().unwrap().3, "other work");
