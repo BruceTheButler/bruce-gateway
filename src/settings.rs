@@ -686,7 +686,11 @@ async fn voice_access(web: &Web, headers: &HeaderMap) -> ResultWeb<(Claims, Vec<
         }
     }
     if agents.is_empty() {
-        return Err(if linked { VOICE_ADMISSION_DENIED } else { VOICE_LINK_REQUIRED });
+        return Err(if linked {
+            VOICE_ADMISSION_DENIED
+        } else {
+            VOICE_LINK_REQUIRED
+        });
     }
     Ok((claims, agents))
 }
@@ -944,27 +948,42 @@ mod tests {
             let body = axum::body::to_bytes(response.into_body(), 4096).await.unwrap();
             assert_eq!(serde_json::from_slice::<Value>(&body).unwrap(), json!({"error": expected.1}));
         }
-        web.app.db.lock().unwrap().execute(
-            "UPDATE settings_people SET slack_id='U1'", [],
-        ).unwrap();
+        web.app
+            .db
+            .lock()
+            .unwrap()
+            .execute("UPDATE settings_people SET slack_id='U1'", [])
+            .unwrap();
         let response = voice_agents(State(web.clone()), headers.clone()).await;
         assert_eq!(response.status(), StatusCode::OK);
-        let body = axum::body::to_bytes(response.into_body(), 4096).await.unwrap();
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
         let id = crate::agents::id();
         let roster = serde_json::from_slice::<Value>(&body).unwrap();
         assert_eq!(roster["agents"], json!([id]));
         assert_eq!(roster["display_names"][&id], id);
 
         crate::model::write_setting(
-            &web.app.db.lock().unwrap(), "agent_display_name", "Bruce 2.0",
-        ).unwrap();
+            &web.app.db.lock().unwrap(),
+            "agent_display_name",
+            "Bruce 2.0",
+        )
+        .unwrap();
         let response = voice_agents(State(web.clone()), headers.clone()).await;
         assert_eq!(response.status(), StatusCode::OK);
-        let body = axum::body::to_bytes(response.into_body(), 4096).await.unwrap();
-        assert_eq!(serde_json::from_slice::<Value>(&body).unwrap()["display_names"][&id], "Bruce 2.0");
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&body).unwrap()["display_names"][&id],
+            "Bruce 2.0"
+        );
 
         let response = crate::metrics::scrape(State(web.app.db.clone())).await;
-        let body = axum::body::to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+        let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
         let metrics = std::str::from_utf8(&body).unwrap();
         for outcome in ["slack_link_required", "agent_admission_denied", "ok"] {
             assert!(metrics.contains(&format!(
