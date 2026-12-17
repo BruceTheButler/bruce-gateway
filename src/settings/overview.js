@@ -111,6 +111,7 @@ function overview(data) {
     tile('Agents', 'agents', 'Roster, models, sandbox mounts and Slack access.', '/settings/agents'),
     tile('Automations', 'automations', 'Schedules, prompts and recent run status.', '/settings/automations'),
     tile('Connectors', 'connectors', 'MCP servers, HTTP connections and Git repositories.', '/settings/connectors'),
+    tile('Integration credentials', 'credentials', 'Manage saved credentials and agent grants.', '/settings/connections'),
   );
   if (data.admin) nav.append(tile('Gateway configuration', 'configuration', 'Gateway-wide settings.', '/settings/configuration'));
   const visible = data.agents.filter(agent => agent.access);
