@@ -278,8 +278,7 @@ function connectorCards(agent) {
     const grid = element('div', undefined, 'gateway-grid');
     for (const [registration, entry] of entries) {
       const node = card();
-      const disabled = key === 'mcp_servers' && entry.enabled === false;
-      node.append(title(registration, disabled ? 'Disabled in configuration' : null),
+      node.append(title(registration),
         fields(connectorFields(key, entry, agent.id)));
       grid.append(node);
     }

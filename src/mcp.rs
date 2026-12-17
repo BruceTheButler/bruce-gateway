@@ -98,7 +98,6 @@ enum ToolPolicy {
 #[derive(Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 struct Options {
-    enabled: Option<bool>,
     url: Option<String>,
     url_env: Option<String>,
     url_arg: Option<String>,
@@ -121,7 +120,7 @@ pub fn settings_schema(_: &[String]) -> Value {
     json!({"type":"object","propertyNames":{"pattern":"^[A-Za-z0-9_-]{1,32}$"},"additionalProperties":{
         "type":"object","additionalProperties":false,
         "properties":{
-            "enabled":{"type":"boolean"},"url":{"type":"string"},
+            "url":{"type":"string"},
             "credential_service":{"type":"string","description":"Named credential service for this connection"},
             "url_arg":{"type":"string","description":"Stdio command-line flag followed by the registered URL"},
             "url_env":{"type":"string","description":"Stdio environment variable that receives the registered URL (default CONNECTOR_URL for managed auth)"},
@@ -361,7 +360,7 @@ fn configured_servers(
 ) -> Result<Vec<Server>, &'static str> {
     let registrations: BTreeMap<String, Options> = serde_json::from_value(value.clone())
         .map_err(|_| "use an object keyed by MCP runtime name with connector settings")?;
-    let mut enabled = Vec::new();
+    let mut servers = Vec::new();
     for (name, options) in &registrations {
         if name.len() > 32
             || name.is_empty()
@@ -414,15 +413,12 @@ fn configured_servers(
             server.default_tool_policy = options.default_tool_policy.unwrap_or_default();
             server.tool_policies = options.tool_policies.clone().unwrap_or_default();
         }
-        if options.enabled.unwrap_or(true) {
-            if server.bearer.is_some() && server.remote_url.is_none() && server.stdio_url.is_none()
-            {
-                return Err("provide the connector URL to register this connector");
-            }
-            enabled.push(server);
+        if server.bearer.is_some() && server.remote_url.is_none() && server.stdio_url.is_none() {
+            return Err("provide the connector URL to register this connector");
         }
+        servers.push(server);
     }
-    Ok(enabled)
+    Ok(servers)
 }
 
 pub(crate) fn valid_approved_options(raw: &str) -> bool {

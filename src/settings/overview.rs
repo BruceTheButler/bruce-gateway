@@ -236,7 +236,7 @@ mod tests {
         }
         db.execute(
             "INSERT INTO agent_settings VALUES ('open','mcp_servers',?1)",
-            [json!({"reports":{"url":"https://example.com/PRIVATE_URL","env":{"TOKEN":"PRIVATE_ENV"},"allow_tools":["read_reports"],"enabled":false}}).to_string()],
+            [json!({"reports":{"url":"https://example.com/PRIVATE_URL","env":{"TOKEN":"PRIVATE_ENV"},"allow_tools":["read_reports"]}}).to_string()],
         ).unwrap();
         let ids = BTreeSet::from(["open".into(), "closed".into()]);
         let accounts = vec![

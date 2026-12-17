@@ -74,7 +74,6 @@ const MCP_SERVERS: Setting = Setting {
     web_view: |v| {
         named_web_entries(v, |e| {
             json!({
-                "enabled":e["enabled"].as_bool().unwrap_or(true),
                 "transport":if e["executable"].is_string() {"stdio"} else if e["url"].is_string() {"Streamable HTTP"} else {"No runtime destination"},
                 "credential_service":e["credential_service"],
                 "executable":e["executable"],
@@ -907,8 +906,8 @@ mod tests {
         let conn = Connection::open(uri).unwrap();
         crate::database::configure(&conn, "worker").unwrap();
         let original = json!({
-            "reports": {"executable":"reports", "enabled":false, "args":["private argument"]},
-            "reader": {"enabled":false}
+            "reports": {"executable":"reports", "args":["private argument"]},
+            "reader": {"executable":"reader"}
         });
         write_setting(&conn, MCP_SERVERS.key, &original.to_string()).unwrap();
         let db = std::sync::Arc::new(std::sync::Mutex::new(conn));
@@ -917,7 +916,7 @@ mod tests {
             &db,
             &json!({
                 "action":"add_entry", "key":"mcp_servers", "entry_id":"extra",
-                "value":{"enabled":false,"executable":"extra"}
+                "value":{"executable":"extra"}
             }),
             &[],
             origin,
@@ -926,7 +925,7 @@ mod tests {
         let invalid = crate::diagnostics::TURN.scope(58, async {
             config_call(&db, &json!({
                 "action":"add_entry", "key":"mcp_servers", "entry_id":"invalid/private-fixture",
-                "value":{"enabled":false,"executable":"reports"}
+                "value":{"executable":"reports"}
             }), &[], origin)
         }).await;
         assert_eq!(invalid["error"], "invalid_mcp_runtime_name");
@@ -934,7 +933,7 @@ mod tests {
             &db,
             &json!({
                 "action":"add_entry", "key":"mcp_servers", "entry_id":"REPORTS",
-                "value":{"enabled":false,"executable":"reports"}
+                "value":{"executable":"reports"}
             }),
             &[],
             origin,

@@ -124,6 +124,7 @@ for the exact entry name. With
 `add_entry`, supply the new connector object as `value`. With `update_entry`,
 supply only the top-level fields to replace. A supplied nested object or list
 replaces that field in full. Use `propose` for whole-map replacement.
+To stop using an MCP connector, remove its registration from that map.
 
 Use `add_member` and `remove_member` with one string value for
 `slack_allowed_users` and `slack_denied_methods`.

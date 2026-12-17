@@ -60,6 +60,49 @@ mod tests {
     use super::*;
 
     #[test]
+    fn removes_legacy_mcp_enable_flags() {
+        let db = Connection::open_in_memory().unwrap();
+        configure(&db, "primary").unwrap();
+        let previous = &migrations::ALL[..migrations::ALL.len() - 1];
+        run_migrations(&db, previous).unwrap();
+        let old = serde_json::json!({
+            "on": {"executable":"on", "enabled":true},
+            "off": {"executable":"off", "enabled":false},
+            "plain": {"url":"https://example.test/mcp"},
+        });
+        db.execute(
+            "INSERT INTO settings VALUES ('mcp_servers',?1)",
+            [old.to_string()],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO agent_settings VALUES ('worker','mcp_servers',?1)",
+            [old.to_string()],
+        )
+        .unwrap();
+        migrate(&db).unwrap();
+        let expected = serde_json::json!({
+            "on": {"executable":"on"},
+            "plain": {"url":"https://example.test/mcp"},
+        });
+        for table in ["settings", "agent_settings"] {
+            let raw: String = db
+                .query_row(
+                    &format!("SELECT value FROM {table} WHERE key='mcp_servers'"),
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&raw).unwrap(),
+                expected
+            );
+            assert!(crate::mcp::valid_approved_options(&raw));
+        }
+        assert!(!crate::mcp::valid_approved_options(&old.to_string()));
+    }
+
+    #[test]
     fn numbered_migrations_resume_after_failure_and_reject_newer_versions() {
         let db = Connection::open_in_memory().unwrap();
         let create: Migration = |db| db.execute_batch("CREATE TABLE fixture(value INTEGER)");
@@ -237,8 +280,7 @@ mod tests {
         let migrated_name = http[&long_name]["credential_service"].as_str().unwrap();
         assert!(crate::credential_services::valid_name(migrated_name));
         assert!(services.contains_key(migrated_name));
-        assert_eq!(mcp["disabled"]["enabled"], false);
-        assert!(mcp["disabled"].get("credential_service").is_none());
+        assert!(mcp.get("disabled").is_none());
         let accounts = crate::auth::account_access(&db, "shop", "").unwrap();
         assert_eq!(accounts[0].label.as_deref(), Some("Shop"));
         assert!(matches!(

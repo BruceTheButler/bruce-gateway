@@ -19,7 +19,31 @@ pub(super) const ALL: &[super::Migration] = &[
     version_015,
     version_016,
     version_017,
+    version_018,
 ];
+
+fn version_018(db: &Connection) -> rusqlite::Result<()> {
+    // Remove disabled registrations so upgrading cannot activate them.
+    for table in ["settings", "agent_settings"] {
+        db.execute_batch(&format!(
+            "UPDATE {table}
+             SET value = (
+                 SELECT json_group_object(entry.key, CASE WHEN entry.type = 'object'
+                     THEN json_remove(entry.value, '$.enabled') ELSE {table}.value -> entry.fullkey END)
+                 FROM json_each({table}.value) AS entry
+                 WHERE CASE WHEN entry.type = 'object'
+                     THEN json_type(entry.value, '$.enabled') IS NOT 'false' ELSE 1 END
+             )
+             WHERE key = 'mcp_servers'
+               AND CASE WHEN json_valid(value) THEN json_type(value) = 'object' ELSE 0 END
+               AND EXISTS (
+                   SELECT 1 FROM json_each({table}.value) AS entry
+                   WHERE entry.type = 'object' AND json_type(entry.value, '$.enabled') IS NOT NULL
+               );",
+        ))?;
+    }
+    Ok(())
+}
 
 fn version_017(db: &Connection) -> rusqlite::Result<()> {
     db.execute_batch(
