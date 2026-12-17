@@ -105,6 +105,32 @@ pub fn credential_admin_enabled(db: &Connection, agent: &str) -> rusqlite::Resul
     })
 }
 
+const AGENT_DISPLAY_NAME: Setting = Setting {
+    key: "agent_display_name",
+    label: "agent display name",
+    description: "Label for this agent in the native voice call list. Clear it to use the agent ID.",
+    value_schema: |_| json!({"type":"string","maxLength":80}),
+    default_raw: "",
+    decode: |raw| Ok(Value::String(raw)),
+    encode: |value, _| {
+        let name = value.as_str().ok_or("provide a display name or an empty string")?;
+        let name = name.trim();
+        if name.chars().count() > 80 || name.chars().any(char::is_control) {
+            return Err("provide a single-line display name of at most 80 characters");
+        }
+        Ok(name.into())
+    },
+};
+
+pub fn agent_display_name(db: &Connection, agent: &str) -> rusqlite::Result<String> {
+    let name: Option<String> = db.query_row(
+        "SELECT value FROM agent_settings WHERE agent_id=?1 AND key=?2",
+        rusqlite::params![agent, AGENT_DISPLAY_NAME.key],
+        |row| row.get(0),
+    ).optional()?;
+    Ok(name.filter(|name| !name.trim().is_empty()).unwrap_or_else(|| agent.into()))
+}
+
 const SLACK_ALLOWED_USERS: Setting = Setting {
     key: "slack_allowed_users",
     label: "Slack allowed users",
@@ -270,6 +296,7 @@ const SETTINGS: &[Setting] = &[
     HTTP_CONNECTIONS,
     GIT_REPOSITORIES,
     SLACK_ALLOWED_USERS,
+    AGENT_DISPLAY_NAME,
     SANDBOX,
 ];
 

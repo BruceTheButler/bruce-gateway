@@ -660,36 +660,67 @@ pub fn connect_integration(db: &crate::Db, connector: Option<&str>) -> Value {
     json!({"error":"Connection setup is unavailable for the requested integration.","available": available})
 }
 
+const VOICE_LINK_REQUIRED: Failure = (StatusCode::FORBIDDEN, "voice_slack_link_required");
+const VOICE_ADMISSION_DENIED: Failure = (StatusCode::FORBIDDEN, "voice_agent_admission_denied");
+
 async fn voice_access(web: &Web, headers: &HeaderMap) -> ResultWeb<(Claims, Vec<String>)> {
     let (_, claims) = web.authenticate(headers).await?;
     let accounts = crate::agents::slack_accounts(&web.app.workspace, &web.app.user);
     let mut db = web.app.db.lock().expect("db lock");
     record_login(&mut db, &claims).map_err(|_| DATABASE)?;
     let mut agents = Vec::new();
+    let mut linked = false;
     for (agent, team, default_user) in accounts {
         let slack_id = db.query_row(
             "SELECT slack_id FROM settings_people WHERE issuer=?1 AND google_subject=?2 AND slack_team=?3",
             params![claims.iss, claims.sub, team], |row| row.get::<_, Option<String>>(0),
         ).optional().map_err(|_| DATABASE)?.flatten();
-        if let Some(user) = slack_id
-            && crate::model::slack_sender_allowed_for(&db, &agent, &user, &default_user)
-                .map_err(|_| DATABASE)?
+        let Some(user) = slack_id else {
+            continue;
+        };
+        linked = true;
+        if crate::model::slack_sender_allowed_for(&db, &agent, &user, &default_user)
+            .map_err(|_| DATABASE)?
         {
             agents.push(agent);
         }
     }
     if agents.is_empty() {
-        return Err((StatusCode::FORBIDDEN, "voice_agent_admission_denied"));
+        return Err(if linked { VOICE_ADMISSION_DENIED } else { VOICE_LINK_REQUIRED });
     }
     Ok((claims, agents))
 }
 
 async fn voice_agents(State(web): State<Web>, headers: HeaderMap) -> Response {
-    reply(
-        voice_access(&web, &headers)
-            .await
-            .map(|(_, agents)| Json(json!({"agents":agents})).into_response()),
-    )
+    static REQUESTS: std::sync::LazyLock<prometheus::IntCounterVec> =
+        std::sync::LazyLock::new(|| {
+            prometheus::register_int_counter_vec!(
+                "bruce_gateway_voice_roster_requests_total",
+                "Voice roster requests by outcome",
+                &["outcome"]
+            )
+            .unwrap()
+        });
+    let result = voice_access(&web, &headers).await.and_then(|(_, agents)| {
+        let db = web.app.db.lock().expect("db lock");
+        let display_names = agents
+            .iter()
+            .map(|id| Ok((id, crate::model::agent_display_name(&db, id)?)))
+            .collect::<rusqlite::Result<std::collections::BTreeMap<_, _>>>()
+            .map_err(|_| DATABASE)?;
+        Ok(Json(json!({"agents": agents, "display_names": display_names})).into_response())
+    });
+    let outcome = match &result {
+        Ok(_) => "ok",
+        Err(VOICE_LINK_REQUIRED) => "slack_link_required",
+        Err(VOICE_ADMISSION_DENIED) => "agent_admission_denied",
+        Err(_) => "error",
+    };
+    REQUESTS.with_label_values(&[outcome]).inc();
+    if let Err((_, reason)) = &result {
+        crate::diagnostics::event("voice", "roster", reason);
+    }
+    reply(result)
 }
 
 async fn voice_call(
@@ -703,7 +734,13 @@ async fn voice_call(
         if headers.contains_key(header::ORIGIN) {
             return Err((StatusCode::FORBIDDEN, "voice_native_client_required"));
         }
-        let (claims, agents) = voice_access(&web, &headers).await?;
+        let (claims, agents) = voice_access(&web, &headers).await.map_err(|failure| {
+            if failure == VOICE_LINK_REQUIRED {
+                VOICE_ADMISSION_DENIED
+            } else {
+                failure
+            }
+        })?;
         let directory = web
             .voice_directory
             .ok_or((StatusCode::SERVICE_UNAVAILABLE, "voice_worker_unavailable"))?;
@@ -891,23 +928,49 @@ mod tests {
                 .status(),
             StatusCode::UNAUTHORIZED
         );
-        assert_eq!(
-            voice_agents(State(web.clone()), headers.clone())
-                .await
-                .status(),
-            StatusCode::FORBIDDEN
-        );
+        for (link_update, expected) in [
+            (None, VOICE_LINK_REQUIRED),
+            (Some("INSERT INTO settings_people(issuer,google_email,google_subject,slack_team,slack_username)
+                   VALUES ('https://example.cloudflareaccess.com','owner@example.com','fixture-user','T1','owner')"),
+             VOICE_LINK_REQUIRED),
+            (Some("UPDATE settings_people SET slack_id='U2'"), VOICE_ADMISSION_DENIED),
+        ] {
+            if let Some(sql) = link_update {
+                web.app.db.lock().unwrap().execute(sql, []).unwrap();
+            }
+            let response = voice_agents(State(web.clone()), headers.clone()).await;
+            assert_eq!(response.status(), expected.0);
+            assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+            let body = axum::body::to_bytes(response.into_body(), 4096).await.unwrap();
+            assert_eq!(serde_json::from_slice::<Value>(&body).unwrap(), json!({"error": expected.1}));
+        }
         web.app.db.lock().unwrap().execute(
-            "INSERT INTO settings_people(issuer,google_email,google_subject,slack_team,slack_username,slack_id)
-             VALUES ('https://example.cloudflareaccess.com','owner@example.com','fixture-user','T1','owner','U1')",
-            [],
+            "UPDATE settings_people SET slack_id='U1'", [],
         ).unwrap();
-        assert_eq!(
-            voice_agents(State(web.clone()), headers.clone())
-                .await
-                .status(),
-            StatusCode::OK
-        );
+        let response = voice_agents(State(web.clone()), headers.clone()).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 4096).await.unwrap();
+        let id = crate::agents::id();
+        let roster = serde_json::from_slice::<Value>(&body).unwrap();
+        assert_eq!(roster["agents"], json!([id]));
+        assert_eq!(roster["display_names"][&id], id);
+
+        crate::model::write_setting(
+            &web.app.db.lock().unwrap(), "agent_display_name", "Bruce 2.0",
+        ).unwrap();
+        let response = voice_agents(State(web.clone()), headers.clone()).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 4096).await.unwrap();
+        assert_eq!(serde_json::from_slice::<Value>(&body).unwrap()["display_names"][&id], "Bruce 2.0");
+
+        let response = crate::metrics::scrape(State(web.app.db.clone())).await;
+        let body = axum::body::to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+        let metrics = std::str::from_utf8(&body).unwrap();
+        for outcome in ["slack_link_required", "agent_admission_denied", "ok"] {
+            assert!(metrics.contains(&format!(
+                "bruce_gateway_voice_roster_requests_total{{outcome=\"{outcome}\"}}"
+            )));
+        }
         voice_control_round_trip(&web, assertion).await;
         for (response, expected) in [
             (

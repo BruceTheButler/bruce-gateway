@@ -499,7 +499,16 @@ the account’s current voice. The pinned Codex API exposes an account-wide voic
 preference, so a gateway default and per-agent voice overrides need a
 session-scoped voice selector in Codex.
 
-- `GET /voice/agents` returns `{"agents":["agent-id"]}`.
+- `GET /voice/agents` returns IDs for call requests and display names for the
+  call list, for example `{"agents":["bruce"],"display_names":{"bruce":"Bruce 2.0"}}`.
+  Set `agent_display_name` through `configuration` in the agent’s conversation.
+  The label takes effect after Slack approval. An empty or unset label uses the ID.
+  With a valid Access identity but no admitted agents, the roster returns HTTP
+  403 with one of these JSON error codes:
+  - `voice_slack_link_required` if the Slack account link is missing or pending.
+    Offer **View Account Setup** at `/settings/identities`.
+  - `voice_agent_admission_denied` if the Slack account is linked and has no
+    agent access. Ask an administrator to grant access.
 - Upgrade `GET /voice/call` to a WebSocket and send one JSON start message
   with `agent` and `offer` (the WebRTC SDP). The gateway sends either
   `{"answer":"..."}` or `{"error":"reason"}`. Each socket owns one call.
@@ -512,6 +521,7 @@ session-scoped voice selector in Codex.
 The primary `/metrics` listener exposes
 `bruce_gateway_voice_active_sessions` (open control sockets),
 `bruce_gateway_voice_starts_total{outcome}` (signalling starts by outcome)
+`bruce_gateway_voice_roster_requests_total{outcome}` (roster requests by outcome),
 and `bruce_gateway_voice_start_duration_seconds` (time from upgrade to the
 signalling outcome in seconds). Credentials, SDP and conversation content stay
 out of gateway diagnostics.
