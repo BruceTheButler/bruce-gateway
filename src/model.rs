@@ -77,6 +77,7 @@ const MCP_SERVERS: Setting = Setting {
                 "enabled":e["enabled"].as_bool().unwrap_or(true),
                 "transport":if e["executable"].is_string() {"stdio"} else if e["url"].is_string() {"Streamable HTTP"} else {"No runtime destination"},
                 "credential_service":e["credential_service"],
+                "executable":e["executable"],
                 "default_tool_policy":e["default_tool_policy"].as_str().unwrap_or(if e["allow_tools"].is_array() {"reject"} else {"allow"}),
                 "tool_policies":e["tool_policies"], "allow_tools":e["allow_tools"], "timeout_seconds":e["timeout_seconds"]
             })
@@ -174,7 +175,7 @@ pub fn agent_display_name(db: &Connection, agent: &str) -> rusqlite::Result<Stri
 }
 
 const SLACK_ALLOWED_USERS: Setting = Setting {
-    web_view: |v| json!({"additional_users": v.as_array().map_or(0, Vec::len)}),
+    web_view: |value| value,
     key: "slack_allowed_users",
     label: "Slack allowed users",
     description: "Additional Slack member IDs authorised to use this agent. An empty list or null allows only the configured bootstrap member.",
@@ -239,7 +240,7 @@ pub fn slack_sender_allowed_for(
 }
 
 const SANDBOX: Setting = Setting {
-    web_view: |v| json!({"image": v["image"], "network": v["network"], "additional_mounts": v["mounts"].as_array().map_or(0, Vec::len)}),
+    web_view: |v| json!({"image": v["image"], "network": v["network"], "mounts": v["mounts"]}),
     key: "sandbox",
     label: "sandbox settings",
     description: "Per-agent Docker settings. Approved changes take effect on next use. Defaults are no mounts, network none, and the deployment image (or bruce-gateway-sandbox:latest).",
@@ -452,25 +453,17 @@ fn read_setting_for(
     .optional()
 }
 
-pub(crate) struct OverviewSetting {
-    pub key: &'static str,
-    pub label: &'static str,
-    pub value: Option<Value>,
-    pub configured: bool,
-}
-
 pub(crate) fn overview_settings(
     db: &Connection,
     agent: &str,
     secondary: bool,
     global: bool,
-) -> rusqlite::Result<Vec<OverviewSetting>> {
+) -> rusqlite::Result<std::collections::BTreeMap<&'static str, Value>> {
     SETTINGS
         .iter()
         .filter(|setting| global_setting(setting.key) == global)
         .map(|setting| {
             let stored = read_setting_for(db, setting.key, agent, secondary)?;
-            let configured = stored.is_some();
             let value = (setting.decode)(stored.unwrap_or_else(|| setting.default_raw.into()))
                 .inspect_err(|_| {
                     eprintln!(
@@ -479,12 +472,7 @@ pub(crate) fn overview_settings(
                     );
                 })
                 .ok();
-            Ok(OverviewSetting {
-                key: setting.key,
-                label: setting.label,
-                value: value.map(setting.web_view),
-                configured,
-            })
+            Ok((setting.key, value.map(setting.web_view).unwrap_or(Value::Null)))
         })
         .collect()
 }

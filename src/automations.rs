@@ -158,10 +158,10 @@ struct Job {
     schedule_error: Option<String>,
 }
 
-const JOBS: &str =
+const JOB_ROWS: &str =
     "SELECT a.id,a.definition,a.channel,a.thread,a.enabled,a.next_due,a.last_turn,
         (SELECT state FROM updates WHERE automation_run=a.last_turn ORDER BY id DESC LIMIT 1),a.schedule_error
- FROM automation_jobs a WHERE a.agent_id=gateway_agent()";
+ FROM automation_jobs a";
 
 fn row_job(row: &rusqlite::Row<'_>) -> rusqlite::Result<Job> {
     let definition = serde_json::from_str(&row.get::<_, String>(1)?).ok();
@@ -179,8 +179,22 @@ fn row_job(row: &rusqlite::Row<'_>) -> rusqlite::Result<Job> {
 }
 
 fn job(c: &Connection, id: i64) -> rusqlite::Result<Option<Job>> {
-    c.query_row(&format!("{JOBS} AND a.id=?1"), [id], row_job)
-        .optional()
+    c.query_row(
+        &format!("{JOB_ROWS} WHERE a.agent_id=gateway_agent() AND a.id=?1"),
+        [id],
+        row_job,
+    )
+    .optional()
+}
+
+pub(crate) fn for_agent(c: &Connection, agent: &str) -> rusqlite::Result<Vec<Value>> {
+    let mut statement = c.prepare(&format!(
+        "{JOB_ROWS} WHERE a.agent_id=?1 ORDER BY a.enabled DESC, a.next_due, a.id"
+    ))?;
+    statement
+        .query_map([agent], row_job)?
+        .map(|job| view(c, job?))
+        .collect()
 }
 
 fn view(c: &Connection, job: Job) -> rusqlite::Result<Value> {
@@ -221,7 +235,9 @@ fn apply(
     let response = match action {
         Action::List => {
             let rows = tx
-                .prepare(&format!("{JOBS} ORDER BY a.id"))?
+                .prepare(&format!(
+                    "{JOB_ROWS} WHERE a.agent_id=gateway_agent() ORDER BY a.id"
+                ))?
                 .query_map([], row_job)?
                 .map(|row| row.and_then(|job| view(&tx, job)))
                 .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -391,7 +407,7 @@ fn enqueue_job(c: &mut Connection, id: i64, cutoff: i64) -> rusqlite::Result<()>
     let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let Some(job) = tx
         .query_row(
-            &format!("{JOBS} AND a.id=?1 AND a.enabled=1 AND a.next_due<=?2"),
+            &format!("{JOB_ROWS} WHERE a.agent_id=gateway_agent() AND a.id=?1 AND a.enabled=1 AND a.next_due<=?2"),
             params![id, cutoff],
             row_job,
         )

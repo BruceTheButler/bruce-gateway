@@ -1,13 +1,51 @@
-use super::{DATABASE, Web, asset, reply_for};
+use super::{DATABASE, Web, admitted_agents, asset, record_login, reply_for};
 use axum::{
     Json,
     extract::State,
-    http::{HeaderMap, StatusCode},
+    http::{HeaderMap, StatusCode, Uri},
     response::{IntoResponse, Response},
 };
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
+
+pub(super) async fn page(State(web): State<Web>, headers: HeaderMap, uri: Uri) -> Response {
+    let (title, caption, icon) = match uri.path() {
+        "/settings/agents" => (
+            "Agents",
+            "Browse the gateway’s agents and the setup you have access to.",
+            "agents",
+        ),
+        "/settings/automations" => (
+            "Automations",
+            "See what your agents run on a schedule.",
+            "automations",
+        ),
+        "/settings/connectors" => (
+            "Connectors",
+            "Browse services and repositories registered for your agents.",
+            "connectors",
+        ),
+        "/settings/configuration" => (
+            "Gateway configuration",
+            "Review settings that apply across the gateway.",
+            "configuration",
+        ),
+        _ => return StatusCode::NOT_FOUND.into_response(),
+    };
+    let html = include_str!("index.html")
+        .replace(
+            "/settings/icons/overview.webp",
+            &format!("/settings/icons/{icon}.webp"),
+        )
+        .replace(
+            "<title>Bruce Gateway</title>",
+            &format!("<title>{title} · Bruce Gateway</title>"),
+        )
+        .replace("<h1>System overview</h1>", &format!("<h1>{title}</h1>"))
+        .replace("A quick look at the gateway and its agents.", caption);
+    asset(web, headers, "text/html; charset=utf-8", html).await
+}
 
 pub(super) async fn script(State(web): State<Web>, headers: HeaderMap) -> Response {
     asset(
@@ -19,88 +57,170 @@ pub(super) async fn script(State(web): State<Web>, headers: HeaderMap) -> Respon
     .await
 }
 
-pub(super) async fn get(State(web): State<Web>, headers: HeaderMap) -> Response {
+pub(super) async fn get(State(web): State<Web>, headers: HeaderMap, uri: Uri) -> Response {
     reply_for("overview", async {
         let (config, claims) = web.authenticate(&headers).await?;
-        if !config.admins.contains(&claims.email) {
+        let admin = config.admins.contains(&claims.email);
+        let page = uri.path().rsplit('/').next().unwrap_or_default();
+        if page == "configuration" && !admin {
             return Err((StatusCode::FORBIDDEN, "administrator_required"));
         }
         let ids = crate::agents::configured_ids().map_err(|error| {
             eprintln!("component=settings operation=overview reason=agent_roster_read_failed kind={:?}", error.kind());
             (StatusCode::SERVICE_UNAVAILABLE, "agent_roster_unavailable")
         })?;
-        let db = web.app.db.lock().expect("db lock");
-        let data = snapshot(&db, &ids, &crate::agents::id()).map_err(|error| {
+        let accounts = crate::agents::slack_accounts(&web.app.workspace, &web.app.user).collect::<Vec<_>>();
+        let mut data = (|| {
+            let mut db = web.app.db.lock().expect("db lock");
+            record_login(&mut db, &claims)?;
+            let (admitted, linked) = admitted_agents(&db, &claims, accounts.iter().cloned())?;
+            snapshot(&db, &ids, Viewer { admitted: &admitted, admin, linked }, &accounts, &crate::agents::id(), page)
+        })().map_err(|error: rusqlite::Error| {
             eprintln!("component=settings operation=overview reason=sqlite_error code={:?}", error.sqlite_error_code());
             DATABASE
         })?;
+        if page == "agents" {
+            resolve_names(&web, &mut data).await;
+        }
         Ok(Json(data).into_response())
     }.await)
 }
 
-fn snapshot(db: &Connection, ids: &BTreeSet<String>, primary: &str) -> rusqlite::Result<Value> {
-    let mut usage =
-        db.prepare_cached("SELECT state, count(*) FROM updates WHERE agent_id=?1 GROUP BY state")?;
-    let mut agents = Vec::new();
-    for id in ids {
-        let states = usage
-            .query_map([id], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
-            })?
-            .collect::<rusqlite::Result<BTreeMap<_, _>>>()?;
-        let (jobs, enabled): (i64, i64) = db.query_row(
-            "SELECT count(*), count(*) FILTER (WHERE enabled=1) FROM automation_jobs WHERE agent_id=?1",
-            [id], |row| Ok((row.get(0)?, row.get(1)?)),
-        )?;
-        let mut credentials = db.prepare_cached(
-            "SELECT service, count(*) FROM integration_accounts a
-             WHERE a.all_agents=1 OR EXISTS (
-                 SELECT 1 FROM integration_account_grants g
-                 WHERE g.service=a.service AND g.endpoint=a.endpoint AND g.account=a.account AND g.agent_id=?1
-             ) GROUP BY service"
-        )?;
-        let accounts = credentials
-            .query_map([id], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
-            })?
-            .collect::<rusqlite::Result<BTreeMap<_, _>>>()?;
-        agents.push(json!({
-            "id": id,
-            "name": crate::model::agent_display_name(db, id)?,
-            "primary": id == primary,
-            "activity": states,
-            "updates": states.values().sum::<i64>(),
-            "automations": { "total": jobs, "enabled": enabled },
-            "credential_accounts": accounts,
-            "settings": settings(db, id, id != primary, false)?,
-        }));
+async fn resolve_names(web: &Web, data: &mut Value) {
+    let people = |agent: &Value| {
+        agent["people"].as_array().is_some_and(|people| {
+            people
+                .iter()
+                .any(|person| person["name"].is_null() && person["team"] == web.app.workspace)
+        })
+    };
+    if !data["agents"]
+        .as_array()
+        .is_some_and(|agents| agents.iter().any(people))
+    {
+        return;
     }
-    Ok(json!({
-        "version": env!("CARGO_PKG_VERSION"),
-        "agents": agents,
-        "settings": settings(db, primary, false, true)?,
-    }))
+    let directory = match web.directory().await {
+        Ok(directory) => directory,
+        Err((_, reason)) => {
+            eprintln!("component=settings operation=overview_directory reason={reason}");
+            return;
+        }
+    };
+    let names = directory
+        .into_iter()
+        .map(|member| {
+            (
+                member.id,
+                if member.real_name.is_empty() {
+                    member.name
+                } else {
+                    member.real_name
+                },
+            )
+        })
+        .collect::<BTreeMap<_, _>>();
+    for agent in data["agents"].as_array_mut().into_iter().flatten() {
+        for person in agent["people"].as_array_mut().into_iter().flatten() {
+            if person["team"] == web.app.workspace
+                && let Some(name) = person["id"].as_str().and_then(|id| names.get(id))
+                && !name.is_empty()
+            {
+                person["name"] = json!(name);
+            }
+        }
+    }
 }
 
-fn settings(
+struct Viewer<'a> {
+    admitted: &'a [String],
+    admin: bool,
+    linked: bool,
+}
+
+fn snapshot(
     db: &Connection,
-    agent: &str,
-    secondary: bool,
-    global: bool,
+    ids: &BTreeSet<String>,
+    viewer: Viewer<'_>,
+    accounts: &[(String, String, String)],
+    primary: &str,
+    page: &str,
+) -> rusqlite::Result<Value> {
+    let mut agents = Vec::new();
+    for id in ids {
+        let access = viewer.admitted.contains(id);
+        if !access && matches!(page, "automations" | "connectors") {
+            continue;
+        }
+        let mut agent =
+            json!({"id": id, "name": crate::model::agent_display_name(db, id)?, "access": access});
+        if access {
+            match page {
+                "overview" => {
+                    let mut usage = db.prepare_cached(
+                        "SELECT state, count(*) FROM updates WHERE agent_id=?1 GROUP BY state",
+                    )?;
+                    let states = usage
+                        .query_map([id], |row| {
+                            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+                        })?
+                        .collect::<rusqlite::Result<BTreeMap<_, _>>>()?;
+                    agent["activity"] = json!(states);
+                }
+                "automations" => agent["jobs"] = json!(crate::automations::for_agent(db, id)?),
+                "agents" | "connectors" => {
+                    let mut values = crate::model::overview_settings(db, id, id != primary, false)?;
+                    if page == "agents"
+                        && let Some((_, team, owner)) =
+                            accounts.iter().find(|(agent, _, _)| agent == id)
+                    {
+                        agent["people"] = json!(people(
+                            db,
+                            team,
+                            owner,
+                            values.remove("slack_allowed_users")
+                        )?);
+                    }
+                    let connector = |key: &str| {
+                        matches!(key, "mcp_servers" | "http_connections" | "git_repositories")
+                    };
+                    values.retain(|key, _| connector(key) == (page == "connectors"));
+                    agent["settings"] = json!(values);
+                }
+                _ => {}
+            }
+        }
+        agents.push(agent);
+    }
+    let mut data = json!({"agents": agents, "linked": viewer.linked, "admin": viewer.admin, "version": env!("CARGO_PKG_VERSION")});
+    if page == "configuration" && viewer.admin {
+        data["settings"] = json!(crate::model::overview_settings(db, primary, false, true)?);
+    }
+    Ok(data)
+}
+
+fn people(
+    db: &Connection,
+    team: &str,
+    owner: &str,
+    additional: Option<Value>,
 ) -> rusqlite::Result<Vec<Value>> {
-    Ok(
-        crate::model::overview_settings(db, agent, secondary, global)?
-            .into_iter()
-            .map(|setting| {
-                json!({
-                    "key": setting.key,
-                    "label": setting.label,
-                    "source": if setting.configured { "Configured" } else { "Default" },
-                    "value": setting.value.unwrap_or(json!("Invalid stored value")),
-                })
-            })
-            .collect(),
-    )
+    let ids = additional
+        .as_ref()
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .chain(std::iter::once(owner))
+        .filter(|id| super::slack_id(id))
+        .collect::<BTreeSet<_>>();
+    let mut lookup = db.prepare_cached(
+        "SELECT slack_username FROM settings_people WHERE slack_team=?1 AND slack_id=?2",
+    )?;
+    ids.into_iter().map(|id| {
+        let name = lookup.query_row([team, id], |row| row.get::<_, String>(0)).optional()?;
+        Ok(json!({"id": id, "team": team, "name": name.filter(|name| !name.is_empty()), "owner": id == owner}))
+    }).collect()
 }
 
 #[cfg(test)]
@@ -108,64 +228,100 @@ mod tests {
     use super::*;
 
     #[test]
-    fn overview_scopes_activity_and_projections_to_configured_agents() {
+    fn full_roster_and_private_details_use_different_access_rules() {
         let db = Connection::open_in_memory().unwrap();
         crate::init(&db).unwrap();
         db.execute_batch(
-            "INSERT INTO updates(agent_id,channel,thread,request,state) VALUES
-                ('main','C1','t','PRIVATE_MESSAGE','answered'),
-                ('main','C1','t','PRIVATE_MESSAGE','queued'),
-                ('retired','C1','t','PRIVATE_MESSAGE','answered');
-             INSERT INTO settings VALUES ('model','test-model');
-             INSERT INTO agent_settings VALUES ('worker','model','worker-model'), ('worker','sandbox','PRIVATE_INVALID');
-             INSERT INTO integration_accounts(service,endpoint,account,secret,all_agents)
-                VALUES ('reports','','PRIVATE_ACCOUNT','PRIVATE_SECRET',0);
-             INSERT INTO integration_account_grants(service,endpoint,account,agent_id)
-                VALUES ('reports','','PRIVATE_ACCOUNT','worker');",
-        )
-        .unwrap();
+            "INSERT INTO agent_settings VALUES
+                ('open','slack_allowed_users','[\"U123\"]'),
+                ('closed','sandbox','{\"mounts\":[{\"source\":\"/PRIVATE_MOUNT\",\"target\":\"/hidden\"}]}'),
+                ('open','sandbox','{\"mounts\":[{\"source\":\"/srv/reports\",\"target\":\"/reports\",\"read_only\":true}]}');
+             INSERT INTO settings_people (issuer,google_email,google_subject,slack_team,slack_username,slack_id)
+                VALUES ('issuer','member@example.com','subject','T1','report.editor','U123');
+             INSERT INTO updates (agent_id,channel,thread,request,state) VALUES
+                ('open','C1','t','PRIVATE_TURN','answered'),
+                ('closed','C1','t','PRIVATE_TURN','answered');",
+        ).unwrap();
+        for (agent, prompt) in [("closed", "PRIVATE_PROMPT"), ("open", "Weekly report")] {
+            db.execute(
+                "INSERT INTO automation_jobs(agent_id,definition,channel,thread,enabled,next_due) VALUES (?1,?2,'C1','t',1,2000000000)",
+                rusqlite::params![agent, json!({"name":"Report","prompt":prompt,"schedule":{"kind":"cron","expression":"0 9 * * 1","timezone":"Australia/Brisbane"}}).to_string()],
+            ).unwrap();
+        }
         db.execute(
-            "INSERT INTO agent_settings VALUES ('worker','mcp_servers',?1)",
-            [json!({"reports":{
-                "url":"https://example.com/PRIVATE_URL",
-                "credential_service":"reports",
-                "env":{"TOKEN":"PRIVATE_ENV"},
-                "enabled": false
-            }})
-            .to_string()],
-        )
-        .unwrap();
-
-        let result = snapshot(
+            "INSERT INTO agent_settings VALUES ('open','mcp_servers',?1)",
+            [json!({"reports":{"url":"https://example.com/PRIVATE_URL","env":{"TOKEN":"PRIVATE_ENV"},"allow_tools":["read_reports"],"enabled":false}}).to_string()],
+        ).unwrap();
+        let ids = BTreeSet::from(["open".into(), "closed".into()]);
+        let accounts = vec![
+            ("open".into(), "T1".into(), "U567".into()),
+            ("closed".into(), "T1".into(), "U999".into()),
+        ];
+        let claims = super::super::Claims {
+            iss: "issuer".into(),
+            email: "member@example.com".into(),
+            sub: "subject".into(),
+            aud: vec!["settings".into()],
+            exp: 2_000_000_000,
+            nbf: 0,
+            kind: "app".into(),
+        };
+        let (admitted, linked) = admitted_agents(&db, &claims, accounts.iter().cloned()).unwrap();
+        assert_eq!(admitted, ["open"]);
+        let get = |page, admin| {
+            snapshot(
+                &db,
+                &ids,
+                Viewer {
+                    admitted: &admitted,
+                    admin,
+                    linked,
+                },
+                &accounts,
+                "open",
+                page,
+            )
+            .unwrap()
+        };
+        assert_eq!(get("overview", false)["agents"][0]["id"], "closed");
+        assert!(get("overview", true)["agents"][0]["activity"].is_null());
+        let agents = get("agents", true);
+        assert_eq!(agents["agents"][1]["people"][0]["name"], "report.editor");
+        assert_eq!(
+            agents["agents"][1]["settings"]["sandbox"]["mounts"][0]["target"],
+            "/reports"
+        );
+        let jobs = get("automations", true);
+        assert_eq!(jobs["agents"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            jobs["agents"][0]["jobs"][0]["definition"]["prompt"],
+            "Weekly report"
+        );
+        assert_eq!(
+            jobs["agents"][0]["jobs"][0]["definition"]["schedule"]["timezone"],
+            "Australia/Brisbane"
+        );
+        let connectors = get("connectors", false);
+        assert_eq!(
+            connectors["agents"][0]["settings"]["mcp_servers"]["reports"]["default_tool_policy"],
+            "reject"
+        );
+        for result in [agents, jobs, connectors, get("overview", false)] {
+            assert!(!result.to_string().contains("PRIVATE_"));
+        }
+        let unlinked = snapshot(
             &db,
-            &BTreeSet::from(["main".into(), "worker".into()]),
-            "main",
+            &ids,
+            Viewer {
+                admitted: &[],
+                admin: true,
+                linked: false,
+            },
+            &accounts,
+            "open",
+            "automations",
         )
         .unwrap();
-        let agents = result["agents"].as_array().unwrap();
-        assert_eq!(agents.len(), 2);
-        assert_eq!(agents[0]["activity"], json!({"answered":1, "queued":1}));
-        assert_eq!(agents[0]["credential_accounts"], json!({}));
-        assert_eq!(agents[1]["updates"], 0);
-        assert_eq!(agents[1]["credential_accounts"], json!({"reports":1}));
-        let settings = agents[1]["settings"].as_array().unwrap();
-        assert_eq!(
-            settings
-                .iter()
-                .find(|setting| setting["key"] == "model")
-                .unwrap()["value"],
-            "worker-model"
-        );
-        assert_eq!(
-            settings
-                .iter()
-                .find(|setting| setting["key"] == "mcp_servers")
-                .unwrap()["value"]["reports"]["enabled"],
-            false
-        );
-        assert!(settings.iter().any(
-            |setting| setting["key"] == "sandbox" && setting["value"] == "Invalid stored value"
-        ));
-        assert!(!result.to_string().contains("PRIVATE_"));
+        assert_eq!(unlinked["agents"], json!([]));
     }
 }

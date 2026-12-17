@@ -1,119 +1,307 @@
-const connectorKeys = new Set(['mcp_servers', 'http_connections', 'git_repositories']);
+const content = document.querySelector('#overview-content');
 const status = document.querySelector('#overview-status');
+const path = window.location.pathname;
+const page = path === '/' || path === '/settings' ? 'overview' : path.split('/').at(-1);
 const number = new Intl.NumberFormat();
+const date = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short' });
+const titles = {
+  answered: 'Answered', failed: 'Failed', queued: 'Queued', running: 'Running',
+  allow: 'Allow', reject: 'Block', require_approval: 'Ask for approval',
+};
+const label = key => titles[key] ?? (key[0].toUpperCase() + key.slice(1).replaceAll('_', ' '));
+const when = value => value && !Number.isNaN(Date.parse(value)) ? date.format(new Date(value)) : '—';
 
-function element(tag, content, className) {
+function element(tag, text, className) {
   const node = document.createElement(tag);
-  if (content !== undefined) node.textContent = content;
+  if (text !== undefined) node.textContent = text;
   if (className) node.className = className;
   return node;
 }
 
-function renderValue(value) {
-  if (Array.isArray(value)) {
-    if (!value.length) return element('span', 'None');
-    const list = element('ul', undefined, 'overview-list');
-    for (const item of value) {
-      const row = element('li');
-      row.append(renderValue(item));
-      list.append(row);
-    }
-    return list;
-  }
-  if (value === null) return element('span', 'Unset');
-  if (typeof value === 'boolean') return element('span', value ? 'Yes' : 'No');
-  if (typeof value !== 'object') return element('span', value);
-  const entries = Object.entries(value).filter(([, item]) => item !== null);
-  if (!entries.length) return element('span', 'None');
-  const list = element('dl', undefined, 'overview-values');
-  for (const [key, item] of entries) {
+function link(text, href) {
+  const node = element('a', text);
+  node.href = href;
+  return node;
+}
+
+function fields(rows) {
+  const node = element('dl', undefined, 'gateway-fields');
+  for (const [key, value] of rows) {
+    if (value == null || value === '') continue;
+    const item = element('div');
     const description = element('dd');
-    description.append(renderValue(item));
-    list.append(element('dt', key.replaceAll('_', ' ')), description);
+    description.append(value);
+    item.append(element('dt', key), description);
+    node.append(item);
   }
-  return list;
+  return node;
 }
 
-function settingsDetails(label, settings) {
-  const details = element('details');
-  details.append(element('summary', label));
-  for (const setting of settings) {
-    const detail = element('div', undefined, 'overview-setting');
-    detail.append(
-      element('h3', setting.label),
-      element('p', setting.source, 'hint'),
-      renderValue(setting.value),
-    );
-    details.append(detail);
+function list(items) {
+  const node = element('ul', undefined, 'gateway-list');
+  for (const item of items) {
+    const row = element('li');
+    row.append(item);
+    node.append(row);
   }
-  return details;
+  return node;
 }
 
-function agentCard(agent, total) {
-  const card = element('article', undefined, 'card overview-agent');
-  const activity = element('details');
-  activity.append(element('summary', 'Activity by state'), renderValue(agent.activity));
-  const credentials = element('details');
-  credentials.append(element('summary', 'Credential account grants'), renderValue(agent.credential_accounts));
-  const share = element('meter');
-  share.max = Math.max(total, 1);
-  share.value = agent.updates;
-  share.setAttribute('aria-label', `${agent.name}’s share of recorded updates`);
-  card.append(
-    element('h3', agent.name),
-    element('p', agent.primary ? `${agent.id} · Primary gateway` : agent.id, 'hint'),
-    element('strong', `${number.format(agent.updates)} recorded updates`),
-    share,
-    element('p', `${agent.automations.enabled} of ${agent.automations.total} automations enabled`),
-    activity,
-    credentials,
-    settingsDetails('Agent configuration', agent.settings.filter(setting => !connectorKeys.has(setting.key))),
+function title(text, badge, active) {
+  const node = element('div', undefined, 'gateway-title');
+  node.append(element('h2', text));
+  if (badge) node.append(element('span', badge, active ? 'state linked' : 'state'));
+  return node;
+}
+
+function card() {
+  return element('article', undefined, 'card gateway-card');
+}
+
+function tile(name, icon, description, href) {
+  const node = link('', href);
+  node.className = 'card settings-tile';
+  const image = element('img', undefined, 'settings-icon');
+  image.src = '/settings/icons/' + icon + '.webp';
+  image.width = image.height = 68;
+  image.alt = '';
+  node.append(image, element('h2', name), element('p', description));
+  return node;
+}
+
+function activity(states) {
+  const entries = Object.entries(states).sort((a, b) => b[1] - a[1]);
+  const total = entries.reduce((sum, [_, count]) => sum + count, 0);
+  if (!total) return element('p', 'No recorded activity', 'hint');
+  const colors = ['#17616b', '#aa542e', '#546da1', '#7b5784', '#937628', '#586d54', '#72675f'];
+  const chart = element('div', undefined, 'gateway-chart');
+  const canvas = element('canvas');
+  canvas.width = canvas.height = 112;
+  canvas.setAttribute('aria-hidden', 'true');
+  const context = canvas.getContext('2d');
+  const legend = element('ul', undefined, 'chart-legend');
+  let angle = -Math.PI / 2;
+  for (const [index, [state, count]] of entries.entries()) {
+    const end = angle + 2 * Math.PI * count / total;
+    if (context) {
+      context.beginPath();
+      context.moveTo(56, 56);
+      context.arc(56, 56, 54, angle, end);
+      context.fillStyle = colors[index % colors.length];
+      context.fill();
+    }
+    angle = end;
+    const row = element('li');
+    row.append(element('span', undefined, 'chart-swatch swatch-' + index % colors.length),
+      element('span', label(state)), element('strong', number.format(count)));
+    legend.append(row);
+  }
+  chart.append(canvas, legend);
+  return chart;
+}
+
+function overview(data) {
+  const nav = element('nav', undefined, 'settings-grid gateway-tiles');
+  nav.setAttribute('aria-label', 'Explore the gateway');
+  nav.append(
+    tile('Agents', 'agents', 'Roster, models, sandbox mounts and Slack access.', '/settings/agents'),
+    tile('Automations', 'automations', 'Schedules, prompts and recent run status.', '/settings/automations'),
+    tile('Connectors', 'connectors', 'MCP servers, HTTP connections and Git repositories.', '/settings/connectors'),
   );
-  return card;
+  if (data.admin) nav.append(tile('Gateway configuration', 'configuration', 'Gateway-wide settings.', '/settings/configuration'));
+  content.append(nav);
+  const visible = data.agents.filter(agent => agent.access);
+  if (!visible.length) return;
+  const section = element('section', undefined, 'gateway-section');
+  section.append(element('h2', 'Recorded activity'), element('p', 'Gateway updates by state for your agents, over the retained history.', 'hint'));
+  const grid = element('div', undefined, 'gateway-grid');
+  for (const agent of visible) {
+    const node = card();
+    node.append(element('h3', agent.name), activity(agent.activity));
+    grid.append(node);
+  }
+  section.append(grid);
+  content.append(section);
 }
 
-async function loadOverview() {
+function mounts(items) {
+  if (!items?.length) return 'No additional mounts';
+  return list(items.map(mount => {
+    const item = element('div', undefined, 'mount');
+    item.append(element('code', mount.target),
+      element('span', 'From ' + mount.source),
+      element('span', mount.read_only ? 'Read only' : 'Read and write'));
+    return item;
+  }));
+}
+
+function agents(data) {
+  const grid = element('div', undefined, 'gateway-stack');
+  for (const agent of data.agents) {
+    const node = card();
+    node.append(title(agent.name, agent.access ? 'You have access' : 'Restricted', agent.access));
+    if (agent.id !== agent.name) node.append(element('p', agent.id, 'hint'));
+    if (agent.access) {
+      const settings = agent.settings;
+      const sandbox = settings.sandbox ?? {};
+      const people = (agent.people ?? []).map(person => {
+        const member = link(person.name || 'Unresolved Slack member', 'https://app.slack.com/team/' + encodeURIComponent(person.id));
+        if (!person.name) member.title = person.id;
+        const row = element('span');
+        row.append(member);
+        if (person.owner) row.append(' · Default member');
+        return row;
+      });
+      node.append(fields([
+        ['Model', settings.model],
+        ['Browser desktop', settings.browser_desktop?.enabled ? settings.browser_desktop.image || 'Enabled' : 'Disabled'],
+        ['Sandbox image', sandbox.image || 'Deployment default'],
+        ['Sandbox network', sandbox.network || 'None'],
+        ['Additional mounts', mounts(sandbox.mounts)],
+        ['Slack access', people.length ? list(people) : 'No members listed'],
+        ['Additional blocked Slack methods', settings.slack_denied_methods?.length ? list(settings.slack_denied_methods) : 'None'],
+      ]));
+    }
+    grid.append(node);
+  }
+  content.append(grid);
+  if (!data.linked) status.append('A Settings administrator can link your Slack identity to unlock the details of agents you can use. ', link('Identity links', '/settings/identities'));
+}
+
+function schedule(value) {
+  if (!value) return 'Schedule unavailable';
+  if (value.kind === 'once') return 'Once · ' + when(value.at);
+  const [minute, hour, day, month, weekday] = value.expression.split(/\s+/);
+  if (/^\d+$/.test(minute) && /^\d+$/.test(hour) && day === '*' && month === '*') {
+    const time = hour.padStart(2, '0') + ':' + minute.padStart(2, '0');
+    const days = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'];
+    if (weekday === '*') return 'Daily at ' + time + ' · ' + value.timezone;
+    if (/^[0-7]$/.test(weekday)) return 'Every ' + days[Number(weekday)] + ' at ' + time + ' · ' + value.timezone;
+  }
+  return 'Cron ' + value.expression + ' · ' + value.timezone;
+}
+
+function scopedGroups(data, render) {
+  if (!data.agents.length) {
+    if (data.linked) status.textContent = 'Your linked Slack account has no agent access.';
+    else status.append('A Settings administrator can link your Slack identity so you can see your agents’ details. ', link('Identity links', '/settings/identities'));
+    return;
+  }
+  for (const agent of data.agents) {
+    const group = element('section', undefined, 'gateway-section');
+    group.append(element('h2', agent.name), render(agent));
+    content.append(group);
+  }
+}
+
+function automationCards(agent) {
+  if (!agent.jobs.length) return element('p', 'No automations scheduled.', 'hint');
+  const stack = element('div', undefined, 'gateway-stack');
+  for (const job of agent.jobs) {
+    const node = card();
+    const definition = job.definition;
+    const state = job.enabled ? 'Enabled' : (definition?.schedule.kind === 'once' && job.last_turn ? 'Finished' : 'Paused');
+    node.append(
+      title(definition?.name || 'Automation #' + job.id, state, job.enabled),
+      element('p', schedule(definition?.schedule), 'gateway-schedule'),
+      fields([
+        ['Next run', job.next_run_at ? when(job.next_run_at) : null],
+        ['Last run status', job.last_state ? label(job.last_state) : null],
+        ['Delivery', definition?.delivery.kind === 'new_message' ? 'New Slack message · ' + definition.delivery.channel : 'Original conversation thread'],
+        ['Delivery status', job.delivery_state ? label(job.delivery_state) : null],
+        ['Schedule issue', job.schedule_error],
+      ]),
+    );
+    if (definition?.prompt) {
+      const details = element('details', undefined, 'gateway-details');
+      details.append(element('summary', 'Prompt'), element('p', definition.prompt, 'gateway-prompt'));
+      node.append(details);
+    }
+    stack.append(node);
+  }
+  return stack;
+}
+
+const connectorTypes = [
+  ['mcp_servers', 'MCP servers'],
+  ['http_connections', 'Authenticated HTTP'],
+  ['git_repositories', 'Git repositories'],
+];
+
+function connectorFields(key, entry) {
+  const common = [
+    ['Credential service', entry.credential_service || 'None'],
+    ['Timeout', entry.timeout_seconds == null ? null : entry.timeout_seconds + ' seconds'],
+  ];
+  if (key === 'mcp_servers') {
+    const policies = Object.entries(entry.tool_policies ?? {});
+    for (const tool of entry.allow_tools ?? []) policies.push([tool, 'allow']);
+    return [
+      ['Transport', entry.transport],
+      ['Executable', entry.executable],
+      ...common,
+      ['Default tool policy', label(entry.default_tool_policy)],
+      ['Tool overrides', policies.length ? list(policies.map(([tool, policy]) =>
+        tool + ' · ' + label(policy))) : 'None'],
+    ];
+  }
+  if (key === 'http_connections') {
+    return [...common, ['Allowed routes', entry.allowed_routes], ['WebSocket', entry.websocket ? 'Enabled' : 'Disabled']];
+  }
+  return [...common, ['Branch', entry.branch], ['Push approval', entry.require_push_approval ? 'Required' : 'Disabled']];
+}
+
+function connectorCards(agent) {
+  const wrapper = element('div');
+  for (const [key, name] of connectorTypes) {
+    const entries = Object.entries(agent.settings[key] ?? {});
+    if (!entries.length) continue;
+    wrapper.append(element('h3', name, 'connector-heading'));
+    const grid = element('div', undefined, 'gateway-grid');
+    for (const [registration, entry] of entries) {
+      const node = card();
+      node.append(title(registration, key === 'mcp_servers' ? (entry.enabled ? 'Enabled' : 'Disabled') : null, entry.enabled),
+        fields(connectorFields(key, entry)));
+      grid.append(node);
+    }
+    wrapper.append(grid);
+  }
+  return wrapper.childElementCount ? wrapper : element('p', 'No connectors registered.', 'hint');
+}
+
+function configuration(data) {
+  const settings = data.settings;
+  const node = card();
+  node.append(fields([
+    ['Settings website', settings.web_settings.enabled ? 'Enabled' : 'Disabled'],
+    ['Deployment instructions', settings.additional_instructions],
+    ['Agents that can manage credentials', settings.credential_admin_agents?.length ? list(settings.credential_admin_agents) : 'None'],
+  ]), link('View integration credentials', '/settings/connections'));
+  content.append(node);
+}
+
+async function load() {
+  const navLink = document.querySelector('.settings-nav a[href="' + (page === 'overview' ? '/settings' : path) + '"]');
+  navLink?.setAttribute('aria-current', 'page');
   try {
-    const response = await fetch('/settings/api/overview');
+    const response = await fetch('/settings/api/' + page);
     if (response.status === 403) {
-      status.textContent = 'The system overview is available to gateway administrators.';
+      status.textContent = 'This page requires gateway administrator access.';
       return;
     }
     if (!response.ok) throw new Error();
     const data = await response.json();
-    const total = data.agents.reduce((sum, agent) => sum + agent.updates, 0);
-    const agents = element('div', undefined, 'overview-agents');
-    agents.append(...data.agents.map(agent => agentCard(agent, total)));
-    document.querySelector('#agents').replaceChildren(
-      element('h2', 'Agents and usage'),
-      element('p', 'Counts cover all retained gateway updates, including scheduled activity and follow-ups.', 'hint'),
-      agents,
-    );
-
-    const connectors = element('div', undefined, 'card overview-gateway');
-    for (const agent of data.agents) {
-      const registrations = agent.settings.filter(setting => connectorKeys.has(setting.key));
-      const count = registrations.reduce((sum, setting) =>
-        sum + (typeof setting.value === 'object' && setting.value ? Object.keys(setting.value).length : 0), 0);
-      connectors.append(settingsDetails(`${agent.name} · ${count} registrations`, registrations));
+    status.textContent = page === 'overview' ? data.agents.length + ' configured agents · Gateway v' + data.version : '';
+    switch (page) {
+      case 'overview': overview(data); break;
+      case 'agents': agents(data); break;
+      case 'automations': scopedGroups(data, automationCards); break;
+      case 'connectors': scopedGroups(data, connectorCards); break;
+      case 'configuration': configuration(data); break;
     }
-    document.querySelector('#connectors').replaceChildren(
-      element('h2', 'Connectors'),
-      element('p', 'MCP, authenticated HTTP and Git registrations by agent.', 'hint'),
-      connectors,
-    );
-
-    const gateway = element('div', undefined, 'card overview-gateway');
-    gateway.append(settingsDetails('Global settings and credential services', data.settings));
-    document.querySelector('#configuration').replaceChildren(
-      element('h2', 'Gateway configuration'),
-      gateway,
-    );
-    document.querySelector('#overview-nav').hidden = false;
-    status.textContent = `${data.agents.length} configured agents · ${number.format(total)} recorded updates · Gateway v${data.version}`;
   } catch {
-    status.textContent = 'The gateway overview could not be loaded. Reload the page to try again.';
+    status.textContent = 'This page could not be loaded. Reload to try again.';
   }
 }
 
-loadOverview();
+load();

@@ -177,6 +177,14 @@ impl Web {
             .route("/settings", get(home_page))
             .route("/settings/overview.js", get(overview::script))
             .route("/settings/api/overview", get(overview::get))
+            .route("/settings/agents", get(overview::page))
+            .route("/settings/api/agents", get(overview::get))
+            .route("/settings/automations", get(overview::page))
+            .route("/settings/api/automations", get(overview::get))
+            .route("/settings/connectors", get(overview::page))
+            .route("/settings/api/connectors", get(overview::get))
+            .route("/settings/configuration", get(overview::page))
+            .route("/settings/api/configuration", get(overview::get))
             .route("/voice/agents", get(voice_agents))
             .route("/voice/call", get(voice_call))
             .route("/settings/connections", get(managed::index_page))
@@ -535,6 +543,7 @@ async fn icon(State(web): State<Web>, headers: HeaderMap, Path(name): Path<Strin
         return asset(web, headers, "image/svg+xml", svg).await;
     }
     let body = match name.as_str() {
+        "automations.webp" => include_bytes!("settings/icons/automations.webp").as_slice(),
         "agents.webp" => include_bytes!("settings/icons/agents.webp").as_slice(),
         "connectors.webp" => include_bytes!("settings/icons/connectors.webp").as_slice(),
         "configuration.webp" => include_bytes!("settings/icons/configuration.webp").as_slice(),
@@ -678,23 +687,7 @@ async fn voice_access(web: &Web, headers: &HeaderMap) -> ResultWeb<(Claims, Vec<
     let accounts = crate::agents::slack_accounts(&web.app.workspace, &web.app.user);
     let mut db = web.app.db.lock().expect("db lock");
     record_login(&mut db, &claims).map_err(|_| DATABASE)?;
-    let mut agents = Vec::new();
-    let mut linked = false;
-    for (agent, team, default_user) in accounts {
-        let slack_id = db.query_row(
-            "SELECT slack_id FROM settings_people WHERE issuer=?1 AND google_subject=?2 AND slack_team=?3",
-            params![claims.iss, claims.sub, team], |row| row.get::<_, Option<String>>(0),
-        ).optional().map_err(|_| DATABASE)?.flatten();
-        let Some(user) = slack_id else {
-            continue;
-        };
-        linked = true;
-        if crate::model::slack_sender_allowed_for(&db, &agent, &user, &default_user)
-            .map_err(|_| DATABASE)?
-        {
-            agents.push(agent);
-        }
-    }
+    let (agents, linked) = admitted_agents(&db, &claims, accounts).map_err(|_| DATABASE)?;
     if agents.is_empty() {
         return Err(if linked {
             VOICE_ADMISSION_DENIED
@@ -703,6 +696,29 @@ async fn voice_access(web: &Web, headers: &HeaderMap) -> ResultWeb<(Claims, Vec<
         });
     }
     Ok((claims, agents))
+}
+
+fn admitted_agents(
+    db: &rusqlite::Connection,
+    claims: &Claims,
+    accounts: impl IntoIterator<Item = (String, String, String)>,
+) -> rusqlite::Result<(Vec<String>, bool)> {
+    let mut agents = Vec::new();
+    let mut linked = false;
+    for (agent, team, default_user) in accounts {
+        let slack_id = db.query_row(
+            "SELECT slack_id FROM settings_people WHERE issuer=?1 AND google_subject=?2 AND slack_team=?3",
+            params![claims.iss, claims.sub, team], |row| row.get::<_, Option<String>>(0),
+        ).optional()?.flatten();
+        let Some(user) = slack_id else {
+            continue;
+        };
+        linked = true;
+        if crate::model::slack_sender_allowed_for(db, &agent, &user, &default_user)? {
+            agents.push(agent);
+        }
+    }
+    Ok((agents, linked))
 }
 
 async fn voice_agents(State(web): State<Web>, headers: HeaderMap) -> Response {
@@ -870,9 +886,17 @@ mod tests {
             "UPDATE settings SET value=json_set(value, '$.admins', json_array('another@example.com')) WHERE key='web_settings'",
             [],
         ).unwrap();
-        let denied = web
+        let ordinary = web
             .client
             .get(&url)
+            .header("cf-access-jwt-assertion", assertion)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ordinary.status(), StatusCode::OK);
+        let denied = web
+            .client
+            .get(format!("http://{address}/settings/api/configuration"))
             .header("cf-access-jwt-assertion", assertion)
             .send()
             .await
@@ -901,7 +925,11 @@ mod tests {
             assert!(
                 metrics.lines().any(
                     |line| line.starts_with("bruce_gateway_http_requests_total{")
-                        && line.contains("route=\"/settings/api/overview\"")
+                        && line.contains(if code == "403" {
+                            "route=\"/settings/api/configuration\""
+                        } else {
+                            "route=\"/settings/api/overview\""
+                        })
                         && line.contains(&format!("status=\"{code}\""))
                 ),
                 "missing overview metric for {code}"
@@ -1127,7 +1155,7 @@ mod tests {
                 .await
                 .unwrap();
             let html = std::str::from_utf8(&body).unwrap();
-            assert!(html.contains("<img class=\"settings-icon\" src=\"/settings/icons/"));
+            assert!(html.contains("<img class=\"settings-icon"));
             assert!(html.contains("rel=\"icon\" type=\"image/svg+xml\""));
             assert!(html.contains("class=\"brand\" href=\"/settings\">Bruce</a>"));
             for text in expected {
@@ -1157,7 +1185,12 @@ mod tests {
             response.headers()[header::CONTENT_TYPE],
             "application/manifest+json"
         );
-        for name in ["overview.webp", "credentials.webp", "identities.webp"] {
+        for name in [
+            "overview.webp",
+            "credentials.webp",
+            "identities.webp",
+            "automations.webp",
+        ] {
             let response = icon(State(web.clone()), headers.clone(), Path(name.into())).await;
             assert_eq!(response.status(), StatusCode::OK);
             assert_eq!(response.headers()[header::CONTENT_TYPE], "image/webp");

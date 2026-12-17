@@ -467,19 +467,23 @@ uses Slack's external upload flow. Provide `channel_id` and optionally
 
 ### Bruce Settings through Cloudflare Access
 
-The Settings site opens at `/settings`. Its read-only system overview and
-`GET /settings/api/overview` use the existing `web_settings.admins` list.
-The overview shows configured agents, activity by update state over retained
-history, automation counts, credential grant counts and registered MCP, HTTP
-and Git connections. It also summarises agent and global configuration.
-Credentials, raw connection destinations and instruction text are excluded.
-Each registered setting defines its browser projection alongside its storage
-codec in `src/model.rs`. The approval dialog formats the full decoded value as
-labelled fields and nested lists using that same codec. Approvals retain the
-original stored values for stale checks and application.
-The existing HTTP metrics include the overview API under the
-`/settings/api/overview` route label. Identity links remain at
-`/settings/identities`.
+The Settings site opens at `/settings` and lists every configured agent for
+all verified Cloudflare Access users. Recorded activity, agent setup,
+connector registrations and automation definitions are scoped to agents
+that admit the viewer’s linked Slack identity. The existing
+`web_settings.admins` list controls access to gateway-wide configuration.
+
+The overview links to dedicated Agents, Automations and Connectors pages.
+Automations show their schedule, prompt, next run and delivery status.
+Integration credentials and identity links retain their existing pages.
+The browser projections in `src/model.rs` select safe settings fields, and
+the website presents them in purpose-built layouts. The Slack approval
+formatter remains separate and uses the registry’s storage codec. Approvals
+retain the original stored values for stale checks and application.
+
+The existing HTTP metrics record requests to `/settings/api/overview`,
+`/settings/api/agents`, `/settings/api/automations`, `/settings/api/connectors`
+and `/settings/api/configuration` with bounded route labels.
 
 The site runs on a separate optional listener. Give `BRUCE_SETTINGS_BIND` a private address
 reachable from cloudflared, and point a dedicated Cloudflare Tunnel hostname at

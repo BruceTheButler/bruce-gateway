@@ -15,34 +15,20 @@
 <header>
   <div class="shell masthead"><a class="brand" href="/settings">Bruce</a></div>
   <nav class="shell settings-nav" aria-label="Gateway">
-    <a href="/settings" aria-current="page">System overview</a>
+    <a href="/settings">System overview</a>
+    <a href="/settings/agents">Agents</a>
+    <a href="/settings/automations">Automations</a>
+    <a href="/settings/connectors">Connectors</a>
     <a href="/settings/connections">Integration credentials</a>
     <a href="/settings/identities">Identity links</a>
   </nav>
 </header>
 <main class="shell">
+  <img class="settings-icon page-icon" src="/settings/icons/overview.webp" width="64" height="64" alt="">
   <h1>System overview</h1>
-  <p id="overview-status" class="intro" role="status">Loading gateway overview…</p>
-  <nav id="overview-nav" class="overview-nav" aria-label="System overview sections" hidden>
-    <a class="card" href="#agents"><img src="/settings/icons/agents.webp" width="64" height="64" alt="">Agents and usage</a>
-    <a class="card" href="#connectors"><img src="/settings/icons/connectors.webp" width="64" height="64" alt="">Connectors</a>
-    <a class="card" href="#configuration"><img src="/settings/icons/configuration.webp" width="64" height="64" alt="">Configuration</a>
-  </nav>
-  <section id="agents" class="overview-section"></section>
-  <section id="connectors" class="overview-section"></section>
-  <section id="configuration" class="overview-section"></section>
-  <div class="settings-grid">
-    <a class="card settings-tile" href="/settings/connections">
-      <img class="settings-icon" src="/settings/icons/credentials.webp" width="68" height="68" alt="">
-      <h2>Integration credentials</h2>
-      <p>Manage saved tokens, passwords and agent access.</p>
-    </a>
-    <a class="card settings-tile" href="/settings/identities">
-      <img class="settings-icon" src="/settings/icons/identities.webp" width="68" height="68" alt="">
-      <h2>Identity links</h2>
-      <p>Link Google and Slack accounts to the same person.</p>
-    </a>
-  </div>
+  <p class="intro">A quick look at the gateway and its agents.</p>
+  <p id="overview-status" class="hint" role="status">Loading…</p>
+  <div id="overview-content"></div>
 </main>
 </body>
 </html>
