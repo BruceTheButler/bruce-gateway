@@ -149,29 +149,56 @@ type Job = (
 
 fn claim(c: &mut Connection) -> rusqlite::Result<Option<Job>> {
     let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    let row = tx.query_row(
-                "SELECT id,channel,thread,request,(SELECT sender FROM update_senders WHERE id=queued.id),(SELECT tagged FROM shared_updates WHERE id=queued.id),automation_run IS NOT NULL,(SELECT destination FROM automation_runs WHERE id=queued.automation_run) FROM updates AS queued WHERE queued.agent_id=gateway_agent() AND state='queued' AND NOT EXISTS (SELECT 1 FROM updates AS active WHERE active.agent_id=queued.agent_id AND active.channel=queued.channel AND active.thread=queued.thread AND active.state IN ('running','cancelling')) AND NOT EXISTS (SELECT 1 FROM automation_runs current JOIN automation_runs older USING(job_id) JOIN updates prior ON prior.automation_run=older.id WHERE current.id=queued.automation_run AND older.id<current.id AND prior.state IN ('queued','running','cancelling')) ORDER BY id LIMIT 1",
-                [], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?, r.get::<_, Option<String>>(4)?, r.get::<_, Option<bool>>(5)?,r.get::<_, bool>(6)?,r.get::<_,Option<String>>(7)?)),
+    let mut after = 0;
+    loop {
+        let row = tx.query_row(
+                "SELECT id,channel,thread,request,(SELECT sender FROM update_senders WHERE id=queued.id),(SELECT tagged FROM shared_updates WHERE id=queued.id),automation_run IS NOT NULL,(SELECT destination FROM automation_runs WHERE id=queued.automation_run) FROM updates AS queued WHERE queued.agent_id=gateway_agent() AND queued.id>?1 AND state='queued' AND NOT EXISTS (SELECT 1 FROM updates AS active WHERE active.agent_id=queued.agent_id AND active.channel=queued.channel AND active.thread=queued.thread AND active.state IN ('running','cancelling')) AND NOT EXISTS (SELECT 1 FROM automation_runs current JOIN automation_runs older USING(job_id) JOIN updates prior ON prior.automation_run=older.id WHERE current.id=queued.automation_run AND older.id<current.id AND prior.state IN ('queued','running','cancelling')) ORDER BY id LIMIT 1",
+                [after], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?, r.get::<_, Option<String>>(4)?, r.get::<_, Option<bool>>(5)?,r.get::<_, bool>(6)?,r.get::<_,Option<String>>(7)?)),
             ).optional()?;
-    if let Some((id, channel, ..)) = &row {
+        let Some((id, channel, ..)) = &row else {
+            tx.commit()?;
+            return Ok(None);
+        };
+        after = *id;
         if channel == crate::agent_contact::ORIGIN {
-            let parties: Option<(String, String)> = tx.query_row(
-                "SELECT c.source_agent,u.agent_id FROM agent_requests c JOIN updates u USING(id) WHERE id=?1",
-                [id], |r| Ok((r.get(0)?,r.get(1)?))
-            ).optional()?;
-            if let Some((source, target)) = parties
-                && !crate::agent_contact::allowed(&tx, &source, &target)?
-            {
-                eprintln!("component=agent_contact stage=claim reason=contact_revoked turn={id}");
-                tx.execute("UPDATE updates SET state='cancelled' WHERE id=?1", [id])?;
-                tx.commit()?;
-                return Ok(None);
+            let authorization = (|| -> rusqlite::Result<bool> {
+                let parties: Option<(String, String)> = tx.query_row(
+                    "SELECT c.source_agent,u.agent_id FROM agent_requests c JOIN updates u USING(id) WHERE id=?1",
+                    [id], |r| Ok((r.get(0)?,r.get(1)?))
+                ).optional()?;
+                match parties {
+                    Some((source, target)) => crate::agent_contact::allowed(&tx, &source, &target),
+                    None => Ok(true),
+                }
+            })();
+            match authorization {
+                Err(_) => {
+                    eprintln!(
+                        "component=agent_contact stage=claim_authorization reason=database_error turn={id}"
+                    );
+                    continue;
+                }
+                Ok(false) => {
+                    eprintln!(
+                        "component=agent_contact stage=claim reason=contact_revoked turn={id}"
+                    );
+                    if tx
+                        .execute("UPDATE updates SET state='cancelled' WHERE id=?1", [id])
+                        .is_err()
+                    {
+                        eprintln!(
+                            "component=agent_contact stage=claim_cancel reason=database_error turn={id}"
+                        );
+                    }
+                    continue;
+                }
+                Ok(true) => {}
             }
         }
         tx.execute("UPDATE updates SET state='running' WHERE id=?1", [id])?;
+        tx.commit()?;
+        return Ok(row);
     }
-    tx.commit()?;
-    Ok(row)
 }
 
 pub async fn run(
@@ -381,6 +408,36 @@ async fn worker(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn claim_cancellation_failure_does_not_block_unrelated_turn() {
+        let mut db = Connection::open_in_memory().unwrap();
+        crate::init(&db).unwrap();
+        db.execute_batch(
+            "INSERT INTO updates(id,agent_id,channel,thread,request,state)
+            VALUES (1,gateway_agent(),'agent-contact','1','fixture','queued');
+            INSERT INTO agent_requests VALUES (1,'source',123,'key','fixture','[]',0);
+            CREATE TRIGGER block_cancel BEFORE UPDATE ON updates WHEN NEW.state='cancelled'
+                BEGIN SELECT RAISE(FAIL,'fixture failure'); END;",
+        )
+        .unwrap();
+        enqueue(&db, "C1", "1", "other work", None, None).unwrap();
+        assert_eq!(claim(&mut db).unwrap().unwrap().3, "other work");
+        assert_eq!(
+            db.query_row("SELECT state FROM updates WHERE id=1", [], |r| r
+                .get::<_, String>(0))
+                .unwrap(),
+            "queued"
+        );
+        db.execute_batch("DROP TRIGGER block_cancel").unwrap();
+        assert!(claim(&mut db).unwrap().is_none());
+        assert_eq!(
+            db.query_row("SELECT state FROM updates WHERE id=1", [], |r| r
+                .get::<_, String>(0))
+                .unwrap(),
+            "cancelled"
+        );
+    }
 
     #[test]
     fn cleanup_write_failure_preserves_retry_and_worker_can_claim_more_work() {
