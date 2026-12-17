@@ -10,7 +10,16 @@ function element(tag, content, className) {
 }
 
 function renderValue(value) {
-  if (Array.isArray(value)) return element('span', value.join(', ') || 'None');
+  if (Array.isArray(value)) {
+    if (!value.length) return element('span', 'None');
+    const list = element('ul', undefined, 'overview-list');
+    for (const item of value) {
+      const row = element('li');
+      row.append(renderValue(item));
+      list.append(row);
+    }
+    return list;
+  }
   if (value === null) return element('span', 'Unset');
   if (typeof value === 'boolean') return element('span', value ? 'Yes' : 'No');
   if (typeof value !== 'object') return element('span', value);

@@ -5,6 +5,9 @@ use serde_json::{Value, json};
 pub const DEFAULT_MODEL: &str = "gpt-6.2-sol";
 
 struct Setting {
+    // Browser fields are an explicit projection. Approval text shows the
+    // full decoded value so every proposed field can be inspected.
+    web_view: fn(Value) -> Value,
     key: &'static str,
     label: &'static str,
     description: &'static str,
@@ -16,7 +19,19 @@ struct Setting {
     encode: fn(Value, &[String]) -> Result<String, &'static str>,
 }
 
+fn named_web_entries(value: Value, project: impl Fn(&Value) -> Value) -> Value {
+    Value::Object(
+        value
+            .as_object()
+            .into_iter()
+            .flatten()
+            .map(|(name, entry)| (name.clone(), project(entry)))
+            .collect(),
+    )
+}
+
 const MODEL: Setting = Setting {
+    web_view: |value| value,
     key: "model",
     label: "default model",
     description: "Codex model used for future turns after Slack approval.",
@@ -31,6 +46,13 @@ const MODEL: Setting = Setting {
 };
 
 const ADDITIONAL_INSTRUCTIONS: Setting = Setting {
+    web_view: |v| {
+        json!(if v.as_str().is_some_and(|s| !s.is_empty()) {
+            "Configured"
+        } else {
+            "Empty"
+        })
+    },
     key: "additional_instructions",
     label: "additional instructions",
     description: "Deployment-wide instructions for future turns. Manage from the primary agent and use an empty string to clear.",
@@ -49,6 +71,17 @@ pub fn additional_instructions(db: &crate::Db) -> rusqlite::Result<String> {
 }
 
 const MCP_SERVERS: Setting = Setting {
+    web_view: |v| {
+        named_web_entries(v, |e| {
+            json!({
+                "enabled":e["enabled"].as_bool().unwrap_or(true),
+                "transport":if e["executable"].is_string() {"stdio"} else if e["url"].is_string() {"Streamable HTTP"} else {"No runtime destination"},
+                "credential_service":e["credential_service"],
+                "default_tool_policy":e["default_tool_policy"].as_str().unwrap_or(if e["allow_tools"].is_array() {"reject"} else {"allow"}),
+                "tool_policies":e["tool_policies"], "allow_tools":e["allow_tools"], "timeout_seconds":e["timeout_seconds"]
+            })
+        })
+    },
     key: "mcp_servers",
     label: "MCP server settings",
     description: "Register installed MCP runtimes by name. For a stdio connector, specify its executable filename. For a Streamable HTTP connector, specify its URL without an executable. Set default_tool_policy and tool_policies per connector to allow, require_approval, or reject calls. Existing allow_tools lists are shorthand for rejecting unlisted tools. A proposal replaces the full list.",
@@ -59,6 +92,7 @@ const MCP_SERVERS: Setting = Setting {
 };
 
 const CREDENTIAL_SERVICES: Setting = Setting {
+    web_view: |v| named_web_entries(v, |e| json!({"kind":e["kind"]})),
     key: crate::credential_services::KEY,
     label: "credential services",
     description: "Name credential services independently from their connections. Define the credential kind and any OAuth profile for browser consent. The MCP, HTTP or Git registration supplies the destination. Enter secrets through Settings.",
@@ -69,6 +103,7 @@ const CREDENTIAL_SERVICES: Setting = Setting {
 };
 
 const CREDENTIAL_ADMIN_AGENTS: Setting = Setting {
+    web_view: |value| value,
     key: "credential_admin_agents",
     label: "credential administration agents",
     description: "Agent IDs allowed to use integration_credentials. An empty list disables the tool for all agents.",
@@ -106,6 +141,7 @@ pub fn credential_admin_enabled(db: &Connection, agent: &str) -> rusqlite::Resul
 }
 
 const AGENT_DISPLAY_NAME: Setting = Setting {
+    web_view: |value| value,
     key: "agent_display_name",
     label: "agent display name",
     description: "Label for this agent in the native voice call list. Clear it to use the agent ID.",
@@ -138,6 +174,7 @@ pub fn agent_display_name(db: &Connection, agent: &str) -> rusqlite::Result<Stri
 }
 
 const SLACK_ALLOWED_USERS: Setting = Setting {
+    web_view: |v| json!({"additional_users": v.as_array().map_or(0, Vec::len)}),
     key: "slack_allowed_users",
     label: "Slack allowed users",
     description: "Additional Slack member IDs authorised to use this agent. An empty list or null allows only the configured bootstrap member.",
@@ -202,6 +239,7 @@ pub fn slack_sender_allowed_for(
 }
 
 const SANDBOX: Setting = Setting {
+    web_view: |v| json!({"image": v["image"], "network": v["network"], "additional_mounts": v["mounts"].as_array().map_or(0, Vec::len)}),
     key: "sandbox",
     label: "sandbox settings",
     description: "Per-agent Docker settings. Approved changes take effect on next use. Defaults are no mounts, network none, and the deployment image (or bruce-gateway-sandbox:latest).",
@@ -234,6 +272,12 @@ const SANDBOX: Setting = Setting {
 };
 
 const HTTP_CONNECTIONS: Setting = Setting {
+    web_view: |v| {
+        named_web_entries(
+            v,
+            |e| json!({"credential_service":e["credential_service"], "allowed_routes":e["routes"].as_array().map_or(0, Vec::len), "websocket":e["websocket"].is_object(), "timeout_seconds":e["timeout_seconds"]}),
+        )
+    },
     key: "http_connections",
     label: "authenticated HTTP connections",
     description: "Allowed HTTP and HTTPS routes and named credential services. The gateway selects the credential from agent access grants. An empty object removes all connections.",
@@ -244,6 +288,12 @@ const HTTP_CONNECTIONS: Setting = Setting {
 };
 
 const GIT_REPOSITORIES: Setting = Setting {
+    web_view: |v| {
+        named_web_entries(
+            v,
+            |e| json!({"branch":e["branch"], "credential_service":e["credential_service"], "require_push_approval":e["require_push_approval"].as_bool().unwrap_or(true)}),
+        )
+    },
     key: "git_repositories",
     label: "Git repositories",
     description: "Named Git remotes and branches. Push approval is required by default and can be disabled per repository.",
@@ -260,6 +310,7 @@ pub fn git_repositories(db: &Connection) -> rusqlite::Result<String> {
 }
 
 const SLACK_DENIED_METHODS: Setting = Setting {
+    web_view: |value| value,
     key: "slack_denied_methods",
     label: "additional denied Slack methods",
     description: "Additional Slack Web API method names to block. Channel self-join is always blocked.",
@@ -278,6 +329,7 @@ pub fn slack_denied_methods(db: &Connection) -> Result<Vec<String>, &'static str
 }
 
 const WEB_SETTINGS: Setting = Setting {
+    web_view: |v| json!({"enabled": !v.is_null(), "administrators": v["admins"].as_array().map_or(0, Vec::len)}),
     key: "web_settings",
     label: "Bruce Settings website",
     description: "Cloudflare Access team hostname, application audience, HTTPS origin and Google emails allowed to manage identity links. Set null to disable.",
@@ -292,6 +344,7 @@ pub fn web_settings(db: &Connection) -> rusqlite::Result<Option<String>> {
 }
 
 const BROWSER_DESKTOP: Setting = Setting {
+    web_view: |v| json!({"enabled": !v.is_null(), "image": v["image"]}),
     key: crate::browser_desktop::KEY,
     label: "browser desktop",
     description: "Enable the agent's on-demand Chrome desktop with an installed Docker image. Set null to disable.",
@@ -429,7 +482,7 @@ pub(crate) fn overview_settings(
             Ok(OverviewSetting {
                 key: setting.key,
                 label: setting.label,
-                value,
+                value: value.map(setting.web_view),
                 configured,
             })
         })
@@ -467,6 +520,66 @@ impl Setting {
             "key":self.key,"label":self.label,"description":self.description,
             "value_schema":(self.value_schema)(models),"default":self.default()
         })
+    }
+}
+
+pub(crate) fn approval_text(key: &str, raw: &str, compact: bool) -> String {
+    let Some(setting) = SETTINGS.iter().find(|setting| setting.key == key) else {
+        return json!(raw).to_string();
+    };
+    let Ok(value) = (setting.decode)(raw.into()) else {
+        crate::diagnostics::event("configuration", "render_approval", "setting_decode_failed");
+        return "Invalid stored value".into();
+    };
+    if compact {
+        return value.to_string();
+    }
+    let mut text = String::new();
+    write_approval_value(&mut text, "", &value, 0);
+    text.trim_end().into()
+}
+
+fn write_approval_value(output: &mut String, label: &str, value: &Value, depth: usize) {
+    use std::fmt::Write as _;
+    let indent = "  ".repeat(depth);
+    match value {
+        Value::Object(fields) if !fields.is_empty() => {
+            if !label.is_empty() {
+                let _ = writeln!(output, "{indent}{label}");
+            }
+            for (key, value) in fields {
+                let key = Value::String(key.clone());
+                write_approval_value(
+                    output,
+                    &format!("{key}:"),
+                    value,
+                    depth + usize::from(!label.is_empty()),
+                );
+            }
+        }
+        Value::Array(items) if !items.is_empty() => {
+            if !label.is_empty() {
+                let _ = writeln!(output, "{indent}{label}");
+            }
+            for (index, value) in items.iter().enumerate() {
+                write_approval_value(
+                    output,
+                    &format!("{}.", index + 1),
+                    value,
+                    depth + usize::from(!label.is_empty()),
+                );
+            }
+        }
+        _ => {
+            let text = match value {
+                Value::Null => "Unset".into(),
+                Value::Object(_) => "No entries".into(),
+                Value::Array(_) => "Empty list".into(),
+                _ => value.to_string(),
+            };
+            let space = if label.is_empty() { "" } else { " " };
+            let _ = writeln!(output, "{indent}{label}{space}{text}");
+        }
     }
 }
 

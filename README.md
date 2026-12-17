@@ -457,6 +457,10 @@ The overview shows configured agents, activity by update state over retained
 history, automation counts, credential grant counts and registered MCP, HTTP
 and Git connections. It also summarises agent and global configuration.
 Credentials, raw connection destinations and instruction text are excluded.
+Each registered setting defines its browser projection alongside its storage
+codec in `src/model.rs`. The approval dialog formats the full decoded value as
+labelled fields and nested lists using that same codec. Approvals retain the
+original stored values for stale checks and application.
 The existing HTTP metrics include the overview API under the
 `/settings/api/overview` route label. Identity links remain at
 `/settings/identities`.

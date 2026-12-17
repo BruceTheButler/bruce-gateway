@@ -137,3 +137,6 @@ button.danger { color: #8a352c; }
 .overview-nav a:hover { border-color: var(--accent); text-decoration: underline; }
 .overview-nav img { border-radius: .55rem; }
 .overview-section:not(:empty) { margin-bottom: 2rem; scroll-margin-block-start: 1rem; }
+.overview-list { display: flex; flex-wrap: wrap; gap: .35rem; margin: .2rem 0; }
+.overview-list li { padding: .15rem .5rem; border-radius: .35rem; background: #f6f4ed; }
+.overview-values > dt { margin-top: .45rem; }

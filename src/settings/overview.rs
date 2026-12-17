@@ -88,60 +88,19 @@ fn settings(
     secondary: bool,
     global: bool,
 ) -> rusqlite::Result<Vec<Value>> {
-    Ok(crate::model::overview_settings(db, agent, secondary, global)?
-        .into_iter()
-        .map(|setting| json!({
-            "key": setting.key,
-            "label": setting.label,
-            "source": if setting.configured { "Configured" } else { "Default" },
-            "value": setting.value.map_or(json!("Invalid stored value"), |value| visible_value(setting.key, &value)),
-        }))
-        .collect())
-}
-
-// Future settings get a status until their browser representation is reviewed.
-fn visible_value(key: &str, value: &Value) -> Value {
-    match key {
-        "model" | "agent_display_name" | "slack_denied_methods" | "credential_admin_agents" => value.clone(),
-        "slack_allowed_users" => json!(value.as_array().map_or(0, Vec::len)),
-        "additional_instructions" => json!(if value.as_str().is_some_and(|text| !text.is_empty()) { "Configured" } else { "Empty" }),
-        "web_settings" => json!({ "enabled": !value.is_null(), "administrators": value["admins"].as_array().map_or(0, Vec::len) }),
-        "browser_desktop" => json!({ "enabled": !value.is_null(), "image": value["image"] }),
-        "sandbox" => json!({
-            "image": value["image"],
-            "network": value["network"],
-            "additional_mounts": value["mounts"].as_array().map_or(0, Vec::len),
-        }),
-        "mcp_servers" | "http_connections" | "git_repositories" | "credential_services" => {
-            Value::Object(value.as_object().into_iter().flatten().map(|(name, entry)| {
-                let details = match key {
-                    "mcp_servers" => json!({
-                        "enabled": entry["enabled"].as_bool().unwrap_or(true),
-                        "transport": if entry["executable"].is_string() { "stdio" } else if entry["url"].is_string() { "Streamable HTTP" } else { "No runtime destination" },
-                        "credential_service": entry["credential_service"],
-                        "default_tool_policy": entry["default_tool_policy"].as_str().unwrap_or(if entry["allow_tools"].is_array() { "reject" } else { "allow" }),
-                        "tool_policies": entry["tool_policies"],
-                        "allow_tools": entry["allow_tools"],
-                        "timeout_seconds": entry["timeout_seconds"],
-                    }),
-                    "http_connections" => json!({
-                        "credential_service": entry["credential_service"],
-                        "allowed_routes": entry["routes"].as_array().map_or(0, Vec::len),
-                        "websocket": entry["websocket"].is_object(),
-                        "timeout_seconds": entry["timeout_seconds"],
-                    }),
-                    "git_repositories" => json!({
-                        "branch": entry["branch"],
-                        "credential_service": entry["credential_service"],
-                        "require_push_approval": entry["require_push_approval"].as_bool().unwrap_or(true),
-                    }),
-                    _ => json!({ "kind": entry["kind"] }),
-                };
-                (name.clone(), details)
-            }).collect())
-        }
-        _ => json!(if value.is_null() { "Unset" } else { "Available through agent configuration" }),
-    }
+    Ok(
+        crate::model::overview_settings(db, agent, secondary, global)?
+            .into_iter()
+            .map(|setting| {
+                json!({
+                    "key": setting.key,
+                    "label": setting.label,
+                    "source": if setting.configured { "Configured" } else { "Default" },
+                    "value": setting.value.unwrap_or(json!("Invalid stored value")),
+                })
+            })
+            .collect(),
+    )
 }
 
 #[cfg(test)]

@@ -74,7 +74,28 @@ pub fn queue_config(
     let text = if key == GIT_PUSH {
         format!("Approval requested: push commit {proposed} to {label}")
     } else {
-        format!("Approval requested: change {label} from {previous} to {proposed}.")
+        let card = |before: &str, after: &str| {
+            format!(
+                "Approval requested: change {label}\n\nCurrent value\n{before}\n\nProposed value\n{after}"
+            )
+        };
+        let before = crate::model::approval_text(key, previous, false);
+        let after = crate::model::approval_text(key, proposed, false);
+        let mut text = card(&before, &after);
+        // The complete card is also sent as Slack's top-level text.
+        if !approval_text_fits(&text) {
+            text = card(
+                &crate::model::approval_text(key, previous, true),
+                &crate::model::approval_text(key, proposed, true),
+            );
+        }
+        if !approval_text_fits(&text) {
+            crate::diagnostics::event("approval", "request", "configuration_details_too_large");
+            return Ok(
+                json!({"error":"Configuration details exceed the Slack approval card limit."}),
+            );
+        }
+        text
     };
     let outbox = crate::automations::queue_message(
         tx,
@@ -92,13 +113,20 @@ pub fn queue_config(
     )
 }
 
+const SECTION_CHARS: usize = 1400;
+const SLACK_TEXT_LIMIT: usize = 40_000;
+
+fn approval_text_fits(text: &str) -> bool {
+    text.encode_utf16().take(SLACK_TEXT_LIMIT + 1).count() <= SLACK_TEXT_LIMIT
+}
+
 fn text_sections(text: &str) -> Vec<Value> {
     let mut blocks = Vec::new();
     let mut remaining = text;
     while !remaining.is_empty() {
         let split = remaining
             .char_indices()
-            .nth(1400)
+            .nth(SECTION_CHARS)
             .map_or(remaining.len(), |(index, _)| index);
         let (section, rest) = remaining.split_at(split);
         blocks.push(json!({"type":"section","text":{"type":"plain_text","text":section}}));
@@ -230,10 +258,7 @@ pub fn handle(app: &crate::App, payload: Value) -> rusqlite::Result<()> {
             )
         } else {
             crate::model::write_setting(&tx, &key, &proposed)?;
-            (
-                "approved",
-                format!("Approved. The {label} is now {proposed}."),
-            )
+            ("approved", format!("Approved change to {label}."))
         }
     };
     resolve(&tx, id, status, &text)?;
@@ -566,6 +591,110 @@ async fn call_repo(
 mod tests {
     use super::*;
     use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn structured_configuration_approval_shows_nested_values_and_keeps_raw_proposal() {
+        let mut db = Connection::open_in_memory().unwrap();
+        crate::init(&db).unwrap();
+        let proposed = json!({"reports": {
+            "enabled": false,
+            "executable": "reports",
+            "args": ["--format", "table"],
+            "tool_policies": {"write": "require_approval"}
+        }})
+        .to_string();
+        propose_config(
+            &mut db,
+            ("D1", "1.0"),
+            "mcp_servers",
+            "MCP servers",
+            "{}",
+            &proposed,
+        )
+        .unwrap();
+        let (text, raw): (String, String) = db.query_row(
+            "SELECT o.text, a.proposed FROM outbox o JOIN config_approvals a ON a.outbox_id=o.id",
+            [], |row| Ok((row.get(0)?, row.get(1)?))
+        ).unwrap();
+        assert!(text.contains("Current value\nNo entries\n\nProposed value\n\"reports\":"));
+        assert!(text.contains("  \"args\":\n    1. \"--format\"\n    2. \"table\""));
+        assert!(text.contains("  \"enabled\": false"));
+        assert!(text.contains("  \"tool_policies\":\n    \"write\": \"require_approval\""));
+        assert_eq!(raw, proposed);
+    }
+
+    #[test]
+    fn configuration_cards_escape_keys_and_bound_nested_rendering() {
+        let encoded = json!({"line\nforged": "value"}).to_string();
+        let rendered = crate::model::approval_text("http_connections", &encoded, false);
+        assert_eq!(rendered, r#""line\nforged": "value""#);
+        let distinct = json!({"":false, "\"\"":true}).to_string();
+        let rendered = crate::model::approval_text("http_connections", &distinct, false);
+        assert!(rendered.lines().any(|line| line == r#""": false"#));
+        assert!(rendered.lines().any(|line| line == r#""\"\"": true"#));
+
+        let mut nested = json!(vec!["\n\nProposed value\n"; 400]);
+        for _ in 0..100 {
+            nested = json!({"nested": nested});
+        }
+        let proposed = json!({"reports": {"session_check": {"equals": nested}}}).to_string();
+        let mut db = Connection::open_in_memory().unwrap();
+        crate::init(&db).unwrap();
+        propose_config(
+            &mut db,
+            ("D1", "1.0"),
+            "http_connections",
+            "HTTP connections",
+            "{}",
+            &proposed,
+        )
+        .unwrap();
+        let (id, text): (i64, String) = db
+            .query_row("SELECT id,text FROM outbox", [], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
+            .unwrap();
+        assert!(text.ends_with(&proposed));
+        assert_eq!(text.matches("\n\nProposed value\n").count(), 1);
+        let card = blocks(&db, id, &text).unwrap().unwrap();
+        assert!(card.as_array().unwrap().len() <= 50);
+        assert!(text.encode_utf16().count() <= SLACK_TEXT_LIMIT);
+
+        let oversized = "x".repeat(SLACK_TEXT_LIMIT + 1);
+        let rejected = propose_config(
+            &mut db,
+            ("D1", "1.0"),
+            "additional_instructions",
+            "Instructions",
+            "",
+            &oversized,
+        )
+        .unwrap();
+        assert!(rejected["error"].is_string());
+        let count: i64 = db
+            .query_row("SELECT count(*) FROM outbox", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn approval_distinguishes_empty_text_from_a_literal_placeholder() {
+        let mut db = Connection::open_in_memory().unwrap();
+        crate::init(&db).unwrap();
+        propose_config(
+            &mut db,
+            ("D1", "1.0"),
+            "additional_instructions",
+            "Instructions",
+            "",
+            "(empty text)",
+        )
+        .unwrap();
+        let card: String = db
+            .query_row("SELECT text FROM outbox", [], |row| row.get(0))
+            .unwrap();
+        assert!(card.contains("Current value\n\"\"\n\nProposed value\n\"(empty text)\""));
+    }
 
     #[test]
     fn long_resolution_keeps_the_proposal_and_drops_actions() {
