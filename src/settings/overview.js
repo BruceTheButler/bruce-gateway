@@ -109,19 +109,23 @@ function overview(data) {
     tile('Connectors', 'connectors', 'MCP servers, HTTP connections and Git repositories.', '/settings/connectors'),
   );
   if (data.admin) nav.append(tile('Gateway configuration', 'configuration', 'Gateway-wide settings.', '/settings/configuration'));
-  content.append(nav);
   const visible = data.agents.filter(agent => agent.access);
-  if (!visible.length) return;
   const section = element('section', undefined, 'gateway-section');
-  section.append(element('h2', 'Recorded activity'), element('p', 'Gateway updates by state for your agents, over the retained history.', 'hint'));
+  section.append(element('h2', 'Agent activity'), element('p', 'Requests by status, across the history the gateway still holds.', 'hint'));
   const grid = element('div', undefined, 'gateway-grid');
   for (const agent of visible) {
     const node = card();
     node.append(element('h3', agent.name), activity(agent.activity));
     grid.append(node);
   }
-  section.append(grid);
-  content.append(section);
+  if (visible.length) {
+    section.append(grid);
+  } else {
+    const message = element('p', data.linked ? 'Your Slack account has no agent access.' : 'Link your Slack identity to see activity for the agents you can use.', 'hint');
+    if (!data.linked) message.append(' ', link('Identity links', '/settings/identities'));
+    section.append(message);
+  }
+  content.append(section, nav);
 }
 
 function mounts(items) {
@@ -139,13 +143,12 @@ function agents(data) {
   const grid = element('div', undefined, 'gateway-stack');
   for (const agent of data.agents) {
     const node = card();
-    node.append(title(agent.name, agent.access ? 'You have access' : 'Restricted', agent.access));
+    node.append(title(agent.name, agent.access ? 'You have access' : 'No conversation access', agent.access));
     if (agent.id !== agent.name) node.append(element('p', agent.id, 'hint'));
     const settings = agent.settings;
     const sandbox = settings.sandbox ?? {};
     const people = (agent.people ?? []).map(person => {
-      const member = link(person.name || 'Unresolved Slack member', 'https://app.slack.com/team/' + encodeURIComponent(person.id));
-      if (!person.name) member.title = person.id;
+      const member = link(person.name || person.id, 'https://app.slack.com/team/' + encodeURIComponent(person.id));
       const row = element('span');
       row.append(member);
       if (person.owner) row.append(' · Default member');
@@ -178,16 +181,21 @@ function schedule(value) {
   return 'Cron ' + value.expression + ' · ' + value.timezone;
 }
 
-function scopedGroups(data, render) {
-  if (!data.agents.length) {
-    if (data.linked) status.textContent = 'Your linked Slack account has no agent access.';
-    else status.append('A Settings administrator can link your Slack identity so you can see your agents’ details. ', link('Identity links', '/settings/identities'));
-    return;
-  }
+function agentGroups(data, render) {
   for (const agent of data.agents) {
     const group = element('section', undefined, 'gateway-section');
     group.append(element('h2', agent.name), render(agent));
     content.append(group);
+  }
+}
+
+function automations(data) {
+  if (data.agents.length) {
+    agentGroups(data, automationCards);
+  } else if (data.linked) {
+    status.textContent = 'Your linked Slack account has no agent access.';
+  } else {
+    status.append('Link your Slack identity to see your agents’ automations. ', link('Identity links', '/settings/identities'));
   }
 }
 
@@ -197,14 +205,14 @@ function automationCards(agent) {
   for (const job of agent.jobs) {
     const node = card();
     const definition = job.definition;
-    const state = job.enabled ? 'Enabled' : (definition?.schedule.kind === 'once' && job.last_turn ? 'Finished' : 'Paused');
+    const state = job.enabled ? 'Enabled' : (definition?.schedule?.kind === 'once' && job.last_turn ? 'Finished' : 'Paused');
     node.append(
       title(definition?.name || 'Automation #' + job.id, state, job.enabled),
       element('p', schedule(definition?.schedule), 'gateway-schedule'),
       fields([
         ['Next run', job.next_run_at ? when(job.next_run_at) : null],
         ['Last run status', job.last_state ? label(job.last_state) : null],
-        ['Delivery', definition?.delivery.kind === 'new_message' ? 'New Slack message · ' + definition.delivery.channel : 'Original conversation thread'],
+        ['Delivery', definition && (definition.delivery?.kind === 'new_message' ? 'New Slack message · ' + definition.delivery.channel : 'Original conversation thread')],
         ['Delivery status', job.delivery_state ? label(job.delivery_state) : null],
         ['Schedule issue', job.schedule_error],
       ]),
@@ -270,7 +278,7 @@ function configuration(data) {
   const settings = data.settings;
   const node = card();
   node.append(fields([
-    ['Settings website', settings.web_settings.enabled ? 'Enabled' : 'Disabled'],
+    ['Settings website', settings.web_settings?.enabled ? 'Enabled' : 'Disabled'],
     ['Deployment instructions', settings.additional_instructions],
     ['Agents that can manage credentials', settings.credential_admin_agents?.length ? list(settings.credential_admin_agents) : 'None'],
   ]), link('View integration credentials', '/settings/connections'));
@@ -278,12 +286,16 @@ function configuration(data) {
 }
 
 async function load() {
-  const navLink = document.querySelector('.settings-nav a[href="' + (page === 'overview' ? '/settings' : path) + '"]');
+  const navLink = [...document.querySelectorAll('.settings-nav a')].find(node => node.pathname === path);
   navLink?.setAttribute('aria-current', 'page');
   try {
     const response = await fetch('/settings/api/' + page);
     if (response.status === 403) {
       status.textContent = 'This page requires gateway administrator access.';
+      return;
+    }
+    if (response.status === 401) {
+      status.textContent = 'Your sign-in has expired. Reload to sign in again.';
       return;
     }
     if (!response.ok) throw new Error();
@@ -292,8 +304,11 @@ async function load() {
     switch (page) {
       case 'overview': overview(data); break;
       case 'agents': agents(data); break;
-      case 'automations': scopedGroups(data, automationCards); break;
-      case 'connectors': scopedGroups(data, connectorCards); break;
+      case 'automations': automations(data); break;
+      case 'connectors':
+        if (data.agents.length) agentGroups(data, connectorCards);
+        else status.textContent = 'No agents are configured yet.';
+        break;
       case 'configuration': configuration(data); break;
     }
   } catch {

@@ -102,7 +102,7 @@ button.danger { color: #8a352c; }
 .settings-tile:hover h2 { text-decoration: underline; text-underline-offset: .17em; }
 .settings-tile p { color: var(--muted); margin: 0; }
 
-.gateway-tiles { margin-block: 1.5rem 2rem; }
+.gateway-tiles { margin-block: 1.5rem 2rem; grid-template-columns: repeat(auto-fit, minmax(min(100%, 12rem), 1fr)); }
 .gateway-grid, .gateway-stack { display: grid; gap: .85rem; }
 .gateway-grid { grid-template-columns: repeat(auto-fit, minmax(min(100%, 20rem), 1fr)); }
 .gateway-card { overflow-wrap: anywhere; min-width: 0; padding: clamp(1rem, 3vw, 1.5rem); }
@@ -119,6 +119,7 @@ button.danger { color: #8a352c; }
 .gateway-list li { border: 0; padding: .15rem 0; border-radius: 0; justify-content: start; }
 .mount { border-left: 2px solid var(--border); padding-left: .6rem; }
 .mount span { font-size: .85rem; }
+.mount code { display: block; }
 .gateway-details { border-top: 1px solid var(--border); padding-top: .8rem; margin-top: .9rem; }
 .gateway-details summary { cursor: pointer; color: var(--accent); font-weight: 650; }
 .gateway-prompt { white-space: pre-wrap; background: #f6f4ed; padding: .85rem; border-radius: .5rem; margin-bottom: 0; }
@@ -138,4 +139,3 @@ button.danger { color: #8a352c; }
 .swatch-6 { background: #72675f; }
 #overview-status:empty { display: none; }
 .page-icon { border-radius: .85rem; }
-.gateway-tiles { grid-template-columns: repeat(auto-fit, minmax(min(100%, 12rem), 1fr)); }
