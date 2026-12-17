@@ -534,7 +534,11 @@ async fn attachment_status(command: &mut Command, stage: &str, reason: &'static 
         .inspect_err(|_| crate::diagnostics::event("agent_contact", stage, "timeout"))?
         .inspect_err(|error| log_io(stage, error))?;
     if !status.success() {
-        crate::diagnostics::event("agent_contact", stage, reason);
+        eprintln!(
+            "component=agent_contact operation={stage} reason={reason} turn={:?} exit_code={:?}",
+            crate::diagnostics::TURN.try_with(|id| *id).ok(),
+            status.code()
+        );
         return Err(reason.into());
     }
     Ok(())
@@ -574,15 +578,12 @@ request = sys.argv[1]
 os.rename('.pending-' + request, request, src_dir_fd=directory, dst_dir_fd=directory)
 "#;
     let target = crate::sandbox::provision(target).await?;
-    if !attachment_command(&target, false)
-        .args(["python3", "-c", PUBLISH, &id.to_string()])
-        .status()
-        .await?
-        .success()
-    {
-        return Err("attachment publication failed".into());
-    }
-    Ok(())
+    attachment_status(
+        attachment_command(&target, false).args(["python3", "-c", PUBLISH, &id.to_string()]),
+        "attachment_publication",
+        "attachment_publication_failed",
+    )
+    .await
 }
 
 pub async fn cleanup_agent_attachments(target: &str, id: i64) -> Result<()> {
@@ -603,15 +604,12 @@ for name in [sys.argv[1], ".pending-" + sys.argv[1]]:
         pass
 "#;
     let target = crate::sandbox::provision(target).await?;
-    if !attachment_command(&target, false)
-        .args(["python3", "-c", CLEAN, &id.to_string()])
-        .status()
-        .await?
-        .success()
-    {
-        return Err("attachment cleanup failed".into());
-    }
-    Ok(())
+    attachment_status(
+        attachment_command(&target, false).args(["python3", "-c", CLEAN, &id.to_string()]),
+        "attachment_cleanup",
+        "attachment_cleanup_failed",
+    )
+    .await
 }
 
 #[cfg(test)]

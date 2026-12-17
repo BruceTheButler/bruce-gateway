@@ -39,7 +39,16 @@ pub async fn call(db: &crate::Db, turn: i64, args: &Value) -> Value {
             let result = send(&mut db.lock().expect("db lock"), &source, turn, args);
             match result {
                 Ok(value) if value["prepare"].as_bool() == Some(true) => {
-                    prepare(db, &source, args, value["request_id"].as_i64().unwrap()).await
+                    let id = value["request_id"].as_i64().unwrap();
+                    let cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                    let _guard = CancelPreparation(cancelled.clone());
+                    let db = db.clone();
+                    let args = args.clone();
+                    tokio::spawn(crate::diagnostics::TURN.scope(turn, async move {
+                        prepare(&db, &source, &args, id, &cancelled).await
+                    }))
+                    .await
+                    .unwrap_or_else(|_| Ok(failure("attachment_preparation_failed")))
                 }
                 other => other,
             }
@@ -68,15 +77,36 @@ pub async fn call(db: &crate::Db, turn: i64, args: &Value) -> Value {
     value
 }
 
-async fn prepare(db: &crate::Db, source: &str, args: &Value, id: i64) -> rusqlite::Result<Value> {
+struct CancelPreparation(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+impl Drop for CancelPreparation {
+    fn drop(&mut self) {
+        self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+async fn prepare(
+    db: &crate::Db,
+    source: &str,
+    args: &Value,
+    id: i64,
+    cancelled: &std::sync::atomic::AtomicBool,
+) -> rusqlite::Result<Value> {
     let target = args["target_agent"].as_str().unwrap();
     let paths = args["attachments"].as_array().unwrap();
-    if let Err(reason) = stage_attachments(db, source, target, paths, id).await {
+    if let Err(reason) = stage_attachments(db, source, target, paths, id, cancelled).await {
         db.lock().expect("db lock").execute(
             "UPDATE updates SET state='failed' WHERE id=?1 AND state='preparing'",
             [id],
         )?;
         return Ok(failure(reason));
+    }
+    if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
+        db.lock().expect("db lock").execute(
+            "UPDATE updates SET state='cancelled' WHERE id=?1 AND state='preparing'",
+            [id],
+        )?;
+        return Ok(failure("attachment_preparation_cancelled"));
     }
     let still_allowed = allowed(&db.lock().expect("db lock"), source, target)?;
     if !still_allowed
@@ -96,7 +126,7 @@ async fn prepare(db: &crate::Db, source: &str, args: &Value, id: i64) -> rusqlit
     }
     let mut connection = db.lock().expect("db lock");
     let tx = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    if !allowed(&tx, source, target)? {
+    if cancelled.load(std::sync::atomic::Ordering::Relaxed) || !allowed(&tx, source, target)? {
         tx.execute(
             "UPDATE updates SET state='cancelled' WHERE id=?1 AND state='preparing'",
             [id],
@@ -126,6 +156,7 @@ async fn stage_attachments(
     target: &str,
     paths: &[Value],
     id: i64,
+    cancelled: &std::sync::atomic::AtomicBool,
 ) -> Result<(), &'static str> {
     use std::io::{Seek, SeekFrom};
     let mut staged = Vec::new();
@@ -143,6 +174,9 @@ async fn stage_attachments(
         return Err("contact_denied");
     }
     for (index, file) in staged.into_iter().enumerate() {
+        if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err("attachment_preparation_cancelled");
+        }
         crate::executor::write_agent_attachment(target, id, index, file)
             .await
             .map_err(|_| "attachment_write_failed")?;
