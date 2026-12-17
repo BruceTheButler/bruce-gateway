@@ -388,8 +388,21 @@ pub async fn repository_source() -> io::Result<String> {
 }
 
 pub(crate) async fn provision(agent: &str) -> io::Result<String> {
-    let name = format!("bruce-managed-sandbox-{agent}");
     let _guard = PROVISION.lock().await;
+    match provision_once(agent).await {
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => provision_once(agent).await,
+        result => result,
+    }
+}
+
+fn create_name_conflict(output: &std::process::Output) -> bool {
+    !output.status.success()
+        && String::from_utf8_lossy(&output.stderr).contains("container name")
+        && String::from_utf8_lossy(&output.stderr).contains("already in use")
+}
+
+async fn provision_once(agent: &str) -> io::Result<String> {
+    let name = format!("bruce-managed-sandbox-{agent}");
     let config = sandbox_config(agent)?;
     let network = config.network.unwrap_or_else(|| "none".into());
     let image = resolve_image(config.image);
@@ -496,7 +509,15 @@ pub(crate) async fn provision(agent: &str) -> io::Result<String> {
         args.extend(["--mount", mount]);
     }
     args.push(image_id);
-    let created = checked(docker(&args).await?, "creation")?;
+    let output = docker(&args).await?;
+    if create_name_conflict(&output) {
+        crate::diagnostics::event("sandbox", "creation", "concurrent_container_creation");
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "sandbox was created concurrently",
+        ));
+    }
+    let created = checked(output, "creation")?;
     let id = String::from_utf8_lossy(&created).trim().to_owned();
     checked(docker(&["start", &id]).await?, "start")?;
     Ok(id)
@@ -522,6 +543,20 @@ fn matching_mounts(actual: &Value, expected: &[Bind]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn identifies_only_container_name_conflicts_for_provision_retry() {
+        use std::os::unix::process::ExitStatusExt;
+        let mut output = std::process::Output {
+            status: std::process::ExitStatus::from_raw(125 << 8),
+            stdout: Vec::new(),
+            stderr: b"Error response from daemon: Conflict. The container name is already in use"
+                .to_vec(),
+        };
+        assert!(create_name_conflict(&output));
+        output.stderr = b"network name is already in use".to_vec();
+        assert!(!create_name_conflict(&output));
+    }
 
     #[test]
     fn repository_root_and_target_cannot_be_remapped() {
