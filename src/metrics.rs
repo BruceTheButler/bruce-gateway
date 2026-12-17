@@ -28,6 +28,45 @@ static BUILD: LazyLock<IntGauge> = LazyLock::new(|| {
     gauge
 });
 
+pub(crate) fn record_connector_proposal(db: &Connection, operation: &str, outcome: &str) {
+    if db
+        .execute(
+            "INSERT INTO connector_proposal_metrics VALUES (?1,?2,1)
+         ON CONFLICT(operation,outcome) DO UPDATE SET count=count+1",
+            [operation, outcome],
+        )
+        .is_err()
+    {
+        diagnostics::event("metrics", "record_connector_proposal", "sqlite_error");
+    }
+}
+
+fn connector_proposal_metrics(db: &Connection, registry: &Registry) -> rusqlite::Result<()> {
+    let counter = prometheus::IntCounterVec::new(
+        Opts::new(
+            "bruce_gateway_connector_proposals_total",
+            "Targeted connector proposal attempts across gateway workers.",
+        ),
+        &["operation", "outcome"],
+    )
+    .unwrap();
+    for operation in ["add_entry", "update_entry"] {
+        for outcome in ["pending", "unchanged", "rejected"] {
+            let count = db.query_row(
+                "SELECT COALESCE((SELECT count FROM connector_proposal_metrics
+                 WHERE operation=?1 AND outcome=?2),0)",
+                [operation, outcome],
+                |row| row.get::<_, i64>(0),
+            )?;
+            counter
+                .with_label_values(&[operation, outcome])
+                .inc_by(count as u64);
+        }
+    }
+    registry.register(Box::new(counter)).unwrap();
+    Ok(())
+}
+
 static HTTP_DURATION: LazyLock<prometheus::HistogramVec> = LazyLock::new(|| {
     register_histogram_vec!(
         "bruce_gateway_http_request_duration_seconds",
@@ -353,6 +392,7 @@ pub(crate) async fn scrape(State(db): State<Db>) -> Response {
         subagent_metrics(&db, &registry)?;
         mcp_tool_result_metrics(&db, &registry)?;
         credential_request_metrics(&db, &registry)?;
+        connector_proposal_metrics(&db, &registry)?;
         automation_metrics(&db, &registry)?;
         if let Err(error) = credential_service_read_metrics(&db, &registry) {
             diagnostics::detail(

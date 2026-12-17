@@ -340,7 +340,7 @@ fn dynamic_tools() -> Value {
         imagegen::tool(),
         subagent::tool(),
         subagent::read_tool(),
-        {"type":"function","name":"configuration","description":"Use list to discover Bruce settings and their value schemas, get with key to read a setting, or propose with key and a typed value. Changes take effect only after Slack approval.","inputSchema":crate::model::config_schema()}
+        {"type":"function","name":"configuration","description":"Use list to discover Bruce settings and their value schemas, get with key to read a setting, or propose with key and a typed value. For mcp_servers and http_connections, add_entry takes key, entry_id and the new connector object as value. update_entry takes the same arguments with only the top-level fields to replace. Changes take effect only after Slack approval.","inputSchema":crate::model::config_schema()}
     ])
 }
 

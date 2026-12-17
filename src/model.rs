@@ -84,7 +84,7 @@ const MCP_SERVERS: Setting = Setting {
     },
     key: "mcp_servers",
     label: "MCP server settings",
-    description: "Register installed MCP runtimes by name. For a stdio connector, specify its executable filename. For a Streamable HTTP connector, specify its URL without an executable. Set default_tool_policy and tool_policies per connector to allow, require_approval, or reject calls. Existing allow_tools lists are shorthand for rejecting unlisted tools. A proposal replaces the full list.",
+    description: "Register installed MCP runtimes by name. For a stdio connector, specify its executable filename. For a Streamable HTTP connector, specify its URL without an executable. Set default_tool_policy and tool_policies per connector to allow, require_approval, or reject calls. Existing allow_tools lists are shorthand for rejecting unlisted tools. Use add_entry or update_entry to change one connector by name. Propose replaces the full map.",
     value_schema: crate::mcp::settings_schema,
     default_raw: "{}",
     decode: |raw| serde_json::from_str(&raw),
@@ -280,7 +280,7 @@ const HTTP_CONNECTIONS: Setting = Setting {
     },
     key: "http_connections",
     label: "authenticated HTTP connections",
-    description: "Allowed HTTP and HTTPS routes and named credential services. The gateway selects the credential from agent access grants. An empty object removes all connections.",
+    description: "Allowed HTTP and HTTPS routes and named credential services. The gateway selects the credential from agent access grants. Use add_entry or update_entry to change one connection by name. Proposing an empty object removes all connections.",
     value_schema: crate::authenticated_http::schema,
     default_raw: "{}",
     decode: |raw| serde_json::from_str(&raw),
@@ -531,11 +531,15 @@ pub(crate) fn approval_text(key: &str, raw: &str, compact: bool) -> String {
         crate::diagnostics::event("configuration", "render_approval", "setting_decode_failed");
         return "Invalid stored value".into();
     };
+    render_approval_value(&value, compact)
+}
+
+pub(crate) fn render_approval_value(value: &Value, compact: bool) -> String {
     if compact {
         return value.to_string();
     }
     let mut text = String::new();
-    write_approval_value(&mut text, "", &value, 0);
+    write_approval_value(&mut text, "", value, 0);
     text.trim_end().into()
 }
 
@@ -598,16 +602,69 @@ pub fn setting(db: &Connection, text: &str) -> rusqlite::Result<Option<String>> 
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 enum ConfigArgs {
     List {},
-    Get { key: String },
-    Propose { key: String, value: Value },
+    Get {
+        key: String,
+    },
+    Propose {
+        key: String,
+        value: Value,
+    },
+    AddEntry {
+        key: String,
+        entry_id: String,
+        value: serde_json::Map<String, Value>,
+    },
+    UpdateEntry {
+        key: String,
+        entry_id: String,
+        value: serde_json::Map<String, Value>,
+    },
+}
+
+pub(crate) fn connector_map(key: &str) -> bool {
+    matches!(key, "mcp_servers" | "http_connections")
+}
+
+fn edit_connector(
+    collection: &mut Value,
+    id: &str,
+    fields: serde_json::Map<String, Value>,
+    add: bool,
+) -> Result<(), &'static str> {
+    let entries = collection.as_object_mut().ok_or_else(|| {
+        crate::diagnostics::event("configuration", "edit_connector", "invalid_stored_map");
+        "stored connectors must be an object"
+    })?;
+    if add {
+        if entries.keys().any(|name| name.eq_ignore_ascii_case(id)) {
+            crate::diagnostics::event("configuration", "edit_connector", "duplicate_entry_id");
+            return Err("connector ID already exists");
+        }
+        entries.insert(id.into(), Value::Object(fields));
+    } else {
+        let entry = entries
+            .get_mut(id)
+            .and_then(Value::as_object_mut)
+            .ok_or_else(|| {
+                crate::diagnostics::event("configuration", "edit_connector", "entry_id_not_found");
+                "connector ID not found; use the exact ID returned by get"
+            })?;
+        if fields.is_empty() {
+            crate::diagnostics::event("configuration", "edit_connector", "empty_field_update");
+            return Err("supply at least one field to update");
+        }
+        entry.extend(fields);
+    }
+    Ok(())
 }
 
 pub fn config_schema() -> Value {
     json!({
         "type":"object",
         "properties":{
-            "action":{"type":"string","enum":["list","get","propose"]},
+            "action":{"type":"string","enum":["list","get","propose","add_entry","update_entry"]},
             "key":{"type":"string"},
+            "entry_id":{"type":"string","description":"Stable connector name for add_entry or update_entry"},
             "value":{"type":["string","boolean","number","object","array","null"]}
         },
         "additionalProperties":false,
@@ -621,32 +678,113 @@ pub fn config_call(
     available_models: &[String],
     origin: (&str, &str),
 ) -> Value {
+    let result = config_call_inner(db, args, available_models, origin);
+    let operation = match args["action"].as_str() {
+        Some("add_entry") => "add_entry",
+        Some("update_entry") => "update_entry",
+        _ => return result,
+    };
+    let outcome = if result["approval_id"].is_number() {
+        "pending"
+    } else if result["status"] == "unchanged" {
+        "unchanged"
+    } else {
+        "rejected"
+    };
+    crate::metrics::record_connector_proposal(&db.lock().expect("db lock"), operation, outcome);
+    result
+}
+
+fn config_call_inner(
+    db: &crate::Db,
+    args: &Value,
+    available_models: &[String],
+    origin: (&str, &str),
+) -> Value {
     let Ok(args) = serde_json::from_value::<ConfigArgs>(args.clone()) else {
-        return json!({"error":"invalid configuration operation; use list, get with key, or propose with key and value"});
+        crate::diagnostics::event("configuration", "parse", "invalid_operation");
+        return json!({"error":"Use list, get with key, propose with key and value, or add_entry/update_entry with key, entry_id and an object value."});
     };
     let mut settings = SETTINGS
         .iter()
         .filter(|setting| !global_setting(setting.key) || !crate::agents::secondary());
-    let (key, proposal) = match args {
+    let (key, proposal, entry) = match args {
         ConfigArgs::List {} => {
             return json!({"settings": settings.map(|setting| setting.metadata(available_models)).collect::<Vec<_>>()});
         }
-        ConfigArgs::Get { key } => (key, None),
-        ConfigArgs::Propose { key, value } => (key, Some(value)),
+        ConfigArgs::Get { key } => (key, None, None),
+        ConfigArgs::Propose { key, value } => (key, Some(value), None),
+        ConfigArgs::AddEntry {
+            key,
+            entry_id,
+            value,
+        } => (key, Some(Value::Object(value)), Some((entry_id, true))),
+        ConfigArgs::UpdateEntry {
+            key,
+            entry_id,
+            value,
+        } => (key, Some(Value::Object(value)), Some((entry_id, false))),
     };
     let Some(setting) = settings.find(|setting| setting.key == key) else {
+        crate::diagnostics::event(
+            "configuration",
+            "lookup_setting",
+            "unknown_or_unavailable_setting",
+        );
         return json!({"error":"unknown configuration key; use list to discover settings"});
     };
     let mut db = db.lock().expect("db lock");
     let Ok(stored) = setting.read(&db) else {
+        crate::diagnostics::event("configuration", "read_setting", "sqlite_error");
         return json!({"error":"could not read configuration"});
     };
     if let Some(proposal) = proposal {
-        let next = match (setting.encode)(proposal.clone(), available_models) {
-            Ok(next) => next,
-            Err(error) => return json!({"error":error}),
-        };
         let previous = stored.as_deref().unwrap_or(setting.default_raw);
+        let next = if let Some((id, add)) = &entry {
+            if !connector_map(setting.key) {
+                crate::diagnostics::event("configuration", "edit_connector", "unsupported_setting");
+                return json!({"error":"Entry operations support mcp_servers and http_connections."});
+            }
+            let Ok(mut collection) = (setting.decode)(previous.into()) else {
+                crate::diagnostics::event(
+                    "configuration",
+                    "edit_connector",
+                    "setting_decode_failed",
+                );
+                return json!({"error":"Could not decode stored connectors."});
+            };
+            let fields = proposal.as_object().expect("entry fields are an object");
+            if let Err(error) = edit_connector(&mut collection, id, fields.clone(), *add) {
+                return json!({"error":error});
+            }
+            let entry_only = json!({id: collection[id]});
+            let normalized = match (setting.encode)(entry_only, available_models) {
+                Ok(normalized) => normalized,
+                Err(error) => {
+                    // The connector codecs return static, content-free diagnostics.
+                    crate::diagnostics::detail(
+                        "configuration",
+                        "validate_connector",
+                        "invalid_entry",
+                        format_args!("validation={error:?}"),
+                    );
+                    return json!({"error":error});
+                }
+            };
+            let mut normalized: Value =
+                serde_json::from_str(&normalized).expect("encoded connector map");
+            collection[id] = normalized[id].take();
+            if serde_json::from_str::<Value>(previous).is_ok_and(|old| old == collection) {
+                previous.to_owned()
+            } else {
+                collection.to_string()
+            }
+        } else {
+            match (setting.encode)(proposal.clone(), available_models) {
+                Ok(next) => next,
+                Err(error) => return json!({"error":error}),
+            }
+        };
         let Ok(result) = crate::approvals::propose_config(
             &mut db,
             origin,
@@ -661,6 +799,9 @@ pub fn config_call(
             return result;
         }
         let mut response = json!({"key":setting.key,"value":proposal,"status":result["status"]});
+        if let Some((id, _)) = entry {
+            response["entry_id"] = json!(id);
+        }
         if let Some(id) = result.get("approval_id") {
             response["approval_id"] = id.clone();
         }
@@ -684,6 +825,93 @@ pub fn config_call(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn targeted_connector_proposals_keep_other_fields_and_entries() {
+        let uri = "file:targeted_connector_metrics?mode=memory&cache=shared";
+        let primary = Connection::open(uri).unwrap();
+        crate::init(&primary).unwrap();
+        let conn = Connection::open(uri).unwrap();
+        crate::database::configure(&conn, "worker").unwrap();
+        let original = json!({
+            "reports": {"executable":"reports", "enabled":false, "args":["private argument"]},
+            "reader": {"enabled":false}
+        });
+        write_setting(&conn, MCP_SERVERS.key, &original.to_string()).unwrap();
+        let db = std::sync::Arc::new(std::sync::Mutex::new(conn));
+        let origin = ("D1", "1.0");
+        let add = config_call(
+            &db,
+            &json!({
+                "action":"add_entry", "key":"mcp_servers", "entry_id":"extra",
+                "value":{"enabled":false,"executable":"extra"}
+            }),
+            &[],
+            origin,
+        );
+        assert!(add["approval_id"].is_number(), "{add}");
+        let invalid = crate::diagnostics::TURN.scope(58, async {
+            config_call(&db, &json!({
+                "action":"add_entry", "key":"mcp_servers", "entry_id":"invalid/private-fixture",
+                "value":{"enabled":false,"executable":"reports"}
+            }), &[], origin)
+        }).await;
+        assert_eq!(invalid["error"], "invalid_mcp_runtime_name");
+        let duplicate = config_call(
+            &db,
+            &json!({
+                "action":"add_entry", "key":"mcp_servers", "entry_id":"REPORTS",
+                "value":{"enabled":false,"executable":"reports"}
+            }),
+            &[],
+            origin,
+        );
+        assert!(duplicate["error"].is_string());
+
+        let result = config_call(
+            &db,
+            &json!({
+                "action":"update_entry", "key":"mcp_servers", "entry_id":"reports",
+                "value":{"timeout_seconds":20}
+            }),
+            &[],
+            origin,
+        );
+        let id = result["approval_id"].as_i64().expect("pending approval ID");
+        let primary = std::sync::Arc::new(std::sync::Mutex::new(primary));
+        let metrics = crate::metrics::scrape(axum::extract::State(primary)).await;
+        let body = axum::body::to_bytes(metrics.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let metrics = std::str::from_utf8(&body).unwrap();
+        for (operation, outcome, count) in
+            [("add_entry", "rejected", 2), ("update_entry", "pending", 1)]
+        {
+            let expected = format!(
+                "bruce_gateway_connector_proposals_total{{operation=\"{operation}\",outcome=\"{outcome}\"}} {count}"
+            );
+            assert!(metrics.lines().any(|line| line == expected), "{expected}");
+        }
+        let db = db.lock().unwrap();
+        let (previous, proposed, text): (String, String, String) = db
+            .query_row(
+                "SELECT a.previous, a.proposed, o.text FROM config_approvals a
+             JOIN outbox o ON a.outbox_id=o.id WHERE a.id=?1",
+                [id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(previous, original.to_string());
+        assert_eq!(read_setting(&db, MCP_SERVERS.key).unwrap(), Some(previous));
+        let mut expected = original;
+        expected["reports"]["timeout_seconds"] = json!(20);
+        assert_eq!(serde_json::from_str::<Value>(&proposed).unwrap(), expected);
+        assert!(text.contains(r#"Update "reports""#));
+        assert!(text.contains(r#""timeout_seconds": 20"#));
+        for hidden in ["reader", "private argument", "executable", "enabled"] {
+            assert!(!text.contains(hidden), "{text}");
+        }
+    }
 
     #[test]
     fn legacy_model_is_read_as_a_typed_string() {

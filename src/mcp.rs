@@ -425,12 +425,13 @@ fn configured_servers(
     Ok(enabled)
 }
 
+pub(crate) fn valid_approved_options(raw: &str) -> bool {
+    serde_json::from_str(raw)
+        .is_ok_and(|value| configured_servers(value, CONNECTOR_DIR, true).is_ok())
+}
+
 pub fn encode_options(value: Value, _: &[String]) -> Result<String, &'static str> {
     let raw = value.to_string();
-    // The approval displays both configurations in bounded Slack sections.
-    if raw.len() > 4000 {
-        return Err("MCP settings exceed the size supported by the Slack approval card");
-    }
     configured_servers(value, CONNECTOR_DIR, false)?;
     Ok(raw)
 }

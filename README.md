@@ -118,8 +118,17 @@ authorised member comes from `SLACK_USER_ID` for the default agent and
 members added through the setting. An empty list or `null` admits only
 the initial member.
 
-Use `configuration` to propose the complete `mcp_servers` registration object,
-then approve it in Slack. Each agent keeps its approved list in SQLite.
+Use `configuration` to add or update one connector in `mcp_servers` or
+`http_connections`. Use `entry_id` for the exact connector name. With
+`add_entry`, supply the new connector object as `value`. With `update_entry`,
+supply only the top-level fields to replace. A supplied nested object or list
+replaces that field in full. Use `propose` for whole-map replacement.
+
+The Slack card names each affected connector and shows the new entry or the
+before and after values of changed fields, with sensitive fields redacted.
+Approve the request to apply it. If the setting changed while the request was
+pending, submit a fresh proposal. Each agent keeps its approved settings in
+SQLite.
 The runtime image can install additional trusted stdio MCP executables in
 `/opt/bruce-mcp`. Keep that directory under deployment control and install only
 connector entry points intended to accept administrator-configured arguments.
@@ -208,6 +217,9 @@ Each agent's threads share one sandbox. The gateway reads approved settings on
 next use and replaces the container if its resolved image ID, network mode, or
 mounts change. A local image tag that resolves to a new image ID also triggers
 replacement. Bind-mounted data persists across replacements.
+
+The `bruce_gateway_connector_proposals_total` counter records targeted proposal
+attempts by operation and outcome (`pending`, `unchanged`, or `rejected`).
 
 ## Git repositories
 

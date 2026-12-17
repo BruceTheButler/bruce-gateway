@@ -22,7 +22,7 @@ const GIT_PUSH: &str = "$git_push";
 
 fn connector_proposal_valid(key: &str, raw: &str) -> bool {
     let encode = match key {
-        "mcp_servers" => crate::mcp::encode_options,
+        "mcp_servers" => return crate::mcp::valid_approved_options(raw),
         "http_connections" => crate::authenticated_http::encode,
         _ => return true,
     };
@@ -79,15 +79,20 @@ pub fn queue_config(
                 "Approval requested: change {label}\n\nCurrent value\n{before}\n\nProposed value\n{after}"
             )
         };
-        let before = crate::model::approval_text(key, previous, false);
-        let after = crate::model::approval_text(key, proposed, false);
-        let mut text = card(&before, &after);
+        let render = |compact| {
+            connector_changes(key, previous, proposed, compact)
+                .map(|changes| format!("Approval requested: change {label} ({key})\n\n{changes}"))
+                .unwrap_or_else(|| {
+                    card(
+                        &crate::model::approval_text(key, previous, compact),
+                        &crate::model::approval_text(key, proposed, compact),
+                    )
+                })
+        };
+        let mut text = render(false);
         // The complete card is also sent as Slack's top-level text.
         if !approval_text_fits(&text) {
-            text = card(
-                &crate::model::approval_text(key, previous, true),
-                &crate::model::approval_text(key, proposed, true),
-            );
+            text = render(true);
         }
         if !approval_text_fits(&text) {
             crate::diagnostics::event("approval", "request", "configuration_details_too_large");
@@ -111,6 +116,98 @@ pub fn queue_config(
     Ok(
         json!({"approval_id":id,"key":key,"proposed":proposed,"proposed_model":proposed,"status":"pending Slack approval; not applied"}),
     )
+}
+
+fn connector_changes(key: &str, previous: &str, proposed: &str, compact: bool) -> Option<String> {
+    use serde_json::Map;
+    use std::collections::BTreeSet;
+    use std::fmt::Write as _;
+
+    if !crate::model::connector_map(key) {
+        return None;
+    }
+    // Avoid falling back to the unredacted generic renderer for connector data.
+    let old = serde_json::from_str::<Map<String, Value>>(previous);
+    let new = serde_json::from_str::<Map<String, Value>>(proposed);
+    let (Ok(old), Ok(new)) = (old, new) else {
+        crate::diagnostics::event(
+            "approval",
+            "render_connector_changes",
+            "invalid_connector_map",
+        );
+        return Some("Stored or proposed connector data is invalid.".into());
+    };
+    let render = |value: &Value| {
+        if !value.is_object() {
+            return "Invalid connector entry".to_owned();
+        }
+        let mut safe = value.clone();
+        for (field, value) in safe.as_object_mut().expect("connector object") {
+            // These fields can contain literals, file references or protocol payloads.
+            if matches!(
+                field.as_str(),
+                "args" | "env" | "secret_files" | "authentication" | "account"
+            ) {
+                *value = json!("[redacted]");
+            } else if field == "session_check" {
+                if let Some(equals) = value.get_mut("equals") {
+                    *equals = json!("[redacted]");
+                }
+            } else if field == "websocket" {
+                if let Some(auth) = value.get_mut("auth") {
+                    *auth = json!("[redacted]");
+                }
+            } else if field == "url" {
+                if let Some(url) = value.as_str().and_then(|url| reqwest::Url::parse(url).ok()) {
+                    if !url.username().is_empty()
+                        || url.password().is_some()
+                        || url.query().is_some()
+                        || url.fragment().is_some()
+                    {
+                        *value = json!("[redacted URL]");
+                    }
+                }
+            }
+        }
+        crate::model::render_approval_value(&safe, compact)
+    };
+    let mut text = String::new();
+    for id in old.keys().chain(new.keys()).collect::<BTreeSet<_>>() {
+        let name = json!(id);
+        match (old.get(id), new.get(id)) {
+            (None, Some(after)) => {
+                let _ = writeln!(text, "Add {name}\n{}\n", render(after));
+            }
+            (Some(before), None) => {
+                let _ = writeln!(text, "Remove {name}\n{}\n", render(before));
+            }
+            (Some(before), Some(after)) if before != after => {
+                let changed = |source: &Value, other: &Value| {
+                    Value::Object(
+                        source
+                            .as_object()
+                            .into_iter()
+                            .flatten()
+                            .filter(|(field, value)| other.get(*field) != Some(*value))
+                            .map(|(field, value)| (field.clone(), value.clone()))
+                            .collect(),
+                    )
+                };
+                let _ = writeln!(
+                    text,
+                    "Update {name}\nCurrent fields\n{}\nProposed fields\n{}\n",
+                    render(&changed(before, after)),
+                    render(&changed(after, before))
+                );
+            }
+            _ => {}
+        }
+    }
+    Some(if text.is_empty() {
+        "No entry changes".into()
+    } else {
+        text.trim_end().into()
+    })
 }
 
 const SECTION_CHARS: usize = 1400;
@@ -616,10 +713,11 @@ mod tests {
             "SELECT o.text, a.proposed FROM outbox o JOIN config_approvals a ON a.outbox_id=o.id",
             [], |row| Ok((row.get(0)?, row.get(1)?))
         ).unwrap();
-        assert!(text.contains("Current value\nNo entries\n\nProposed value\n\"reports\":"));
-        assert!(text.contains("  \"args\":\n    1. \"--format\"\n    2. \"table\""));
-        assert!(text.contains("  \"enabled\": false"));
-        assert!(text.contains("  \"tool_policies\":\n    \"write\": \"require_approval\""));
+        assert!(text.contains("Add \"reports\""));
+        assert!(text.contains("\"args\": \"[redacted]\""));
+        assert!(!text.contains("--format"));
+        assert!(text.contains("\"enabled\": false"));
+        assert!(text.contains("\"tool_policies\":\n  \"write\": \"require_approval\""));
         assert_eq!(raw, proposed);
     }
 
@@ -654,8 +752,8 @@ mod tests {
                 Ok((row.get(0)?, row.get(1)?))
             })
             .unwrap();
-        assert!(text.ends_with(&proposed));
-        assert_eq!(text.matches("\n\nProposed value\n").count(), 1);
+        assert!(text.contains("\"equals\": \"[redacted]\""));
+        assert!(!text.contains("Proposed value"));
         let card = blocks(&db, id, &text).unwrap().unwrap();
         assert!(card.as_array().unwrap().len() <= 50);
         assert!(text.encode_utf16().count() <= SLACK_TEXT_LIMIT);

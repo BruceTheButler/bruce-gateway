@@ -17,7 +17,19 @@ pub(super) const ALL: &[super::Migration] = &[
     version_013,
     version_014,
     version_015,
+    version_016,
 ];
+
+fn version_016(db: &Connection) -> rusqlite::Result<()> {
+    db.execute_batch(
+        "CREATE TABLE connector_proposal_metrics (
+            operation TEXT NOT NULL,
+            outcome TEXT NOT NULL,
+            count INTEGER NOT NULL,
+            PRIMARY KEY (operation, outcome)
+        );",
+    )
+}
 
 fn version_015(db: &Connection) -> rusqlite::Result<()> {
     use crate::credential_services::Service;
