@@ -176,8 +176,8 @@ fn parse(value: Value) -> Result<Connections, &'static str> {
         {
             return Err("use Authorization or an X- header for a custom credential header");
         }
-        if let Some(name) = &connection.credential_query_parameter {
-            if name.is_empty()
+        if let Some(name) = &connection.credential_query_parameter
+            && (name.is_empty()
                 || name.len() > 64
                 || !name
                     .bytes()
@@ -185,12 +185,11 @@ fn parse(value: Value) -> Result<Connections, &'static str> {
                 || !connection.origin.starts_with("https://")
                 || connection.credential_header.is_some()
                 || connection.session_check.is_some()
-                || connection.websocket.is_some()
-            {
-                return Err(
-                    "a query credential requires an HTTPS HTTP connection and a valid parameter name",
-                );
-            }
+                || connection.websocket.is_some())
+        {
+            return Err(
+                "a query credential requires an HTTPS HTTP connection and a valid parameter name",
+            );
         }
         if connection.session_check.as_ref().is_some_and(|check| {
             !path_valid(&check.path)
@@ -552,7 +551,7 @@ fn response_echoes_query_credential(body: &Value, secret: &str) -> bool {
         Value::Object(fields) => fields
             .iter()
             .any(|(name, value)| echoes(name) || response_echoes_query_credential(value, secret)),
-        scalar => scalar.to_string() == secret,
+        scalar => serde_json::to_vec(scalar).is_ok_and(|encoded| encoded == secret.as_bytes()),
     }
 }
 
@@ -798,6 +797,7 @@ mod tests {
             &json!({"count":123456}),
             "123",
         ));
+        assert!(!response_echoes_query_credential(&json!(1.0), "1e0"));
         for echoed in ["?key=fixture key", "?key=fixture%20key", "?key=fixture+key"] {
             assert!(response_echoes_query_credential(
                 &json!({"nested":[{"url":echoed}]}),
