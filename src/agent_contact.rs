@@ -224,16 +224,6 @@ async fn finish_preparation(
     }
 }
 
-pub fn cleanup_pending(db: &Connection) -> rusqlite::Result<Vec<(i64, String, i64)>> {
-    let mut rows = db.prepare(
-        "SELECT u.id,a.attachment_token,json_array_length(a.manifest) FROM updates u JOIN agent_requests a USING(id)
-        WHERE u.agent_id=gateway_agent() AND a.cleanup_pending AND u.state IN
-        ('answered','silent','failed','cancelled','interrupted') ORDER BY u.id",
-    )?;
-    rows.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
-        .collect()
-}
-
 fn failure(reason: &'static str) -> Value {
     crate::diagnostics::event("agent_contact", "request", reason);
     json!({"ok":false,"error":reason})
@@ -310,8 +300,8 @@ fn send(db: &mut Connection, source: &str, turn: i64, args: &Value) -> rusqlite:
         params![id.to_string(), id],
     )?;
     tx.execute(
-        "INSERT INTO agent_requests(id,source_agent,source_turn,request_key,message,manifest,cleanup_pending,attachment_token) VALUES (?1,?2,?3,?4,?5,?6,?7,lower(hex(randomblob(16))))",
-        params![id, source, turn, key, message, manifest, !paths.is_empty()],
+        "INSERT INTO agent_requests(id,source_agent,source_turn,request_key,message,manifest,attachment_token) VALUES (?1,?2,?3,?4,?5,?6,lower(hex(randomblob(16))))",
+        params![id, source, turn, key, message, manifest],
     )?;
     tx.commit()?;
     Ok(json!({"ok":true,"request_id":id,"prepare":!paths.is_empty()}))

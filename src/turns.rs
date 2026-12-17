@@ -207,54 +207,12 @@ pub async fn run(
     slack_api: &crate::slack_api::SlackApi,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     tokio::try_join!(
-        attachment_cleanup(db.clone()),
         worker(db.clone(), identity, slack_api),
         worker(db.clone(), identity, slack_api),
         worker(db.clone(), identity, slack_api),
         worker(db, identity, slack_api),
     )?;
     Ok(())
-}
-
-async fn attachment_cleanup(db: super::Db) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    loop {
-        let pending = crate::agent_contact::cleanup_pending(&db.lock().expect("db lock"));
-        match pending {
-            Ok(ids) => {
-                for (id, token, count) in ids {
-                    if crate::executor::cleanup_agent_attachments(
-                        &crate::agents::id(),
-                        id,
-                        &token,
-                        count,
-                    )
-                    .await
-                    .is_ok()
-                    {
-                        mark_attachment_cleanup(&db.lock().expect("db lock"), id);
-                    } else {
-                        eprintln!(
-                            "component=agent_contact stage=cleanup reason=attachment_cleanup_failed turn={id}"
-                        );
-                    }
-                }
-            }
-            Err(_) => crate::diagnostics::event("agent_contact", "cleanup_scan", "database_error"),
-        }
-        tokio::time::sleep(std::time::Duration::from_secs(30)).await;
-    }
-}
-
-fn mark_attachment_cleanup(db: &Connection, id: i64) {
-    if db
-        .execute(
-            "UPDATE agent_requests SET cleanup_pending=0 WHERE id=?1",
-            [id],
-        )
-        .is_err()
-    {
-        eprintln!("component=agent_contact stage=cleanup_complete reason=database_error turn={id}");
-    }
 }
 
 async fn worker(
@@ -421,7 +379,7 @@ mod tests {
         db.execute_batch(
             "INSERT INTO updates(id,agent_id,channel,thread,request,state)
             VALUES (1,gateway_agent(),'agent-contact','1','fixture','queued');
-            INSERT INTO agent_requests VALUES (1,'source',123,'key','fixture','[]',0,'token');
+            INSERT INTO agent_requests VALUES (1,'source',123,'key','fixture','[]','token');
             CREATE TRIGGER block_cancel BEFORE UPDATE ON updates WHEN NEW.state='cancelled'
                 BEGIN SELECT RAISE(FAIL,'fixture failure'); END;",
         )
@@ -441,34 +399,6 @@ mod tests {
                 .get::<_, String>(0))
                 .unwrap(),
             "cancelled"
-        );
-    }
-
-    #[test]
-    fn cleanup_write_failure_preserves_retry_and_worker_can_claim_more_work() {
-        let mut db = Connection::open_in_memory().unwrap();
-        crate::init(&db).unwrap();
-        db.execute_batch(
-            "INSERT INTO updates(id,agent_id,channel,thread,request,state)
-            VALUES (1,gateway_agent(),'agent-contact','1','fixture','failed');
-            INSERT INTO agent_requests VALUES (1,'source',123,'key','fixture','[]',1,'token');
-            CREATE TRIGGER block_cleanup BEFORE UPDATE ON agent_requests
-                BEGIN SELECT RAISE(FAIL,'fixture failure'); END;",
-        )
-        .unwrap();
-        mark_attachment_cleanup(&db, 1);
-        assert_eq!(
-            crate::agent_contact::cleanup_pending(&db).unwrap(),
-            vec![(1, "token".into(), 0)]
-        );
-        enqueue(&db, "C1", "1", "other work", None, None).unwrap();
-        assert_eq!(claim(&mut db).unwrap().unwrap().3, "other work");
-        db.execute_batch("DROP TRIGGER block_cleanup").unwrap();
-        mark_attachment_cleanup(&db, 1);
-        assert!(
-            crate::agent_contact::cleanup_pending(&db)
-                .unwrap()
-                .is_empty()
         );
     }
 

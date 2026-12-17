@@ -505,10 +505,6 @@ for part in ['tmp', 'agent-requests']:
 if sys.argv[2] == '0':
     os.mkdir(sys.argv[1], 0o700, dir_fd=directory)
 directory = os.open(sys.argv[1], os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=directory)
-if sys.argv[2] == '0':
-    marker = os.open('.attachment-transfer', os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=directory)
-    with os.fdopen(marker, 'w') as f:
-        f.write(sys.argv[3])
 fd = os.open(sys.argv[2], os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=directory)
 with os.fdopen(fd, 'wb') as f:
     shutil.copyfileobj(sys.stdin.buffer, f)
@@ -531,7 +527,6 @@ with os.fdopen(fd, 'wb') as f:
             WRITE,
             &format!(".pending-{id}-{token}"),
             &index.to_string(),
-            token,
         ])
         .stdin(Stdio::piped())
         .spawn()
@@ -621,71 +616,6 @@ if libc.renameat2(directory, os.fsencode(pending), directory, os.fsencode(reques
         attachment_command(&target, false).args(["python3", "-c", PUBLISH, &id.to_string(), token]),
         "attachment_publication",
         "attachment_publication_failed",
-    )
-    .await
-}
-
-pub async fn cleanup_agent_attachments(
-    target: &str,
-    id: i64,
-    token: &str,
-    count: i64,
-) -> Result<()> {
-    const CLEAN: &str = r#"
-import errno, os, stat, sys
-directory = os.open('/workspace', os.O_DIRECTORY)
-for part in ['tmp', 'agent-requests']:
-    try:
-        next_dir = os.open(part, os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=directory)
-    except FileNotFoundError:
-        sys.exit(0)
-    os.close(directory)
-    directory = next_dir
-for name in [sys.argv[1], ".pending-" + sys.argv[1] + "-" + sys.argv[2]]:
-    try:
-        candidate = os.open(name, os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=directory)
-        try:
-            marker = os.open('.attachment-transfer', os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=candidate)
-            with os.fdopen(marker, 'rb') as f:
-                owned = f.read(33) == sys.argv[2].encode()
-            if not owned:
-                continue
-            # Unlink only transfer files through the verified directory descriptor.
-            # Never recurse into whichever directory happens to be at the path.
-            for index in range(int(sys.argv[3])):
-                filename = str(index)
-                try:
-                    entry = os.stat(filename, dir_fd=candidate, follow_symlinks=False)
-                    if stat.S_ISREG(entry.st_mode):
-                        os.unlink(filename, dir_fd=candidate)
-                except FileNotFoundError:
-                    pass
-            os.unlink('.attachment-transfer', dir_fd=candidate)
-            here = os.fstat(candidate)
-            current = os.stat(name, dir_fd=directory, follow_symlinks=False)
-            if (here.st_dev, here.st_ino) == (current.st_dev, current.st_ino):
-                try:
-                    os.rmdir(name, dir_fd=directory)
-                except OSError as error:
-                    if error.errno != errno.ENOTEMPTY:
-                        raise
-        finally:
-            os.close(candidate)
-    except FileNotFoundError:
-        pass
-"#;
-    let target = crate::sandbox::provision(target).await?;
-    attachment_status(
-        attachment_command(&target, false).args([
-            "python3",
-            "-c",
-            CLEAN,
-            &id.to_string(),
-            token,
-            &count.to_string(),
-        ]),
-        "attachment_cleanup",
-        "attachment_cleanup_failed",
     )
     .await
 }
