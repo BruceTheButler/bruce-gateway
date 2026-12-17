@@ -6,7 +6,7 @@ use crate::{
     voice,
 };
 use rusqlite::params;
-use serde_json::json;
+use serde_json::{Value, json};
 use std::{collections::HashSet, time::Duration};
 use tokio::{
     io::AsyncReadExt,
@@ -71,6 +71,16 @@ pub async fn voice_call(
         .await
 }
 
+fn log_provider_error(stage: &str, frame: &Value) {
+    let params = &frame["params"];
+    crate::diagnostics::detail(
+        "voice",
+        stage,
+        "provider_error",
+        format_args!("provider_error={params}"),
+    );
+}
+
 async fn negotiate(server: &mut Server, thread: &str, offer: &str) -> Result<String> {
     let id = server
         .send_request(
@@ -79,7 +89,8 @@ async fn negotiate(server: &mut Server, thread: &str, offer: &str) -> Result<Str
                 "threadId":thread,"outputModality":"audio","transport":{"type":"webrtc","sdp":offer}
             }),
         )
-        .await?;
+        .await
+        .inspect_err(|_| crate::diagnostics::event("voice", "codex_start", "send_failed"))?;
     let mut ack = false;
     let mut answer = None;
     loop {
@@ -90,13 +101,14 @@ async fn negotiate(server: &mut Server, thread: &str, offer: &str) -> Result<Str
                     "voice",
                     "codex_start",
                     "rpc_rejected",
-                    format_args!("code={:?}", error["code"].as_i64()),
+                    format_args!("provider_error={error}"),
                 );
                 return Err("Codex rejected realtime start".into());
             }
             ack = frame.get("result").is_some();
         } else if frame.get("id").is_some() {
-            server.reject(&frame).await?;
+            crate::diagnostics::event("voice", "codex_start", "unexpected_server_request");
+            crate::diagnostics::check("voice", "codex_reject", server.reject(&frame).await)?;
             return Err("unexpected request during voice startup".into());
         } else if frame["params"]["threadId"] == thread {
             match frame["method"].as_str() {
@@ -110,16 +122,12 @@ async fn negotiate(server: &mut Server, thread: &str, offer: &str) -> Result<Str
                         })?;
                     answer = Some(sdp.to_owned());
                 }
-                Some("thread/realtime/error" | "thread/realtime/closed") => {
-                    crate::diagnostics::event(
-                        "voice",
-                        "codex_start",
-                        if frame["method"] == "thread/realtime/error" {
-                            "provider_error"
-                        } else {
-                            "provider_closed"
-                        },
-                    );
+                Some("thread/realtime/error") => {
+                    log_provider_error("codex_start", &frame);
+                    return Err("Codex realtime startup terminated".into());
+                }
+                Some("thread/realtime/closed") => {
+                    crate::diagnostics::event("voice", "codex_start", "provider_closed");
                     return Err("Codex realtime startup terminated".into());
                 }
                 _ => {}
@@ -254,16 +262,14 @@ async fn run(
     let mut deadline = None;
     let mut stop_acknowledged = false;
     let mut provider_failed = false;
-    if voice::write_message(&mut reply, json!({"answer":answer}))
-        .await
-        .is_err()
-    {
+    if let Err(error) = voice::write_message(&mut reply, json!({"answer":answer})).await {
+        crate::diagnostics::io_error("voice", "worker_answer", &error);
         stopping = Some(stop(&mut server, &thread).await?);
         deadline = Some(Instant::now() + Duration::from_secs(10));
     }
     loop {
         let frame = tokio::select! {
-            frame = server.read() => crate::diagnostics::check("voice", "codex_read", frame)?,
+            frame = server.read() => frame?,
             _ = control.read(&mut byte), if stopping.is_none() => {
                 stopping = Some(stop(&mut server, &thread).await?);
                 deadline = Some(Instant::now() + Duration::from_secs(10));
@@ -278,8 +284,13 @@ async fn run(
         let method = frame["method"].as_str();
         if let Some(id) = frame.get("id") {
             if method.is_none() && stopping.is_some_and(|stop| *id == stop) {
-                if frame.get("error").is_some() {
-                    crate::diagnostics::event("voice", "codex_stop", "rpc_rejected");
+                if let Some(error) = frame.get("error") {
+                    crate::diagnostics::detail(
+                        "voice",
+                        "codex_stop",
+                        "rpc_rejected",
+                        format_args!("provider_error={error}"),
+                    );
                     return Err("Codex rejected realtime stop".into());
                 }
                 if active_turn.is_none() {
@@ -347,7 +358,7 @@ async fn run(
             Some("thread/realtime/closed" | "thread/realtime/error") => {
                 if method == Some("thread/realtime/error") {
                     provider_failed = true;
-                    crate::diagnostics::event("voice", "codex_realtime", "provider_error");
+                    log_provider_error("codex_realtime", &frame);
                 }
                 if stopping.is_some() {
                     continue;
@@ -402,7 +413,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn negotiation_ignores_foreign_sdp_and_accepts_answer_before_ack() {
+    async fn negotiation_accepts_valid_sdp_and_reports_provider_error() {
         let mut child = Command::new("python3")
             .args(["-c", r#"
 import json, sys
@@ -419,6 +430,12 @@ request = json.loads(sys.stdin.readline())
 assert request["method"] == "thread/realtime/stop"
 assert request["params"] == {"threadId": "voice-thread"}
 print(json.dumps({"id": request["id"], "result": {}}), flush=True)
+request = json.loads(sys.stdin.readline())
+assert request["method"] == "thread/realtime/start"
+print(json.dumps({"method": "thread/realtime/error", "params": {
+    "threadId": "voice-thread", "message": "provider refused\ncapacity exhausted",
+    "code": "capacity_exhausted",
+}}), flush=True)
 "#])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -441,6 +458,15 @@ print(json.dumps({"id": request["id"], "result": {}}), flush=True)
             assert_eq!(answer, "v=0 answer");
             let id = stop(&mut server, "voice-thread").await.unwrap();
             assert_eq!(server.read().await.unwrap(), json!({"id":id,"result":{}}));
+            let error = crate::diagnostics::TURN
+                .scope(
+                    1142,
+                    crate::diagnostics::VOICE_CALL
+                        .scope(42, negotiate(&mut server, "voice-thread", "v=0 offer")),
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(error.to_string(), "Codex realtime startup terminated");
             assert!(server._child.wait().await.unwrap().success());
         })
         .await

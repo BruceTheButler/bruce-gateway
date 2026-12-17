@@ -766,11 +766,22 @@ async fn voice_call(
         Ok(upgrade
             .max_message_size(crate::voice::LIMIT)
             .max_frame_size(crate::voice::LIMIT)
+            .on_failed_upgrade(|_: axum::Error| {
+                crate::diagnostics::event("voice", "upgrade", "transport_error");
+            })
             .on_upgrade(move |socket| {
                 crate::voice::bridge(socket, directory, agents, owner, expires)
             }))
     }
     .await;
+    if let Err((status, reason)) = &result {
+        crate::diagnostics::detail(
+            "voice",
+            "upgrade",
+            reason,
+            format_args!("status={}", status.as_u16()),
+        );
+    }
     reply(result)
 }
 

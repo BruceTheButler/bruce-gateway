@@ -173,21 +173,39 @@ impl Server {
     async fn read(&mut self) -> Result<Value> {
         // Retain partial frames while the turn loop polls for Slack follow-ups.
         loop {
-            let chunk = self.output.fill_buf().await?;
+            let chunk = self.output.fill_buf().await.inspect_err(|error| {
+                crate::diagnostics::io_error("codex", "read", error);
+            })?;
             if chunk.is_empty() {
+                crate::diagnostics::event("codex", "read", "server_disconnected");
                 return Err("Codex app server disconnected".into());
             }
             let newline = chunk.iter().position(|byte| *byte == b'\n');
             let len = newline.map_or(chunk.len(), |pos| pos + 1);
             if len > self.frame_limit - self.read_buffer.len() {
+                crate::diagnostics::event("codex", "read", "frame_too_large");
                 return Err("Codex frame too large".into());
             }
             self.read_buffer.extend_from_slice(&chunk[..len]);
             self.output.consume(len);
             if newline.is_some() {
-                return Ok(serde_json::from_slice(&std::mem::take(
-                    &mut self.read_buffer,
-                ))?);
+                return Ok(
+                    serde_json::from_slice(&std::mem::take(&mut self.read_buffer)).inspect_err(
+                        |error| {
+                            crate::diagnostics::detail(
+                                "codex",
+                                "read",
+                                "invalid_json",
+                                format_args!(
+                                    "category={:?} line={} column={}",
+                                    error.classify(),
+                                    error.line(),
+                                    error.column()
+                                ),
+                            );
+                        },
+                    )?,
+                );
             }
         }
     }
@@ -228,9 +246,11 @@ impl Server {
                     .cloned()
                     .ok_or_else(|| "missing Codex result".into());
             }
-            eprintln!(
-                "codex_rpc outcome=failed method={method} code={:?}",
-                frame["error"]["code"].as_i64()
+            crate::diagnostics::detail(
+                "codex_rpc",
+                method,
+                "failed",
+                format_args!("code={:?}", frame["error"]["code"].as_i64()),
             );
             return Err(format!("Codex {method} failed").into());
         }

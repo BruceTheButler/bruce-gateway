@@ -126,7 +126,11 @@ async fn control_message(socket: &mut WebSocket) -> Option<Message> {
     loop {
         match socket.recv().await? {
             Ok(Message::Ping(_) | Message::Pong(_)) => continue,
-            result => return result.ok(),
+            Err(_) => {
+                crate::diagnostics::event("voice", "control_read", "transport_error");
+                return None;
+            }
+            Ok(message) => return Some(message),
         }
     }
 }
@@ -139,13 +143,12 @@ async fn reply(socket: &mut WebSocket, message: Value) -> bool {
     .await
     {
         Ok(Ok(())) => true,
-        outcome => {
-            let reason = if outcome.is_err() {
-                "socket_write_timeout"
-            } else {
-                "socket_write_failed"
-            };
-            crate::diagnostics::event("voice", "reply", reason);
+        Ok(Err(_)) => {
+            crate::diagnostics::event("voice", "reply", "socket_write_failed");
+            false
+        }
+        Err(_) => {
+            crate::diagnostics::event("voice", "reply", "socket_write_timeout");
             false
         }
     }
@@ -176,6 +179,7 @@ pub async fn bridge(
             let mut worker = BufReader::new(
                 UnixStream::connect(directory.join(request.agent))
                     .await
+                    .inspect_err(|error| crate::diagnostics::io_error("voice", "worker_connect", error))
                     .map_err(|_| "worker_unavailable")?,
             );
             write_message(
@@ -183,6 +187,7 @@ pub async fn bridge(
                 json!({"call":call,"owner":owner,"offer":request.offer}),
             )
             .await
+            .inspect_err(|error| crate::diagnostics::io_error("voice", "worker_write", error))
             .map_err(|_| "worker_write_failed")?;
             let mut startup_frame = Vec::new();
             let answer = tokio::select! {
@@ -226,6 +231,10 @@ pub async fn bridge(
                         frame = socket.recv() => match frame {
                             Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
                             None | Some(Ok(Message::Close(_))) => break,
+                            Some(Err(_)) => {
+                                crate::diagnostics::event("voice", "control_read", "transport_error");
+                                break;
+                            }
                             _ => {
                                 crate::diagnostics::event("voice", "control", "unexpected_frame");
                                 break;

@@ -40,7 +40,13 @@ For every new or changed failure path, log enough information to identify the fa
 
 Log at the boundary that knows the cause, before returning, retrying, or replacing it with a generic user-facing message. Distinguish transport failures, timeouts, malformed responses, rejected requests, and upstream errors. If the cause cannot be identified, record what was observed and where it happened.
 
-Use trusted or allowlisted identifiers and typed metadata. For blocked native MCP calls, log the server and tool name fields even when unrecognised. Quote and escape both fields so they stay on one log line. Keep credentials, arguments, results, prompts, message text, raw frames, and arbitrary upstream errors out of gateway-generated diagnostics. Forward connector stderr with the connector and turn identifiers. Connectors are responsible for keeping credentials and private payloads off stderr. Preserve access checks when adding diagnostics.
+Use trusted or allowlisted identifiers and typed metadata. For blocked native MCP calls, log the server and tool name fields even when unrecognised. Quote and escape both fields so they stay on one log line. Keep credentials, arguments, results, prompts, message text, raw frames, and arbitrary upstream
+errors out of gateway-generated diagnostics by default. For Codex realtime
+voice, log the complete provider error object on RPC
+rejection and the complete parameters of realtime error notifications. Encode
+them as compact JSON on the existing correlated log line. The reviewer must
+verify that provider error details survive on these paths. Forward connector
+stderr with the connector and turn identifiers. Connectors are responsible for keeping credentials and private payloads off stderr. Preserve access checks when adding diagnostics.
 
 When changing a failure path, exercise a representative failure and verify that the log identifies its cause, can be correlated with the turn, and excludes private payloads. Run the relevant tests and check neighbouring errors for generic or missing diagnostics.
 
