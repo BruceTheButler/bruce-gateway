@@ -316,6 +316,38 @@ mod tests {
     }
 
     #[test]
+    fn migration_combines_shared_service_definitions_without_touching_grants() {
+        let db = Connection::open_in_memory().unwrap();
+        configure(&db, "primary").unwrap();
+        run_migrations(&db, &migrations::ALL[..14]).unwrap();
+        db.execute_batch(
+            r#"INSERT INTO agent_settings VALUES
+               ('primary','credential_services','{"shared":{"kind":"bearer"}}'),
+               ('secondary','credential_services','{"shared":{"kind":"bearer","oauth":null},"other":{"kind":"header"}}');
+               INSERT INTO integration_accounts VALUES ('shared','','account','{}',0,NULL);
+               INSERT INTO integration_account_grants VALUES ('shared','','account','primary');"#,
+        ).unwrap();
+        migrate(&db).unwrap();
+        let services = crate::credential_services::for_agent(&db, "primary").unwrap();
+        assert_eq!(services.len(), 2);
+        assert_eq!(
+            services,
+            crate::credential_services::for_agent(&db, "secondary").unwrap()
+        );
+        assert_eq!(
+            crate::auth::eligible_accounts(&db, "shared", "", "primary")
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(
+            crate::auth::eligible_accounts(&db, "shared", "", "secondary")
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
     fn migration_keeps_unpopulated_legacy_namespaces_separate() {
         let db = Connection::open_in_memory().unwrap();
         configure(&db, "primary").unwrap();

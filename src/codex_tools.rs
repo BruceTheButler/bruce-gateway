@@ -43,16 +43,8 @@ impl ToolDispatcher<'_> {
             }
             match tool {
                 "integration_credentials" => {
-                    crate::settings::credential_call(
-                        self.db,
-                        self.slack.requester,
-                        self.origin,
-                        args,
-                    )
-                    .await
-                }
-                "create_workspace_token" => {
-                    crate::workspace_token::call(self.db, args, self.gateway_turn).await
+                    crate::settings::credential_call(self.db, self.gateway_turn, self.origin, args)
+                        .await
                 }
                 "connect_integration" => {
                     crate::settings::connect_integration(self.db, args["connector"].as_str())

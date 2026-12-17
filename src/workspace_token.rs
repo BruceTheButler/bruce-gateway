@@ -3,23 +3,6 @@ use ring::rand::{SecureRandom, SystemRandom};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-pub fn spec() -> Value {
-    json!({
-        "type": "function",
-        "name": "create_workspace_token",
-        "description": "Generate a random bearer token, store it as a managed credential for this agent, and write it to a new private file in this agent's workspace. Returns the account ID and path. Keep the token out of chat.",
-        "inputSchema": {
-            "type": "object",
-            "additionalProperties": false,
-            "required": ["service", "path"],
-            "properties": {
-                "service": {"type": "string", "description": "Name of the bearer credential service"},
-                "path": {"type": "string", "description": "New file under /workspace, relative or absolute. Parent directory must exist."}
-            }
-        }
-    })
-}
-
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Input {

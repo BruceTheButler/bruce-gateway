@@ -71,13 +71,11 @@ pub fn encode(value: Value, _: &[String]) -> Result<String, &'static str> {
     Ok(value.to_string())
 }
 
-pub fn for_agent(db: &Connection, agent: &str) -> rusqlite::Result<Services> {
+pub fn for_agent(db: &Connection, _agent: &str) -> rusqlite::Result<Services> {
     let raw: Option<String> = db
-        .query_row(
-            "SELECT value FROM agent_settings WHERE agent_id=?1 AND key=?2",
-            [agent, KEY],
-            |row| row.get(0),
-        )
+        .query_row("SELECT value FROM settings WHERE key=?1", [KEY], |row| {
+            row.get(0)
+        })
         .optional()?;
     raw.map(|raw| {
         serde_json::from_str(&raw).map_err(|error| {
@@ -117,11 +115,11 @@ pub fn get(db: &Connection, agent: &str, name: &str) -> Option<Service> {
 }
 
 #[cfg(test)]
-pub fn seed(db: &Connection, agent: &str, services: Value) {
+pub fn seed(db: &Connection, _agent: &str, services: Value) {
     db.execute(
-        "INSERT INTO agent_settings VALUES (?1,?2,?3)
-         ON CONFLICT(agent_id,key) DO UPDATE SET value=excluded.value",
-        rusqlite::params![agent, KEY, services.to_string()],
+        "INSERT INTO settings VALUES (?1,?2)
+         ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        rusqlite::params![KEY, services.to_string()],
     )
     .unwrap();
 }
@@ -162,7 +160,7 @@ mod runtime_tests {
         let db = Connection::open(database).unwrap();
         crate::init(&db).unwrap();
         db.execute_batch(
-            "INSERT INTO agent_settings VALUES ('primary', 'credential_services', 'fixture-private-payload');",
+            "INSERT INTO settings VALUES ('credential_services', 'fixture-private-payload');",
         )
         .unwrap();
 

@@ -476,11 +476,14 @@ Other signed-in users can see their own link status.
 ### Integration credentials
 
 Use Settings to assign integration accounts to agents. Connector credentials
-come from the agent's configured service and account grants for every turn.
-Agents may create new credentials with `create_workspace_token`. It generates a
+come from the deployment-wide named service registry and the calling agent's
+account grants. The `credential_admin_agents` setting controls tool access by
+agent ID across all turn sources. Account updates and deletions require approval.
+Agents granted `integration_credentials` in the deployment-wide `credential_admin_agents` setting may use its `create` action with `connector` and `path`. The grant defaults to an empty list.
+Creation generates a
 256-bit bearer token, saves it as a managed account granted to the calling agent,
 and writes the same token to a new private file beneath that agent's
-`/workspace`. Pass the service name and the file path. The parent directory
+`/workspace`. Pass the service name as `connector` and the file path as `path`. The parent directory
 must exist. The tool returns the account ID and path. To use the account through
 an integration, configure its named bearer service and select the account ID.
 The primary `/metrics` listener reports creation attempts in

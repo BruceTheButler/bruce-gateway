@@ -68,6 +68,43 @@ const CREDENTIAL_SERVICES: Setting = Setting {
     encode: crate::credential_services::encode,
 };
 
+const CREDENTIAL_ADMIN_AGENTS: Setting = Setting {
+    key: "credential_admin_agents",
+    label: "credential administration agents",
+    description: "Agent IDs allowed to use integration_credentials. An empty list disables the tool for all agents.",
+    value_schema: |_| json!({"type":"array","uniqueItems":true,"items":{"type":"string"}}),
+    default_raw: "[]",
+    decode: |raw| serde_json::from_str(&raw),
+    encode: |value, _| {
+        let ids: std::collections::BTreeSet<String> =
+            serde_json::from_value(value).map_err(|_| "provide a list of configured agent IDs")?;
+        let configured =
+            crate::agents::configured_ids().map_err(|_| "could not read configured agents")?;
+        if ids.iter().any(|id| !configured.contains(id)) {
+            return Err("provide only configured agent IDs");
+        }
+        Ok(json!(ids).to_string())
+    },
+};
+
+pub fn credential_admin_enabled(db: &Connection, agent: &str) -> rusqlite::Result<bool> {
+    let Some(raw) = crate::diagnostics::check(
+        "credentials",
+        "read_admin_grant",
+        read_setting(db, CREDENTIAL_ADMIN_AGENTS.key),
+    )?
+    else {
+        return Ok(false);
+    };
+    Ok(match serde_json::from_str::<Vec<String>>(&raw) {
+        Ok(ids) => ids.iter().any(|id| id == agent),
+        Err(_) => {
+            crate::diagnostics::event("credentials", "read_admin_grant", "invalid_grant_settings");
+            false
+        }
+    })
+}
+
 const SLACK_ALLOWED_USERS: Setting = Setting {
     key: "slack_allowed_users",
     label: "Slack allowed users",
@@ -229,6 +266,7 @@ const SETTINGS: &[Setting] = &[
     ADDITIONAL_INSTRUCTIONS,
     MCP_SERVERS,
     CREDENTIAL_SERVICES,
+    CREDENTIAL_ADMIN_AGENTS,
     HTTP_CONNECTIONS,
     GIT_REPOSITORIES,
     SLACK_ALLOWED_USERS,
@@ -280,7 +318,13 @@ pub fn mcp_options(db: &Connection) -> Result<Value, &'static str> {
 // Global settings are administered by the primary gateway. The model has a
 // global default, with an optional override owned by a secondary agent.
 fn global_setting(key: &str) -> bool {
-    matches!(key, "web_settings" | "additional_instructions")
+    matches!(
+        key,
+        "web_settings"
+            | "additional_instructions"
+            | crate::credential_services::KEY
+            | "credential_admin_agents"
+    )
 }
 
 pub fn read_setting(db: &Connection, key: &str) -> rusqlite::Result<Option<String>> {

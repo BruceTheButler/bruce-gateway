@@ -16,7 +16,58 @@ pub(super) const ALL: &[super::Migration] = &[
     version_012,
     version_013,
     version_014,
+    version_015,
 ];
+
+fn version_015(db: &Connection) -> rusqlite::Result<()> {
+    use crate::credential_services::Service;
+    use rusqlite::OptionalExtension;
+    use std::collections::BTreeMap;
+
+    let key = crate::credential_services::KEY;
+    let mut services = BTreeMap::new();
+    let global: Option<String> = db
+        .query_row("SELECT value FROM settings WHERE key=?1", [key], |row| {
+            row.get(0)
+        })
+        .optional()?;
+    let mut query = db.prepare("SELECT value FROM agent_settings WHERE key=?1")?;
+    let local = query.query_map([key], |row| row.get::<_, String>(0))?;
+    for raw in global.into_iter().map(Ok).chain(local) {
+        let raw = raw?;
+        let entries: BTreeMap<String, Service> = serde_json::from_str(&raw).map_err(|error| {
+            crate::diagnostics::event("credentials", "migration", "invalid_service_settings");
+            rusqlite::Error::ToSqlConversionFailure(Box::new(error))
+        })?;
+        for (name, service) in entries {
+            if services
+                .get(&name)
+                .is_some_and(|existing| existing != &service)
+            {
+                crate::diagnostics::event(
+                    "credentials",
+                    "migration",
+                    "conflicting_service_definitions",
+                );
+                return Err(rusqlite::Error::InvalidQuery);
+            }
+            services.insert(name, service);
+        }
+    }
+    if !services.is_empty() {
+        db.execute(
+            "INSERT INTO settings(key,value) VALUES (?1,?2)
+             ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            rusqlite::params![
+                key,
+                serde_json::to_string(&services)
+                    .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?
+            ],
+        )?;
+    }
+    db.execute("DELETE FROM agent_settings WHERE key=?1", [key])?;
+    Ok(())
+}
 
 fn version_014(db: &Connection) -> rusqlite::Result<()> {
     // Keep pre-upgrade approval cards from applying under the new route semantics.

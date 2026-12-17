@@ -3,11 +3,11 @@ use super::*;
 pub fn spec() -> Value {
     json!({
         "type":"function","name":"integration_credentials",
-        "description":"List managed credentials, edit labels and agent access, or delete credentials. Account administration requires an authenticated, linked Settings administrator. Changes require Slack approval. Never pass secrets. Agents may create new credentials with create_workspace_token. For manual secret entry use connect_integration.",
+        "description":"List managed credentials, edit labels and agent access, or delete credentials. Create a managed bearer credential and write it to a new private workspace file, or list, update or delete managed credentials. Updates and deletions require Slack approval. Never pass secrets. For manual secret entry use connect_integration.",
         "inputSchema":{"type":"object","additionalProperties":false,"required":["action"],"properties":{
-            "action":{"type":"string","enum":["list","update","delete"]},
+            "action":{"type":"string","enum":["create","list","update","delete"]},
             "connector":{"type":"string"},
-            "agent":{"type":"string","description":"Agent whose configuration supplies the credential service"},
+            "path":{"type":"string","description":"For create, a new private file under /workspace"},
             "account":{"type":"string","description":"Stable account ID from list"},
             "label":{"type":"string"},
             "all_agents":{"type":"boolean"},
@@ -21,52 +21,46 @@ pub fn spec() -> Value {
 struct Input {
     action: String,
     connector: Option<String>,
-    agent: Option<String>,
+    path: Option<String>,
     account: Option<String>,
     label: Option<String>,
     all_agents: Option<bool>,
     agents: Option<Vec<String>>,
 }
 
-fn admin(db: &Connection, sender: &str) -> ResultWeb<()> {
-    let config = stored_config(db).ok_or(CONNECTION_UNAVAILABLE)?;
-    let issuer = format!("https://{}", config.team_hostname);
-    let team = std::env::var("SLACK_TEAM_ID").map_err(|_| CONNECTION_UNAVAILABLE)?;
-    let mut query = db.prepare(
-        "SELECT google_email FROM settings_people WHERE issuer=?1 AND slack_id=?2 AND slack_team=?3 AND google_subject IS NOT NULL",
-    ).map_err(|_| DATABASE)?;
-    let emails = query
-        .query_map([issuer.as_str(), sender, team.as_str()], |row| {
-            row.get::<_, String>(0)
-        })
-        .map_err(|_| DATABASE)?
-        .collect::<rusqlite::Result<Vec<_>>>()
-        .map_err(|_| DATABASE)?;
-    if emails.iter().any(|email| config.admins.contains(email)) {
-        Ok(())
-    } else {
-        Err((StatusCode::FORBIDDEN, "account_admin_required"))
-    }
-}
-
-pub async fn call(
-    db: &crate::Db,
-    sender: Option<&str>,
-    origin: (&str, &str),
-    args: &Value,
-) -> Value {
+pub async fn call(db: &crate::Db, turn: i64, origin: (&str, &str), args: &Value) -> Value {
     let result = async {
         let invalid = (StatusCode::BAD_REQUEST, "invalid_account");
         let input: Input = serde_json::from_value(args.clone()).map_err(|_| invalid)?;
-        let sender = sender.ok_or((StatusCode::FORBIDDEN, "account_admin_required"))?;
-        let agent = input.agent.unwrap_or_else(crate::agents::id);
-        let agents = crate::agents::configured_ids().map_err(|_| CONNECTION_UNAVAILABLE)?;
-        if !agents.contains(&agent) {
-            return Err(CONNECTION_UNAVAILABLE);
+        let agent = crate::agents::id();
+        if !crate::model::credential_admin_enabled(&db.lock().expect("db lock"), &agent)
+            .map_err(|_| DATABASE)?
+        {
+            return Err((StatusCode::FORBIDDEN, "credential_tool_disabled"));
         }
+        if input.action == "create" {
+            let service = input.connector.ok_or(invalid)?;
+            let path = input.path.ok_or(invalid)?;
+            if input.account.is_some()
+                || input.label.is_some()
+                || input.all_agents.is_some()
+                || input.agents.is_some()
+            {
+                return Err(invalid);
+            }
+            return Ok(crate::workspace_token::call(
+                db,
+                &json!({"service":service,"path":path}),
+                turn,
+            )
+            .await);
+        }
+        if input.path.is_some() {
+            return Err(invalid);
+        }
+        let agents = crate::agents::configured_ids().map_err(|_| CONNECTION_UNAVAILABLE)?;
         let (connector, endpoint, current, next) = {
             let db = db.lock().expect("db lock");
-            admin(&db, sender)?;
             if input.action == "list" {
                 let mut connections = Vec::new();
                 for (name, _) in crate::credential_services::runtime_services(&db, &agent)
@@ -127,7 +121,9 @@ pub async fn call(
             return Ok(json!({"error":message}));
         }
         let mut db = db.lock().expect("db lock");
-        admin(&db, sender)?;
+        if !crate::model::credential_admin_enabled(&db, &agent).map_err(|_| DATABASE)? {
+            return Err((StatusCode::FORBIDDEN, "credential_tool_disabled"));
+        }
         let (target, _) = connection(&db, &connector, &agent)?;
         if target != endpoint
             || !crate::auth::account_access(&db, &connector, &endpoint)
@@ -151,4 +147,43 @@ pub async fn call(
         crate::diagnostics::event("settings", "manage_credential_from_chat", reason);
         json!({"error":reason})
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn configured_agent_can_list_from_slack_and_voice() {
+        let conn = Connection::open_in_memory().unwrap();
+        crate::init(&conn).unwrap();
+        let db = crate::Db::new(std::sync::Mutex::new(conn));
+        let agent = crate::agents::id();
+        let args = json!({"action":"list"});
+        let origins = [("C1", "1.0"), (crate::voice::ORIGIN, "caller")];
+
+        for origin in origins {
+            assert_eq!(
+                call(&db, 1, origin, &args).await["error"],
+                "credential_tool_disabled"
+            );
+        }
+
+        crate::model::write_setting(&db.lock().unwrap(), "credential_admin_agents", "{}").unwrap();
+        assert_eq!(
+            call(&db, 1, origins[0], &args).await["error"],
+            "credential_tool_disabled"
+        );
+
+        let setting = json!([agent]).to_string();
+        crate::model::write_setting(&db.lock().unwrap(), "credential_admin_agents", &setting)
+            .unwrap();
+        assert!(
+            !crate::model::credential_admin_enabled(&db.lock().unwrap(), "other-agent").unwrap()
+        );
+
+        for origin in origins {
+            assert_eq!(call(&db, 1, origin, &args).await["agent"], agent);
+        }
+    }
 }
