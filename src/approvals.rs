@@ -190,16 +190,14 @@ fn collection_changes(key: &str, previous: &str, proposed: &str, compact: bool) 
                 if let Some(auth) = value.get_mut("auth") {
                     *auth = json!("[redacted]");
                 }
-            } else if matches!(field.as_str(), "url" | "remote") {
-                if let Some(url) = value.as_str().and_then(|url| reqwest::Url::parse(url).ok()) {
-                    if !url.username().is_empty()
-                        || url.password().is_some()
-                        || url.query().is_some()
-                        || url.fragment().is_some()
-                    {
-                        *value = json!("[redacted URL]");
-                    }
-                }
+            } else if matches!(field.as_str(), "url" | "remote")
+                && let Some(url) = value.as_str().and_then(|url| reqwest::Url::parse(url).ok())
+                && (!url.username().is_empty()
+                    || url.password().is_some()
+                    || url.query().is_some()
+                    || url.fragment().is_some())
+            {
+                *value = json!("[redacted URL]");
             }
         }
         crate::model::render_approval_value(&safe, compact)
