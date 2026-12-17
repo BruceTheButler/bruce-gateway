@@ -95,10 +95,7 @@ pub fn queue_config(
             text = render(true);
         }
         if !approval_text_fits(&text) {
-            crate::diagnostics::event("approval", "request", "configuration_details_too_large");
-            return Ok(
-                json!({"error":"Configuration details exceed the Slack approval card limit."}),
-            );
+            text = truncate_approval_text(&text);
         }
         text
     };
@@ -156,52 +153,13 @@ fn collection_changes(key: &str, previous: &str, proposed: &str, compact: bool) 
     if !crate::model::entry_map(key) {
         return None;
     }
-    // Avoid falling back to the unredacted generic renderer for entry data.
     let old = serde_json::from_str::<Map<String, Value>>(previous);
     let new = serde_json::from_str::<Map<String, Value>>(proposed);
     let (Ok(old), Ok(new)) = (old, new) else {
         crate::diagnostics::event("approval", "render_collection_changes", "invalid_entry_map");
         return Some("Stored or proposed entry data is invalid.".into());
     };
-    let render = |value: &Value| {
-        if !value.is_object() {
-            return "Invalid entry".to_owned();
-        }
-        let mut safe = value.clone();
-        for (field, value) in safe.as_object_mut().expect("entry object") {
-            // These fields can contain literals, file references or protocol payloads.
-            if matches!(
-                field.as_str(),
-                "args" | "env" | "secret_files" | "authentication" | "account"
-            ) {
-                *value = json!("[redacted]");
-            } else if field == "oauth" {
-                if let Some(params) = value.get_mut("authorization_params") {
-                    *params = json!("[redacted]");
-                }
-                if let Some(secret) = value.get_mut("client_secret") {
-                    *secret = json!("[redacted]");
-                }
-            } else if field == "session_check" {
-                if let Some(equals) = value.get_mut("equals") {
-                    *equals = json!("[redacted]");
-                }
-            } else if field == "websocket" {
-                if let Some(auth) = value.get_mut("auth") {
-                    *auth = json!("[redacted]");
-                }
-            } else if matches!(field.as_str(), "url" | "remote")
-                && let Some(url) = value.as_str().and_then(|url| reqwest::Url::parse(url).ok())
-                && (!url.username().is_empty()
-                    || url.password().is_some()
-                    || url.query().is_some()
-                    || url.fragment().is_some())
-            {
-                *value = json!("[redacted URL]");
-            }
-        }
-        crate::model::render_approval_value(&safe, compact)
-    };
+    let render = |value: &Value| crate::model::render_approval_value(value, compact);
     let mut text = String::new();
     for id in old.keys().chain(new.keys()).collect::<BTreeSet<_>>() {
         let name = json!(id);
@@ -246,6 +204,29 @@ const SLACK_TEXT_LIMIT: usize = 40_000;
 
 fn approval_text_fits(text: &str) -> bool {
     text.encode_utf16().take(SLACK_TEXT_LIMIT + 1).count() <= SLACK_TEXT_LIMIT
+}
+
+fn truncate_approval_text(text: &str) -> String {
+    const GAP: &str = "\n\n… Slack message truncated …\n\n";
+    let budget = SLACK_TEXT_LIMIT - GAP.encode_utf16().count();
+    let mut units = 0;
+    let head = text
+        .char_indices()
+        .find_map(|(index, ch)| {
+            units += ch.len_utf16();
+            (units > budget / 2).then_some(index)
+        })
+        .expect("oversized text has a prefix boundary");
+    units = 0;
+    let tail = text
+        .char_indices()
+        .rev()
+        .find_map(|(index, ch)| {
+            units += ch.len_utf16();
+            (units > budget - budget / 2).then_some(index + ch.len_utf8())
+        })
+        .expect("oversized text has a suffix boundary");
+    format!("{}{GAP}{}", &text[..head], &text[tail..])
 }
 
 fn text_sections(text: &str) -> Vec<Value> {
@@ -745,8 +726,7 @@ mod tests {
             [], |row| Ok((row.get(0)?, row.get(1)?))
         ).unwrap();
         assert!(text.contains("Add \"reports\""));
-        assert!(text.contains("\"args\": \"[redacted]\""));
-        assert!(!text.contains("--format"));
+        assert!(text.contains("\"args\":\n  1. \"--format\"\n  2. \"table\""));
         assert!(text.contains("\"enabled\": false"));
         assert!(text.contains("\"tool_policies\":\n  \"write\": \"require_approval\""));
         assert_eq!(raw, proposed);
@@ -783,14 +763,18 @@ mod tests {
                 Ok((row.get(0)?, row.get(1)?))
             })
             .unwrap();
-        assert!(text.contains("\"equals\": \"[redacted]\""));
-        assert!(!text.contains("Proposed value"));
+        assert!(
+            text.ends_with(
+                &serde_json::from_str::<Value>(&proposed).unwrap()["reports"].to_string()
+            )
+        );
+        assert!(!text.contains("\n\nProposed value\n"));
         let card = blocks(&db, id, &text).unwrap().unwrap();
         assert!(card.as_array().unwrap().len() <= 50);
         assert!(text.encode_utf16().count() <= SLACK_TEXT_LIMIT);
 
         let oversized = "x".repeat(SLACK_TEXT_LIMIT + 1);
-        let rejected = propose_config(
+        let queued = propose_config(
             &mut db,
             ("D1", "1.0"),
             "additional_instructions",
@@ -799,11 +783,15 @@ mod tests {
             &oversized,
         )
         .unwrap();
-        assert!(rejected["error"].is_string());
-        let count: i64 = db
-            .query_row("SELECT count(*) FROM outbox", [], |row| row.get(0))
-            .unwrap();
-        assert_eq!(count, 1);
+        let (text, raw): (String, String) = db.query_row(
+            "SELECT o.text,a.proposed FROM config_approvals a JOIN outbox o ON a.outbox_id=o.id WHERE a.id=?",
+            [queued["approval_id"].as_i64().unwrap()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        ).unwrap();
+        assert_eq!(text.encode_utf16().count(), SLACK_TEXT_LIMIT);
+        assert!(text.contains("Slack message truncated"));
+        assert!(text.ends_with('"'));
+        assert_eq!(raw, oversized);
     }
 
     #[test]

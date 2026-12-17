@@ -59,8 +59,8 @@ minimum bootstrap inputs in `.env`.
 Expose targeted edits for settings with stable entry IDs or independently
 editable membership lists. Use the shared configuration operations and
 approval renderer. Validate proposals with the setting codec, preserve
-unrelated values and show only affected entries or members. Redact sensitive
-values before rendering and keep the stale-approval check. Document supported
+unrelated values and show the exact values for affected entries or members.
+Keep secrets in managed credentials and retain the stale-approval check. Document supported
 operations in the setting metadata.
 
 ## Prometheus metrics

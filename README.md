@@ -129,7 +129,7 @@ Use `add_member` and `remove_member` with one string value for
 `slack_allowed_users` and `slack_denied_methods`.
 
 The Slack card names each affected entry and shows the new entry or the
-before and after values of changed fields, with sensitive fields redacted.
+before and after values of changed fields. Keep secrets in managed credentials.
 Approve the request to apply it. If the setting changed while the request was
 pending, submit a fresh proposal. Each agent keeps its approved settings in
 SQLite.

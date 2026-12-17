@@ -1017,14 +1017,14 @@ mod tests {
                 json!({"unrelated":{"kind":"bearer"}}),
                 json!({"action":"add_entry","entry_id":"reports","value":{"kind":"oauth","oauth":{
                     "authorization_url":"https://example.com/auth","token_url":"https://example.com/token",
-                    "client_id":"reports","scopes":[],"authorization_params":{"hint":"private-fixture"}
+                    "client_id":"reports","scopes":[],"authorization_params":{"hint":"selector-fixture"}
                 }}}),
                 json!({"unrelated":{"kind":"bearer"},"reports":{"kind":"oauth","oauth":{
                     "authorization_url":"https://example.com/auth","token_url":"https://example.com/token",
-                    "client_id":"reports","scopes":[],"authorization_params":{"hint":"private-fixture"}
+                    "client_id":"reports","scopes":[],"authorization_params":{"hint":"selector-fixture"}
                 }}}),
-                "Add",
-                "private-fixture",
+                "selector-fixture",
+                "Current fields",
             ),
             (
                 "slack_allowed_users",
