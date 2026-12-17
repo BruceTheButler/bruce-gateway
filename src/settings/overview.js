@@ -76,27 +76,31 @@ function activity(states) {
   const colors = ['#17616b', '#aa542e', '#546da1', '#7b5784', '#937628', '#586d54', '#72675f'];
   const chart = element('div', undefined, 'gateway-chart');
   const canvas = element('canvas');
-  canvas.width = canvas.height = 112;
+  canvas.width = canvas.height = 480;
   canvas.setAttribute('aria-hidden', 'true');
   const context = canvas.getContext('2d');
+  const figure = element('div', undefined, 'chart-figure');
+  const caption = element('div', undefined, 'chart-total');
+  caption.append(element('strong', number.format(total)), element('span', total === 1 ? 'request' : 'requests'));
+  figure.append(canvas, caption);
   const legend = element('ul', undefined, 'chart-legend');
   let angle = -Math.PI / 2;
   for (const [index, [state, count]] of entries.entries()) {
     const end = angle + 2 * Math.PI * count / total;
     if (context) {
       context.beginPath();
-      context.moveTo(56, 56);
-      context.arc(56, 56, 54, angle, end);
+      context.moveTo(240, 240);
+      context.arc(240, 240, 232, angle, end);
       context.fillStyle = colors[index % colors.length];
       context.fill();
     }
     angle = end;
     const row = element('li');
     row.append(element('span', undefined, 'chart-swatch swatch-' + index % colors.length),
-      element('span', label(state)), element('strong', number.format(count)));
+      element('span', label(state) + ' ' + number.format(count)));
     legend.append(row);
   }
-  chart.append(canvas, legend);
+  chart.append(figure, legend);
   return chart;
 }
 
