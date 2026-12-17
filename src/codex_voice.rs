@@ -82,11 +82,15 @@ fn log_provider_error(stage: &str, frame: &Value) {
 }
 
 async fn negotiate(server: &mut Server, thread: &str, offer: &str) -> Result<String> {
+    // WebRTC defaults to V1 in Codex. V3 selects the protocol the provider requires.
     let id = server
         .send_request(
             "thread/realtime/start",
             json!({
-                "threadId":thread,"outputModality":"audio","transport":{"type":"webrtc","sdp":offer}
+                "threadId": thread,
+                "outputModality": "audio",
+                "version": "v3",
+                "transport": {"type": "webrtc", "sdp": offer}
             }),
         )
         .await
@@ -420,7 +424,7 @@ import json, sys
 request = json.loads(sys.stdin.readline())
 assert request["method"] == "thread/realtime/start"
 assert request["params"] == {
-    "threadId": "voice-thread", "outputModality": "audio",
+    "threadId": "voice-thread", "outputModality": "audio", "version": "v3",
     "transport": {"type": "webrtc", "sdp": "v=0 offer"},
 }
 for thread, answer in [("other-thread", "v=0 foreign"), ("voice-thread", "v=0 answer")]:

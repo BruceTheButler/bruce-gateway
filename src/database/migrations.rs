@@ -75,11 +75,12 @@ fn version_014(db: &Connection) -> rusqlite::Result<()> {
         "UPDATE config_approvals SET status='stale'
           WHERE setting_key='http_connections' AND status='pending'",
     )?;
+    // Reapply the JSON subtype because SQLite may strip it at the subquery boundary.
     const REWRITE: &str = "
         SELECT json_group_object(connection.key, json(
             CASE WHEN json_type(connection.value, '$.routes') = 'array'
                 THEN json_set(connection.value, '$.routes',
-                    (SELECT json_group_array(
+                    json((SELECT json_group_array(
                         json(CASE WHEN substr(json_extract(route.value, '$.path'), -3) = '/**'
                             THEN json_set(route.value, '$.path',
                                 substr(json_extract(route.value, '$.path'), 1,
@@ -87,7 +88,7 @@ fn version_014(db: &Connection) -> rusqlite::Result<()> {
                             ELSE json(route.value)
                         END) ORDER BY route.key)
                      FROM json_each(connection.value, '$.routes') AS route
-                    WHERE substr(json_extract(route.value, '$.path'), -2) IS NOT '/*'))
+                    WHERE substr(json_extract(route.value, '$.path'), -2) IS NOT '/*')))
                 ELSE json(connection.value)
             END))
           FROM json_each({value}) AS connection

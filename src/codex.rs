@@ -556,7 +556,7 @@ async fn open_thread(
     instructions.push_str("\n\n");
     instructions.push_str(include_str!("imagegen/SKILL.md"));
     instructions.push_str(&crate::skills::instructions().await);
-    let tool_catalog = format!("{:x}", Sha256::digest(tools.to_string()));
+    let tool_catalog = hex::encode(Sha256::digest(tools.to_string()));
     let saved_id: Option<String> = crate::diagnostics::check(
         "codex", "thread_mapping_read",
         db.lock().expect("db lock").query_row(

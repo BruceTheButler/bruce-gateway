@@ -66,7 +66,7 @@ pub(super) async fn copy_generated_image(
         .as_str()
         .filter(|id| !id.is_empty())
         .ok_or("missing image item ID")?;
-    let digest = format!("{:x}", Sha256::digest(id));
+    let digest = hex::encode(Sha256::digest(id));
     let name = format!("{name_prefix}{}.{extension}", &digest[..16]);
     crate::executor::save_generated_image(file, &name).await?;
     Ok(format!("/workspace/{name}"))
