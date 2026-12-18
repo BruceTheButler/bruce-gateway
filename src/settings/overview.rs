@@ -103,7 +103,12 @@ async fn resolve_names(web: &Web, data: &mut Value) {
         let (workspace, names) = match web.directory_names(&agent_id).await {
             Ok(directory) => directory,
             Err((_, reason)) => {
-                crate::diagnostics::event("settings", "overview_directory", reason);
+                crate::diagnostics::detail(
+                    "settings",
+                    "overview_directory",
+                    reason,
+                    format_args!("agent={agent_id}"),
+                );
                 continue;
             }
         };

@@ -335,6 +335,7 @@ impl Web {
         let (workspace, members) = self.directory(agent).await?;
         let names = members
             .into_iter()
+            .filter(|member| !member.real_name.is_empty() || !member.name.is_empty())
             .map(|member| (member.id, member.display_name))
             .collect();
         Ok((workspace, names))
@@ -347,10 +348,11 @@ impl Web {
             Some(binding) => (
                 binding.workspace,
                 SlackApi::new(
-                    crate::slack_endpoint().map_err(|_| DIRECTORY)?,
+                    crate::slack_endpoint()
+                        .map_err(|_| (DIRECTORY.0, "slack_endpoint_unavailable"))?,
                     binding.tokens.bot_token,
                 )
-                .map_err(|_| DIRECTORY)?,
+                .map_err(|_| (DIRECTORY.0, "slack_client_init_failed"))?,
             ),
             None if agent == crate::agents::id() && !self.app.workspace.is_empty() => {
                 (self.app.workspace.clone(), self.slack.clone())
