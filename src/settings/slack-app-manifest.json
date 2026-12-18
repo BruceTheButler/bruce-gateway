@@ -32,7 +32,14 @@
         "files:read",
         "files:write",
         "pins:read",
-        "pins:write"
+        "pins:write",
+        "search:read.public",
+        "search:read.files",
+        "search:read.users",
+        "mpim:read",
+        "mpim:history",
+        "users.profile:read",
+        "bookmarks:read"
       ]
     }
   },
