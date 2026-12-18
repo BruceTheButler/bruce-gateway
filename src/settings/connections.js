@@ -82,10 +82,17 @@ function showSlackSetup(agents, container) {
   card.innerHTML = `
     <label>Agent <select class="slack-agent"></select></label>
     <button type="button" class="slack-manifest">Copy manifest</button>
-    <form class="slack-connect">
+    <div class="account-actions slack-credential-actions" hidden>
+      <button type="button" class="secondary slack-change-bot">Change bot token</button>
+      <button type="button" class="secondary slack-change-both">Change both tokens</button>
+    </div>
+    <form class="slack-connect" hidden>
       <label>Slack app token <input name="app_token" type="password" required autocomplete="off"></label>
       <label>Slack bot token <input name="bot_token" type="password" required autocomplete="off"></label>
-      <button>Connect</button>
+      <div class="account-actions">
+        <button type="submit">Connect</button>
+        <button type="button" class="secondary slack-cancel" hidden>Cancel</button>
+      </div>
     </form>
     <button type="button" class="slack-disconnect" hidden>Disconnect Slack</button>
     <p class="slack-status" role="status"></p>
@@ -102,7 +109,12 @@ function showSlackSetup(agents, container) {
   const agent = card.querySelector('.slack-agent');
   const connect = card.querySelector('.slack-connect');
   const appToken = connect.elements.namedItem('app_token');
-  const connectButton = connect.querySelector('button');
+  const connectButton = connect.querySelector('[type="submit"]');
+  const credentialActions = card.querySelector('.slack-credential-actions');
+  const changeBot = card.querySelector('.slack-change-bot');
+  const changeBoth = card.querySelector('.slack-change-both');
+  const cancel = card.querySelector('.slack-cancel');
+  let editButton;
   const disconnect = card.querySelector('.slack-disconnect');
   const status = card.querySelector('.slack-status');
   const memberForm = card.querySelector('.slack-members');
@@ -164,12 +176,33 @@ function showSlackSetup(agents, container) {
     }
   }
 
+  function editCredentials(button) {
+    editButton = button;
+    connect.reset();
+    const botOnly = button === changeBot;
+    appToken.closest('label').hidden = botOnly;
+    appToken.disabled = botOnly;
+    cancel.hidden = !button;
+    connectButton.textContent = button ? 'Save credential' : 'Connect';
+    credentialActions.hidden = true;
+    connect.hidden = false;
+    (botOnly ? connect.elements.namedItem('bot_token') : appToken).focus();
+  }
+
+  changeBot.addEventListener('click', () => editCredentials(changeBot));
+  changeBoth.addEventListener('click', () => editCredentials(changeBoth));
+  cancel.addEventListener('click', () => {
+    connect.reset();
+    connect.hidden = true;
+    credentialActions.hidden = false;
+    editButton.focus();
+  });
+
   async function refresh() {
     const request = ++version;
     const endpoint = path();
-    connectButton.disabled = true;
-    appToken.required = true;
-    appToken.placeholder = '';
+    connect.hidden = true;
+    credentialActions.hidden = true;
     memberForm.hidden = true;
     disconnect.hidden = true;
     status.textContent = 'Checking Slack connection…';
@@ -177,10 +210,8 @@ function showSlackSetup(agents, container) {
     if (request !== version) return;
     status.textContent = state.configured ? 'Connected workspace ' + state.workspace : 'Slack is disconnected';
     disconnect.hidden = !state.configured;
-    appToken.required = !state.configured;
-    appToken.placeholder = state.configured ? 'Leave blank to keep saved token' : '';
-    connectButton.textContent = state.configured ? 'Update Slack connection' : 'Connect';
-    connectButton.disabled = false;
+    credentialActions.hidden = !state.configured;
+    if (!state.configured) editCredentials();
     if (state.configured) {
       const members = await slackRequest(endpoint + '/members');
       if (request !== version) return;
@@ -212,7 +243,6 @@ function showSlackSetup(agents, container) {
     event.preventDefault();
     const endpoint = path();
     const body = Object.fromEntries(new FormData(connect));
-    if (!body.app_token) delete body.app_token;
     try {
       status.textContent = 'Validating Slack tokens…';
       await slackRequest(endpoint, 'POST', body);
