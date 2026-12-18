@@ -83,6 +83,18 @@ li div span { color: var(--muted); }
 .settings-nav a[aria-current] { border-color: #e2b86c; font-weight: 700; }
 .settings-nav a:hover { text-decoration: underline; }
 .connection-list, .credential-fields { display: grid; gap: 1rem; }
+#slack-settings .card,
+#slack-settings form {
+  display: grid;
+  gap: 1rem;
+  justify-items: start;
+}
+#slack-settings form,
+#slack-settings label,
+#slack-settings ul { width: 100%; }
+#slack-settings :is(h2, p, ul) { margin: 0; }
+#slack-settings ul:empty { display: none; }
+#slack-settings p:empty { position: absolute; }
 .connection-list a { color: var(--accent); }
 .connection-list .hint { margin-bottom: 0; }
 .account-actions, #credential-status { display: flex; flex-wrap: wrap; align-items: center; gap: .75rem; }
