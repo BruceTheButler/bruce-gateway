@@ -623,9 +623,11 @@ async fn slack_connect(
             None => {
                 let db = web.app.db.lock().expect("db lock");
                 let saved = crate::slack_connection::load(&db, &agent).map_err(|_| {
+                    crate::metrics::agent_lifecycle("slack_connect", "failed");
                     crate::diagnostics::event("settings", "reuse_slack_app_token", "database_failed");
                     DATABASE
                 })?.ok_or_else(|| {
+                    crate::metrics::agent_lifecycle("slack_connect", "failed");
                     crate::diagnostics::event("settings", "reuse_slack_app_token", "slack_app_token_required");
                     (StatusCode::BAD_REQUEST, "slack_app_token_required")
                 })?;
@@ -643,10 +645,12 @@ async fn slack_connect(
         let mut db = web.app.db.lock().expect("db lock");
         if let Some(previous) = previous {
             let current = crate::slack_connection::load(&db, &agent).map_err(|_| {
+                crate::metrics::agent_lifecycle("slack_connect", "failed");
                 crate::diagnostics::event("settings", "check_slack_binding", "database_failed");
                 DATABASE
             })?;
             if current.as_ref() != Some(&previous) {
+                crate::metrics::agent_lifecycle("slack_connect", "failed");
                 crate::diagnostics::event("settings", "check_slack_binding", "slack_connection_changed");
                 return Err((StatusCode::CONFLICT, "slack_connection_changed"));
             }

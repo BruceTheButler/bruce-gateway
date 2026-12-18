@@ -243,13 +243,24 @@ function showSlackSetup(agents, container) {
   connect.addEventListener('submit', async event => {
     event.preventDefault();
     const endpoint = path();
+    if (connectButton.disabled) return;
     const body = Object.fromEntries(new FormData(connect));
+    connectButton.disabled = true;
+    cancel.disabled = true;
+    agent.disabled = true;
+    disconnect.disabled = true;
     try {
       status.textContent = 'Validating Slack tokens…';
       await slackRequest(endpoint, 'POST', body);
       connect.reset();
       await refresh();
     } catch (error) { report(error); }
+    finally {
+      connectButton.disabled = false;
+      cancel.disabled = false;
+      agent.disabled = false;
+      disconnect.disabled = false;
+    }
   });
   disconnect.addEventListener('click', async () => {
     try {
