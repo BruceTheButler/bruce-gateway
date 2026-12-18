@@ -28,12 +28,21 @@ jobs:
           profile=$(mktemp -d)
           trap 'docker rm -f browser-smoke >/dev/null 2>&1 || true; sudo rm -rf "$profile"' EXIT
           sudo chown 1000:1000 "$profile"
-          docker run -d --name browser-smoke --shm-size 512m \
-            --tmpfs /tmp:rw,mode=1777 --security-opt seccomp=browser-desktop/seccomp.json \
-            --mount "type=bind,source=$profile,target=/profile" bruce-chrome-desktop:ci
+          start_desktop() {
+            docker run -d --name browser-smoke --shm-size 512m \
+              --tmpfs /tmp:rw,mode=1777 --security-opt seccomp=browser-desktop/seccomp.json \
+              --mount "type=bind,source=$profile,target=/profile" bruce-chrome-desktop:ci
+          }
+          start_desktop
           python3 browser-desktop/smoke.py
           docker kill browser-smoke
+          sudo test -L "$profile/chrome/SingletonLock"
           docker start browser-smoke
+          python3 browser-desktop/smoke.py
+          docker kill browser-smoke
+          sudo test -L "$profile/chrome/SingletonLock"
+          docker rm browser-smoke
+          start_desktop
           python3 browser-desktop/smoke.py
       - name: Publish verified browser image
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'

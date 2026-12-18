@@ -5,6 +5,11 @@ profile=/profile/chrome
 password=/profile/.vnc-passwd
 umask 077
 mkdir -p "$profile"
+# Chrome may leave these behind when Docker kills or replaces the container.
+if ! rm -f -- "$profile/SingletonLock" "$profile/SingletonCookie" "$profile/SingletonSocket" 2>/dev/null; then
+    echo "browser-start: profile_lock_cleanup_failed" >&2
+    exit 78
+fi
 if ! test -f "$password"; then
     python3 -c '
 import secrets

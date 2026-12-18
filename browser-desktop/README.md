@@ -7,7 +7,10 @@ the gateway at `/run/bruce-browser-data`. This is a gateway mount. The browser
 container is created on demand by the gateway, with a bind to the agent's own
 subdirectory. The setting `browser_desktop` accepts
 `{"image":"bruce-browser:local"}` through the regular per-agent approval flow.
-The image must already be available to the host daemon.
+The image must already be available to the host daemon. The gateway stops the old desktop before
+replacing it. At startup the desktop clears stale Chrome singleton files
+before launching Chrome. The profile and saved browser data persist
+across container replacement.
 
 Ask the agent to open its desktop. From the laptop use
 `python3 connect.py SSH-HOST AGENT` with TigerVNC's `vncviewer` on the path.

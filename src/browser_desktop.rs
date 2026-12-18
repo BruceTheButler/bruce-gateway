@@ -210,7 +210,7 @@ pub async fn call(db: &crate::Db, args: &Value) -> Value {
     }
     let outcome = async {
         let name = ensure(&config).await.map_err(|_| "provision_failed")?;
-        timeout(Duration::from_secs(25), async {
+        let readiness = timeout(Duration::from_secs(25), async {
             loop {
                 if control(&name, &json!({"action":"tabs"}))
                     .await
@@ -221,8 +221,27 @@ pub async fn call(db: &crate::Db, args: &Value) -> Value {
                 tokio::time::sleep(Duration::from_millis(500)).await;
             }
         })
-        .await
-        .map_err(|_| "chrome_not_ready")?;
+        .await;
+        if readiness.is_err() {
+            let state = timeout(
+                Duration::from_secs(3),
+                run(&[
+                    "inspect",
+                    "--format",
+                    "{{.State.Status}} {{.State.ExitCode}}",
+                    &name,
+                ]),
+            )
+            .await;
+            return Err(match state {
+                Err(_) => "startup_inspect_timeout",
+                Ok(Err(_)) => "startup_inspect_transport_failed",
+                Ok(Ok(output)) if !output.status.success() => "startup_inspect_rejected",
+                // browser-start reserves 78 for a failed singleton cleanup.
+                Ok(Ok(output)) if output.stdout == b"exited 78\n" => "profile_lock_cleanup_failed",
+                Ok(Ok(_)) => "chrome_not_ready",
+            });
+        }
         if args["action"] == "open" {
             let port = checked(
                 run(&["port", &name, "5900/tcp"])
