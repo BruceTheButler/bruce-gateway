@@ -39,6 +39,7 @@ pub(super) const ALL: &[super::Migration] = &[
          CREATE TABLE configuration_access_metrics (outcome TEXT PRIMARY KEY, count INTEGER NOT NULL);"
     )
     },
+    version_024,
 ];
 
 fn version_021(db: &Connection) -> rusqlite::Result<()> {
@@ -468,5 +469,19 @@ fn legacy_auth(db: &Connection) -> rusqlite::Result<()> {
             token TEXT NOT NULL,
             PRIMARY KEY (provider, endpoint, issuer, subject, slack_team, slack_id)
         );",
+    )
+}
+
+fn version_024(db: &Connection) -> rusqlite::Result<()> {
+    db.execute_batch(
+        "CREATE TABLE agent_requests (
+        id INTEGER PRIMARY KEY REFERENCES updates(id) ON DELETE CASCADE,
+        source_agent TEXT NOT NULL,
+        source_turn INTEGER NOT NULL,
+        request_key TEXT NOT NULL,
+        message TEXT NOT NULL,
+        manifest TEXT NOT NULL,
+        UNIQUE(source_agent, source_turn, request_key)
+    ); CREATE TABLE agent_contact_metrics (outcome TEXT PRIMARY KEY, count INTEGER NOT NULL)",
     )
 }

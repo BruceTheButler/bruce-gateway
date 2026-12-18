@@ -467,6 +467,159 @@ pub async fn read_upload(path: &str) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+pub async fn copy_agent_attachment(
+    source: &str,
+    target: &str,
+    path: &str,
+    id: i64,
+    index: usize,
+) -> std::result::Result<(), &'static str> {
+    const READ: &str = r#"
+import os, shutil, stat, sys
+parts = sys.argv[1].split('/')
+if any(p in ('', '.', '..') for p in parts):
+    raise ValueError()
+directory = os.open('/workspace', os.O_DIRECTORY)
+for part in parts[:-1]:
+    next_dir = os.open(part, os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=directory)
+    os.close(directory)
+    directory = next_dir
+fd = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+if not stat.S_ISREG(os.fstat(fd).st_mode):
+    raise ValueError()
+with os.fdopen(fd, 'rb') as f:
+    shutil.copyfileobj(f, sys.stdout.buffer)
+"#;
+    const WRITE: &str = r#"
+import os, shutil, sys
+directory = os.open('/workspace', os.O_DIRECTORY)
+for part in ['tmp']:
+    try:
+        os.mkdir(part, 0o700, dir_fd=directory)
+    except FileExistsError:
+        pass
+    next_dir = os.open(part, os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=directory)
+    os.close(directory)
+    directory = next_dir
+if sys.argv[2] == '0':
+    os.mkdir(sys.argv[1], 0o700, dir_fd=directory)
+directory = os.open(sys.argv[1], os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=directory)
+fd = os.open(sys.argv[2], os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=directory)
+with os.fdopen(fd, 'wb') as f:
+    shutil.copyfileobj(sys.stdin.buffer, f)
+"#;
+    let source = crate::sandbox::provision(source)
+        .await
+        .map_err(|_| "source_sandbox_unavailable")?;
+    let target = crate::sandbox::provision(target)
+        .await
+        .map_err(|_| "recipient_sandbox_unavailable")?;
+    let mut reader = attachment_command(&source, false)
+        .args(["python3", "-c", READ, path])
+        .stdout(Stdio::piped())
+        .spawn()
+        .map_err(|_| "attachment_reader_spawn_failed")?;
+    let mut writer = attachment_command(&target, true)
+        .args([
+            "python3",
+            "-c",
+            WRITE,
+            &format!("agent-request-{id}"),
+            &index.to_string(),
+        ])
+        .stdin(Stdio::piped())
+        .spawn()
+        .map_err(|_| "attachment_writer_spawn_failed")?;
+    let mut input = reader
+        .stdout
+        .take()
+        .ok_or("attachment_source_pipe_missing")?;
+    let mut output = writer
+        .stdin
+        .take()
+        .ok_or("attachment_destination_pipe_missing")?;
+    tokio::time::timeout(Duration::from_secs(135), async {
+        let copied = tokio::io::copy(&mut input, &mut output).await;
+        drop(input);
+        drop(output);
+        let (read, write) = tokio::try_join!(reader.wait(), writer.wait())
+            .map_err(|_| "attachment_process_wait_failed")?;
+        for (stage, status) in [("attachment_read", read), ("attachment_write", write)] {
+            if !status.success() {
+                eprintln!("component=agent_contact operation={stage} turn={:?} request={id} exit_code={:?}",
+                    crate::diagnostics::TURN.try_with(|id| *id).ok(), status.code());
+            }
+        }
+        if !write.success() { return Err("attachment_write_failed"); }
+        if !read.success() { return Err("attachment_read_failed"); }
+        copied.map_err(|_| "attachment_stream_failed")?;
+        Ok(())
+    }).await.map_err(|_| "attachment_transfer_timed_out")?
+}
+
+async fn attachment_status(command: &mut Command, stage: &str, reason: &'static str) -> Result<()> {
+    let mut child = command.spawn().inspect_err(|error| log_io(stage, error))?;
+    let status = tokio::time::timeout(Duration::from_secs(135), child.wait())
+        .await
+        .inspect_err(|_| crate::diagnostics::event("agent_contact", stage, "timeout"))?
+        .inspect_err(|error| log_io(stage, error))?;
+    if !status.success() {
+        eprintln!(
+            "component=agent_contact operation={stage} reason={reason} turn={:?} exit_code={:?}",
+            crate::diagnostics::TURN.try_with(|id| *id).ok(),
+            status.code()
+        );
+        return Err(reason.into());
+    }
+    Ok(())
+}
+
+fn attachment_command(container: &str, interactive: bool) -> Command {
+    let mut cmd = Command::new("docker");
+    cmd.args(["--host", "unix:///var/run/docker.sock", "exec"]);
+    if interactive {
+        cmd.arg("--interactive");
+    }
+    cmd.args([
+        "--user",
+        "1000:1000",
+        container,
+        "/usr/bin/timeout",
+        "--kill-after=5s",
+        "120s",
+    ])
+    .env_remove("DOCKER_CONTEXT")
+    .stdin(Stdio::null())
+    .stdout(Stdio::null())
+    .stderr(Stdio::null())
+    .kill_on_drop(true);
+    cmd
+}
+
+pub async fn remove_agent_attachments(target: &str, id: i64) -> Result<()> {
+    const CLEAN: &str = r#"
+import os, shutil, sys
+root = os.open('/workspace', os.O_DIRECTORY)
+try:
+    tmp = os.open('tmp', os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=root)
+    shutil.rmtree(sys.argv[1], dir_fd=tmp)
+except FileNotFoundError:
+    pass
+"#;
+    let target = crate::sandbox::provision(target).await?;
+    attachment_status(
+        attachment_command(&target, false).args([
+            "python3",
+            "-c",
+            CLEAN,
+            &format!("agent-request-{id}"),
+        ]),
+        "attachment_cleanup",
+        "attachment_cleanup_failed",
+    )
+    .await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -273,7 +273,11 @@ fn apply(
             }
         }
         Action::Create { definition } => {
-            if origin.0 == crate::voice::ORIGIN && definition.delivery.channel().is_none() {
+            if matches!(
+                origin.0,
+                crate::voice::ORIGIN | crate::agent_contact::ORIGIN
+            ) && definition.delivery.channel().is_none()
+            {
                 crate::diagnostics::event("automation", "create", "voice_delivery_unavailable");
                 return Ok(json!({"error":"Choose a Slack destination for scheduled delivery."}));
             }
@@ -333,7 +337,11 @@ fn apply(
                 job.channel = origin.0.into();
                 job.thread = origin.1.into();
             }
-            if job.channel == crate::voice::ORIGIN && definition.delivery.channel().is_none() {
+            if matches!(
+                job.channel.as_str(),
+                crate::voice::ORIGIN | crate::agent_contact::ORIGIN
+            ) && definition.delivery.channel().is_none()
+            {
                 crate::diagnostics::event("automation", "update", "voice_delivery_unavailable");
                 return Ok(json!({"error":"Choose a Slack destination for scheduled delivery."}));
             }

@@ -140,6 +140,10 @@ fn reserved_repo_mount(mount: &Bind, root: Option<&str>) -> bool {
 }
 
 fn repo_bind() -> io::Result<Option<Bind>> {
+    repo_bind_for(&crate::agents::id())
+}
+
+fn repo_bind_for(agent: &str) -> io::Result<Option<Bind>> {
     let Some(root) = env::var_os("BRUCE_REPOS_ROOT") else {
         return Ok(None);
     };
@@ -153,7 +157,6 @@ fn repo_bind() -> io::Result<Option<Bind>> {
             "repository root must be an existing canonical gateway bind path",
         ));
     }
-    let agent = crate::agents::id();
     if agent.is_empty()
         || !agent
             .bytes()
@@ -198,7 +201,7 @@ pub fn encode_settings(value: Value, _: &[String]) -> Result<String, &'static st
     Ok(value.to_string())
 }
 
-fn sandbox_config() -> io::Result<SandboxConfig> {
+fn sandbox_config(agent: &str) -> io::Result<SandboxConfig> {
     // The runtime agent ID selects its sandbox settings in the shared database.
     let db = env::var_os("BRUCE_DB").ok_or_else(|| {
         invalid(
@@ -219,7 +222,10 @@ fn sandbox_config() -> io::Result<SandboxConfig> {
                 "could not open gateway database",
             )
         })?;
-    let raw = crate::model::sandbox_settings(&db).map_err(|_| {
+    let raw: String = db.query_row(
+        "SELECT COALESCE((SELECT value FROM agent_settings WHERE agent_id=?1 AND key='sandbox'),'{}')",
+        [agent], |row| row.get(0)
+    ).map_err(|_| {
         invalid(
             "settings",
             "db_read_failed",
@@ -352,7 +358,7 @@ async fn resolve_mounts(mounts: Vec<Bind>) -> io::Result<Vec<Bind>> {
 }
 
 pub async fn container() -> io::Result<String> {
-    provision().await
+    provision(&crate::agents::id()).await
 }
 
 pub(crate) fn deployment_image() -> String {
@@ -367,7 +373,7 @@ fn resolve_image(override_image: Option<String>) -> String {
 }
 
 pub fn repository_image() -> io::Result<String> {
-    Ok(resolve_image(sandbox_config()?.image))
+    Ok(resolve_image(sandbox_config(&crate::agents::id())?.image))
 }
 
 pub async fn repository_source() -> io::Result<String> {
@@ -382,11 +388,23 @@ pub async fn repository_source() -> io::Result<String> {
     Ok(mounts.remove(0).source)
 }
 
-async fn provision() -> io::Result<String> {
-    let agent = crate::agents::id();
-    let name = format!("bruce-managed-sandbox-{agent}");
+pub(crate) async fn provision(agent: &str) -> io::Result<String> {
     let _guard = PROVISION.lock().await;
-    let config = sandbox_config()?;
+    match provision_once(agent).await {
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => provision_once(agent).await,
+        result => result,
+    }
+}
+
+fn create_name_conflict(output: &std::process::Output) -> bool {
+    !output.status.success()
+        && String::from_utf8_lossy(&output.stderr).contains("container name")
+        && String::from_utf8_lossy(&output.stderr).contains("already in use")
+}
+
+async fn provision_once(agent: &str) -> io::Result<String> {
+    let name = format!("bruce-managed-sandbox-{agent}");
+    let config = sandbox_config(agent)?;
     let network = config.network.unwrap_or_else(|| "none".into());
     let image = resolve_image(config.image);
 
@@ -420,12 +438,12 @@ async fn provision() -> io::Result<String> {
 
     // SQLite sources are literal paths on the Docker daemon's host.
     let mut mounts = config.mounts;
-    mounts.extend(resolve_mounts(repo_bind()?.into_iter().collect()).await?);
+    mounts.extend(resolve_mounts(repo_bind_for(agent)?.into_iter().collect()).await?);
     let inspected = docker(&["container", "inspect", &name]).await?;
     if inspected.status.success() {
         let details: Value = serde_json::from_slice(&inspected.stdout)?;
         let sandbox = &details[0];
-        if sandbox["Config"]["Labels"][OWNER].as_str() != Some(agent.as_str()) {
+        if sandbox["Config"]["Labels"][OWNER].as_str() != Some(agent) {
             return Err(io::Error::other(
                 "sandbox name is already in use by an unmanaged container",
             ));
@@ -492,7 +510,15 @@ async fn provision() -> io::Result<String> {
         args.extend(["--mount", mount]);
     }
     args.push(image_id);
-    let created = checked(docker(&args).await?, "creation")?;
+    let output = docker(&args).await?;
+    if create_name_conflict(&output) {
+        crate::diagnostics::event("sandbox", "creation", "concurrent_container_creation");
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "sandbox was created concurrently",
+        ));
+    }
+    let created = checked(output, "creation")?;
     let id = String::from_utf8_lossy(&created).trim().to_owned();
     checked(docker(&["start", &id]).await?, "start")?;
     Ok(id)
@@ -518,6 +544,20 @@ fn matching_mounts(actual: &Value, expected: &[Bind]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn identifies_only_container_name_conflicts_for_provision_retry() {
+        use std::os::unix::process::ExitStatusExt;
+        let mut output = std::process::Output {
+            status: std::process::ExitStatus::from_raw(125 << 8),
+            stdout: Vec::new(),
+            stderr: b"Error response from daemon: Conflict. The container name is already in use"
+                .to_vec(),
+        };
+        assert!(create_name_conflict(&output));
+        output.stderr = b"network name is already in use".to_vec();
+        assert!(!create_name_conflict(&output));
+    }
 
     #[test]
     fn repository_root_and_target_cannot_be_remapped() {

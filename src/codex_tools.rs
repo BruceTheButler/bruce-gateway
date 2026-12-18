@@ -98,7 +98,14 @@ impl ToolDispatcher<'_> {
                     crate::settings::connect_integration(self.db, args["connector"].as_str())
                 }
                 "slack_api" => match self.slack.api {
-                    Some(api) => api.call(self.db, self.origin, args).await,
+                    Some(api) => {
+                        let origin = if self.origin.0 == crate::agent_contact::ORIGIN {
+                            ("", "")
+                        } else {
+                            self.origin
+                        };
+                        api.call(self.db, origin, args).await
+                    }
                     None => json!({"ok": false, "error": "Slack API is unavailable"}),
                 },
                 "authenticated_http" => {
@@ -109,6 +116,9 @@ impl ToolDispatcher<'_> {
                         args,
                     )
                     .await
+                }
+                "agent_contact" => {
+                    crate::agent_contact::call(self.db, self.gateway_turn, args).await
                 }
                 "automation" => crate::automations::call(self.db, self.origin, args),
                 "configuration" => {

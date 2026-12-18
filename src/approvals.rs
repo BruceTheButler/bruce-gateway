@@ -107,6 +107,10 @@ pub fn queue_config(
     if previous == proposed {
         return Ok(json!({"key":key,"value":previous,"status":"unchanged"}));
     }
+    if channel == crate::agent_contact::ORIGIN {
+        crate::diagnostics::event("approval", "request", "human_approval_unavailable");
+        return Ok(json!({"error":"Human approval is unavailable for agent requests."}));
+    }
     if channel == crate::voice::ORIGIN && !voice_delivery_available(tx)? {
         crate::diagnostics::event("approval", "request", "voice_delivery_unavailable");
         return Ok(
@@ -675,6 +679,12 @@ async fn await_call_approval(
     tool: &str,
     text: &str,
 ) -> Result<(), (&'static str, &'static str)> {
+    if channel == crate::agent_contact::ORIGIN {
+        return Err((
+            "human_approval_unavailable",
+            "Human approval is unavailable for agent requests.",
+        ));
+    }
     if channel == crate::voice::ORIGIN {
         let available = voice_delivery_available(&db.lock().expect("db lock")).map_err(|_| {
             (

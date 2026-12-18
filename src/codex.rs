@@ -522,7 +522,7 @@ async fn open_thread(
     tools
         .as_array_mut()
         .expect("tool array")
-        .push(crate::automations::tool());
+        .extend([crate::automations::tool(), crate::agent_contact::tool()]);
     tools
         .as_array_mut()
         .expect("tool array")

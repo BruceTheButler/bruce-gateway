@@ -156,3 +156,18 @@ request outcomes across workers. The labels are `transport` and `outcome`.
 Slack image reads report outcomes in `bruce_gateway_slack_image_reads_total`
 and latency in the `bruce_gateway_slack_image_read_duration_seconds` histogram.
 Both aggregate across workers with bounded success and failure labels.
+## Agent contact
+
+The primary agent can propose the global `agent_contacts` configuration setting
+through the normal approved settings workflow. It maps each initiating agent ID
+to the exact recipient IDs it can contact. An empty object denies new requests.
+A grant is checked when a send is admitted. Revoking it blocks new sends;
+previously admitted requests can still reach the recipient.
+Use `agent_contact` to submit a message and optional workspace-relative file paths,
+or to retrieve status and the reply by request ID. Each reply is available only
+to its requesting agent. Attachments are copied into the recipient's
+`tmp/agent-request-<request-id>/` workspace directory. The gateway deletes the directory when the recipient turn ends. The prompt tells the recipient to copy anything it wants to keep. Workspace temporary-file retention handles directories left after interruptions.
+
+The primary Prometheus scrape exposes
+`bruce_gateway_agent_contact_operations_total{outcome="accepted|rejected"}`
+and `bruce_gateway_agent_contact_queued` (requests).

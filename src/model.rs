@@ -371,8 +371,48 @@ const TOOL_POLICIES: Setting = Setting {
     },
 };
 
+const AGENT_CONTACTS: Setting = Setting {
+    web_view: |value| value,
+    key: "agent_contacts",
+    label: "agent contact grants",
+    description: "Allowed recipients by initiating agent ID. An empty object denies all contact.",
+    value_schema: |_| {
+        json!({
+            "type": "object",
+            "additionalProperties": {
+                "type": "array",
+                "uniqueItems": true,
+                "items": {"type": "string"}
+            }
+        })
+    },
+    default_raw: "{}",
+    decode: |raw| serde_json::from_str(&raw),
+    encode: |value, _| {
+        let grants: std::collections::BTreeMap<String, Vec<String>> =
+            serde_json::from_value(value).map_err(|_| "invalid_agent_contacts")?;
+        let ids = crate::agents::configured_ids().map_err(|_| "agent_registry_unavailable")?;
+        for (caller, targets) in &grants {
+            if !ids.contains(caller) {
+                return Err("unknown_calling_agent");
+            }
+            let mut unique = std::collections::BTreeSet::new();
+            for target in targets {
+                if !ids.contains(target) {
+                    return Err("unknown_recipient_agent");
+                }
+                if target == caller || !unique.insert(target) {
+                    return Err("invalid_agent_contact_direction");
+                }
+            }
+        }
+        serde_json::to_string(&grants).map_err(|_| "invalid_agent_contacts")
+    },
+};
+
 const SETTINGS: &[Setting] = &[
     TOOL_POLICIES,
+    AGENT_CONTACTS,
     BROWSER_DESKTOP,
     WEB_SETTINGS,
     SLACK_DENIED_METHODS,
@@ -387,12 +427,6 @@ const SETTINGS: &[Setting] = &[
     AGENT_DISPLAY_NAME,
     SANDBOX,
 ];
-
-pub fn sandbox_settings(db: &Connection) -> rusqlite::Result<String> {
-    Ok(SANDBOX
-        .read(db)?
-        .unwrap_or_else(|| SANDBOX.default_raw.into()))
-}
 
 pub fn default_raw(key: &str) -> Option<&'static str> {
     SETTINGS
@@ -439,6 +473,7 @@ fn global_setting(key: &str) -> bool {
             | "additional_instructions"
             | crate::credential_services::KEY
             | "credential_admin_agents"
+            | "agent_contacts"
     )
 }
 

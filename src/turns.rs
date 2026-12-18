@@ -3,6 +3,8 @@ use serde_json::json;
 
 pub fn recover(c: &Connection) -> rusqlite::Result<()> {
     c.execute_batch("BEGIN IMMEDIATE;
+UPDATE updates SET state='interrupted' WHERE agent_id=gateway_agent() AND channel='agent-contact' AND state='running';
+UPDATE updates SET state='failed' WHERE channel='agent-contact' AND state IN ('preparing','publishing') AND id IN (SELECT id FROM agent_requests WHERE source_agent=gateway_agent());
 INSERT OR IGNORE INTO resumed_updates SELECT id FROM updates WHERE agent_id=gateway_agent() AND state='running';
 UPDATE updates SET state='steered' WHERE agent_id=gateway_agent() AND state='steering' AND id IN (
     SELECT s.id FROM turn_steers s JOIN updates u ON u.id=s.turn_id WHERE u.state='running'
@@ -120,6 +122,7 @@ pub fn queue_progress(
         [turn], |row| Ok((row.get::<_, String>(0)?,row.get::<_, String>(1)?)),
     ).optional()?;
     origin
+        .filter(|(channel, _)| channel != crate::agent_contact::ORIGIN)
         .map(|(channel, thread)| {
             crate::automations::queue_message(
                 c,
@@ -274,6 +277,9 @@ async fn worker(
             )? == 1
             {
                 tx.commit()?;
+                if channel == crate::agent_contact::ORIGIN {
+                    crate::agent_contact::schedule_cleanup(&c, id);
+                }
                 continue;
             }
             let Some(reply) = reply else {
@@ -300,6 +306,9 @@ async fn worker(
             )?;
             if completed == 0 || state == "silent" {
                 tx.commit()?;
+                if channel == crate::agent_contact::ORIGIN {
+                    crate::agent_contact::schedule_cleanup(&c, id);
+                }
                 continue;
             }
             if state == "answered" {
@@ -307,6 +316,11 @@ async fn worker(
                     "INSERT INTO turn_replies(id,answer) VALUES (?1,?2)",
                     params![id, body],
                 )?;
+            }
+            if channel == crate::agent_contact::ORIGIN {
+                tx.commit()?;
+                crate::agent_contact::schedule_cleanup(&c, id);
+                continue;
             }
             crate::automations::queue_message(
                 &tx,
@@ -326,6 +340,19 @@ async fn worker(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn accepted_contact_is_claimed_after_grant_revocation() {
+        let mut db = Connection::open_in_memory().unwrap();
+        crate::init(&db).unwrap();
+        db.execute_batch(
+            "INSERT INTO updates(id,agent_id,channel,thread,request,state)
+            VALUES (1,gateway_agent(),'agent-contact','1','accepted request','queued');
+            INSERT INTO agent_requests VALUES (1,'source',123,'key','fixture','[]');",
+        )
+        .unwrap();
+        assert_eq!(claim(&mut db).unwrap().unwrap().3, "accepted request");
+    }
 
     #[test]
     fn claims_other_threads_while_preserving_order_in_each_thread() {
