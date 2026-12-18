@@ -183,41 +183,6 @@ with tempfile.TemporaryDirectory() as tmp:
                 logs = log_path.read_text()
                 assert f"component=automation stage=script outcome=script_evaluation_failed turn={failure}" in logs
                 assert "private script exception" not in logs
-                with sqlite3.connect(db) as conn:
-                    definition = json.dumps({
-                        "name": "Stop script fixture",
-                        "script": "while (true) {}",
-                        "schedule": {"kind": "once", "at": "2000-01-01T00:00:00Z"},
-                        "delivery": {"kind": "new_message", "channel": "C2"},
-                    })
-                    conn.execute(
-                        "INSERT INTO automation_jobs "
-                        "(agent_id,definition,channel,thread,enabled,next_due) "
-                        "VALUES ('bruce',?,'D1','2.0',1,0)", (definition,))
-                deadline = time.monotonic() + 5
-                while True:
-                    with sqlite3.connect(db) as conn:
-                        active = conn.execute(
-                            "SELECT 1 FROM updates u JOIN working_sessions w "
-                            "ON w.channel=u.channel AND w.thread=u.thread "
-                            "WHERE u.thread='2.0' AND u.state='running'").fetchone()
-                    if active:
-                        break
-                    assert time.monotonic() < deadline, log_path.read_text()
-                    time.sleep(.05)
-                assert request({
-                    "type": "event_callback", "team_id": "T1", "event_id": "script-stop",
-                    "event": {"type": "agent_session_stopped", "channel": "D1",
-                              "thread_ts": "2.0", "event_ts": "3.0", "user": "U1"},
-                })[0] == 200
-                deadline = time.monotonic() + 5
-                while True:
-                    with opener.open(base + "/metrics", timeout=2) as response:
-                        metrics = response.read().decode()
-                    if 'bruce_gateway_automation_script_runs_total{outcome="cancelled"} 1' in metrics:
-                        break
-                    assert time.monotonic() < deadline, (metrics, log_path.read_text())
-                    time.sleep(.05)
         finally:
             proc.kill()
             proc.wait(timeout=5)

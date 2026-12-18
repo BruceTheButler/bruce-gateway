@@ -55,9 +55,8 @@ filesystem, network, or shell APIs. Return a string of up to 4,000 bytes for
 delivery, or return nothing to finish silently. Individual tool calls retain their own timeouts. Explicitly calling a model-backed tool such as
 `run_subagent` still uses that tool’s normal behaviour.
 
-Use the automation tool’s `stop` action with the job ID to cancel queued or
-running scripts. Slack Stop is also available from the saved Slack thread
-while a new-message run is waiting for its destination thread.
+Ask the agent to stop a script automation by name or job ID. The automation
+tool’s `stop` action cancels queued or running scripts for that job.
 
 The gateway queues one catch-up per overdue job on startup. It resumes
 interrupted prompt turns through normal recovery and marks interrupted script

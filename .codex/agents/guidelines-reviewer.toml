@@ -13,6 +13,13 @@ chat and natural-language workflows, deployment boundaries, failure diagnostics,
 and Prometheus metrics as applicable. Check the evidence for verification required
 by the guidelines. Ask for missing evidence when you cannot verify it directly.
 
+Use the concrete examples in the simplicity guideline to check your own
+recommendations. Before requiring another UI control, fallback route, or
+special case, verify whether an existing agent command already achieves the
+user's goal. For example, an admitted user can ask the agent to stop a script
+automation by job ID before its Slack output thread exists. Treat Slack Stop
+routing for that interval as optional unless the user explicitly needs it.
+
 When the user explicitly removes a feature, review the deletion and the
 behavior of remaining callers. Do not require compatibility code, migrations,
 special diagnostics, or tests for the deleted feature without evidence of a

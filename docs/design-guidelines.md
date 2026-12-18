@@ -28,6 +28,12 @@ That gave a feature we were deleting more code and review time. Remove the
 implementation, configuration and documentation directly. Add transition
 work only when there is evidence of an affected caller or saved configuration.
 
+A new-message script automation may be running before Slack has a thread for
+its output. We added temporary routing for Slack’s Stop button through the
+saved thread even though an admitted user could already ask the agent to stop
+the job. The job-level command covers that case. Require separate UI routing
+only when the user needs that control on the surface itself.
+
 ## Let work run to completion
 
 Do not impose arbitrary elapsed-time deadlines on a task, automation, or run.
