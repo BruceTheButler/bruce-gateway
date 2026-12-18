@@ -597,14 +597,18 @@ async fn slack_status(
     )
 }
 
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SlackConnectRequest {
+    app_token: Option<String>,
+    bot_token: String,
+}
+
 async fn slack_connect(
     State(web): State<Web>,
     headers: HeaderMap,
     Path(agent): Path<String>,
-    payload: Result<
-        axum::Json<crate::slack_connection::Tokens>,
-        axum::extract::rejection::JsonRejection,
-    >,
+    payload: Result<axum::Json<SlackConnectRequest>, axum::extract::rejection::JsonRejection>,
 ) -> Response {
     reply(async {
         let (config, claims) = web.authenticate(&headers).await?;
@@ -613,13 +617,42 @@ async fn slack_connect(
             return Err((StatusCode::FORBIDDEN, "invalid_origin"));
         }
         verify_slack_agent(&agent)?;
-        let axum::Json(tokens) = payload.map_err(|_| (StatusCode::BAD_REQUEST, "invalid_slack_tokens"))?;
+        let axum::Json(request) = payload.map_err(|_| (StatusCode::BAD_REQUEST, "invalid_slack_tokens"))?;
+        let mut previous = None;
+        let app_token = match request.app_token.filter(|token| !token.is_empty()) {
+            Some(token) => token,
+            None => {
+                let db = web.app.db.lock().expect("db lock");
+                let saved = crate::slack_connection::load(&db, &agent).map_err(|_| {
+                    crate::diagnostics::event("settings", "reuse_slack_app_token", "database_failed");
+                    DATABASE
+                })?.ok_or_else(|| {
+                    crate::diagnostics::event("settings", "reuse_slack_app_token", "slack_app_token_required");
+                    (StatusCode::BAD_REQUEST, "slack_app_token_required")
+                })?;
+                let token = saved.tokens.app_token.clone();
+                previous = Some(saved);
+                token
+            }
+        };
+        let tokens = crate::slack_connection::Tokens { app_token, bot_token: request.bot_token };
         let binding = crate::slack_connection::validate(tokens).await.map_err(|reason| {
             crate::metrics::agent_lifecycle("slack_connect", "failed");
             crate::diagnostics::event("settings", "validate_slack", reason);
             (StatusCode::BAD_REQUEST, reason)
         })?;
-        crate::slack_connection::save(&mut web.app.db.lock().expect("db lock"), &agent, &binding)
+        let mut db = web.app.db.lock().expect("db lock");
+        if let Some(previous) = previous {
+            let current = crate::slack_connection::load(&db, &agent).map_err(|_| {
+                crate::diagnostics::event("settings", "check_slack_binding", "database_failed");
+                DATABASE
+            })?;
+            if current.as_ref() != Some(&previous) {
+                crate::diagnostics::event("settings", "check_slack_binding", "slack_connection_changed");
+                return Err((StatusCode::CONFLICT, "slack_connection_changed"));
+            }
+        }
+        crate::slack_connection::save(&mut db, &agent, &binding)
             .map_err(|error| {
                 crate::metrics::agent_lifecycle("slack_connect", "failed");
                 if matches!(&error, rusqlite::Error::SqliteFailure(failure, _) if failure.code == rusqlite::ErrorCode::ConstraintViolation) {

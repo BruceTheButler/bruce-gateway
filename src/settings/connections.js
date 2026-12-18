@@ -101,6 +101,8 @@ function showSlackSetup(agents, container) {
   container.append(card);
   const agent = card.querySelector('.slack-agent');
   const connect = card.querySelector('.slack-connect');
+  const appToken = connect.elements.namedItem('app_token');
+  const connectButton = connect.querySelector('button');
   const disconnect = card.querySelector('.slack-disconnect');
   const status = card.querySelector('.slack-status');
   const memberForm = card.querySelector('.slack-members');
@@ -165,6 +167,9 @@ function showSlackSetup(agents, container) {
   async function refresh() {
     const request = ++version;
     const endpoint = path();
+    connectButton.disabled = true;
+    appToken.required = true;
+    appToken.placeholder = '';
     memberForm.hidden = true;
     disconnect.hidden = true;
     status.textContent = 'Checking Slack connection…';
@@ -172,6 +177,10 @@ function showSlackSetup(agents, container) {
     if (request !== version) return;
     status.textContent = state.configured ? 'Connected workspace ' + state.workspace : 'Slack is disconnected';
     disconnect.hidden = !state.configured;
+    appToken.required = !state.configured;
+    appToken.placeholder = state.configured ? 'Leave blank to keep saved token' : '';
+    connectButton.textContent = state.configured ? 'Update Slack connection' : 'Connect';
+    connectButton.disabled = false;
     if (state.configured) {
       const members = await slackRequest(endpoint + '/members');
       if (request !== version) return;
@@ -203,6 +212,7 @@ function showSlackSetup(agents, container) {
     event.preventDefault();
     const endpoint = path();
     const body = Object.fromEntries(new FormData(connect));
+    if (!body.app_token) delete body.app_token;
     try {
       status.textContent = 'Validating Slack tokens…';
       await slackRequest(endpoint, 'POST', body);
