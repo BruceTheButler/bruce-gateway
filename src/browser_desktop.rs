@@ -6,6 +6,7 @@ use tokio::{io::AsyncWriteExt, process::Command, sync::Mutex, time::timeout};
 pub const KEY: &str = "browser_desktop";
 const PROFILE_ROOT: &str = "/run/bruce-browser-data";
 const SECCOMP: &str = "seccomp=/opt/bruce-browser-seccomp.json";
+const TEMP_MOUNT: &str = "/tmp:rw,mode=1777";
 const OWNER: &str = "name.bruce.browser-agent";
 static START: Mutex<()> = Mutex::const_new(());
 
@@ -85,6 +86,21 @@ fn checked(output: std::process::Output) -> io::Result<Vec<u8>> {
     Ok(output.stdout)
 }
 
+async fn provision_command(stage: &'static str, args: &[&str]) -> io::Result<()> {
+    run(args)
+        .await
+        .and_then(checked)
+        .map(|_| ())
+        .inspect_err(|error| {
+            let reason = match error.kind() {
+                io::ErrorKind::TimedOut => "docker_timeout",
+                io::ErrorKind::Other => "docker_command_failed",
+                _ => "docker_transport_failed",
+            };
+            crate::diagnostics::event("browser_desktop", stage, reason);
+        })
+}
+
 async fn ensure(config: &Configuration) -> io::Result<String> {
     let _start = START.lock().await;
     let agent = crate::agents::id();
@@ -126,23 +142,25 @@ async fn ensure(config: &Configuration) -> io::Result<String> {
                     && mount["RW"] == true
             })
         });
-        if container["Image"] == image && expected_mount {
+        let temporary_files_are_ephemeral = container["HostConfig"]["Tmpfs"]["/tmp"].is_string();
+        if container["Image"] == image && expected_mount && temporary_files_are_ephemeral {
             if container["State"]["Running"] != true {
-                checked(run(&["start", &name]).await?)?;
+                provision_command("start_container", &["start", &name]).await?;
             }
             return Ok(name);
         }
         if container["State"]["Running"] == true {
-            checked(run(&["stop", &name]).await?)?;
+            provision_command("stop_container", &["stop", &name]).await?;
         }
-        checked(run(&["rm", &name]).await?)?;
+        provision_command("rm_container", &["rm", &name]).await?;
     } else if !String::from_utf8_lossy(&existing.stderr).contains("No such container") {
         checked(existing)?;
     }
     let mount = format!("type=bind,source={host_profile},target=/profile");
     let label = format!("{OWNER}={agent}");
-    checked(
-        run(&[
+    provision_command(
+        "create_container",
+        &[
             "create",
             "--name",
             &name,
@@ -150,6 +168,8 @@ async fn ensure(config: &Configuration) -> io::Result<String> {
             &label,
             "--mount",
             &mount,
+            "--tmpfs",
+            TEMP_MOUNT,
             "--publish",
             "127.0.0.1::5900",
             "--security-opt",
@@ -157,10 +177,10 @@ async fn ensure(config: &Configuration) -> io::Result<String> {
             "--shm-size",
             "512m",
             image,
-        ])
-        .await?,
-    )?;
-    checked(run(&["start", &name]).await?)?;
+        ],
+    )
+    .await?;
+    provision_command("start_container", &["start", &name]).await?;
     Ok(name)
 }
 
