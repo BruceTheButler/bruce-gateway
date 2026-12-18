@@ -1444,6 +1444,13 @@ mod tests {
             .await
             .unwrap();
         let id = crate::agents::id();
+        let mut overview = json!({"agents":[{"id":"unbound-fixture","people":[
+            {"team":"T1","id":"U1","name":"saved-name"}
+        ]}]});
+        crate::diagnostics::TURN
+            .scope(727, overview::resolve_names(&web, &mut overview))
+            .await;
+        assert_eq!(overview["agents"][0]["people"][0]["name"], "saved-name");
         let mut credential_headers = headers.clone();
         credential_headers.insert(
             header::ORIGIN,

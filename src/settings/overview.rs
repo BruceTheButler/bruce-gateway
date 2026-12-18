@@ -86,7 +86,7 @@ pub(super) async fn get(State(web): State<Web>, headers: HeaderMap, uri: Uri) ->
     }.await)
 }
 
-async fn resolve_names(web: &Web, data: &mut Value) {
+pub(super) async fn resolve_names(web: &Web, data: &mut Value) {
     let Some(agents) = data["agents"].as_array_mut() else {
         return;
     };
