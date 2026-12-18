@@ -297,7 +297,7 @@ fn mcp_discovery_metrics(
             }
         }
         let count = buckets.iter().sum();
-        counter.with_label_values(&[outcome]).inc_by(count as u64);
+        counter.with_label_values(&[outcome]).inc_by(count);
         let mut histogram = Histogram::default();
         histogram.set_sample_count(count);
         histogram.set_sample_sum(seconds);
