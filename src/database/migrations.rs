@@ -25,6 +25,14 @@ pub(super) const ALL: &[super::Migration] = &[
         db.execute_batch("CREATE TABLE registered_agents (id TEXT PRIMARY KEY); CREATE TABLE slack_bindings (agent TEXT PRIMARY KEY, workspace TEXT NOT NULL, app_id TEXT UNIQUE, account TEXT)")
     },
     version_021,
+    |db| {
+        db.execute_batch(
+            "CREATE TABLE slack_image_metrics (
+        outcome TEXT NOT NULL, bucket INTEGER NOT NULL, count INTEGER NOT NULL,
+        seconds REAL NOT NULL, PRIMARY KEY (outcome, bucket)
+    )",
+        )
+    },
 ];
 
 fn version_021(db: &Connection) -> rusqlite::Result<()> {

@@ -97,6 +97,16 @@ struct Event {
     thread_ts: Option<String>,
     text: Option<String>,
     blocks: Option<Value>,
+    files: Option<Vec<SlackFile>>,
+}
+
+#[derive(Deserialize, serde::Serialize)]
+struct SlackFile {
+    id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mimetype: Option<String>,
 }
 
 fn unix() -> u64 {
@@ -232,11 +242,12 @@ fn enqueue(app: &App, msg: Envelope) -> rusqlite::Result<()> {
     let Some(thread) = thread.filter(|thread| !thread.is_empty()) else {
         return skip("missing_message_thread");
     };
-    let text = match (e.text.as_deref(), subtype) {
-        (None, Some("file_share")) => "[Slack file uploaded]",
-        (Some(text), Some("file_share")) if text.trim().is_empty() => "[Slack file uploaded]",
-        (Some(text), _) => text,
-        (None, _) => return skip("missing_message_text"),
+    let files = e.files.as_deref().unwrap_or_default();
+    let has_files = !files.is_empty() || subtype == Some("file_share");
+    let text = match e.text.as_deref() {
+        Some(text) if !has_files || !text.trim().is_empty() => text,
+        _ if has_files => "[Slack file uploaded]",
+        _ => return skip("missing_message_text"),
     };
     let mut conn = app.db.lock().expect("db lock");
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -246,9 +257,17 @@ fn enqueue(app: &App, msg: Envelope) -> rusqlite::Result<()> {
     if !model::slack_sender_allowed(&tx, user, &app.user)? {
         return skip("unauthorised_sender");
     }
+    let request = if has_files {
+        format!(
+            "{text}\n\nSlack files (message metadata): {}",
+            serde_json::json!({"message_ts": e.ts, "files": files})
+        )
+    } else {
+        text.to_owned()
+    };
     let inserted = tx.execute(
         "INSERT OR IGNORE INTO inbox(agent_id,id,channel,thread,text) VALUES (gateway_agent(),?1,?2,?3,?4)",
-        params![id, channel, thread, text],
+        params![id, channel, thread, request],
     )?;
     if inserted == 1 {
         tx.execute(
@@ -882,6 +901,7 @@ mod tests {
         let a = app();
         for (id, subtype, user, caption) in [
             ("caption", "file_share", "U1", Some("Check this screenshot")),
+            ("ordinary", "", "U1", Some("See attached")),
             ("file-only", "file_share", "U1", None),
             ("blank-caption", "file_share", "U1", Some(" ")),
             ("edit", "message_changed", "U1", Some("Edited caption")),
@@ -896,6 +916,9 @@ mod tests {
                     "files": [{"id": "F1", "mimetype": "image/png"}]
                 }
             });
+            if subtype.is_empty() {
+                payload["event"].as_object_mut().unwrap().remove("subtype");
+            }
             if let Some(caption) = caption {
                 payload["event"]["text"] = json!(caption);
             }
@@ -911,14 +934,24 @@ mod tests {
             .unwrap()
             .collect::<rusqlite::Result<Vec<(String, String, String)>>>()
             .unwrap();
-        assert_eq!(
-            queued,
-            [
-                ("D1".into(), "1.0".into(), "Check this screenshot".into()),
-                ("D1".into(), "1.0".into(), "[Slack file uploaded]".into()),
-                ("D1".into(), "1.0".into(), "[Slack file uploaded]".into()),
-            ]
-        );
+        assert_eq!(queued.len(), 4);
+        for ((channel, thread, request), caption) in queued.iter().zip([
+            "Check this screenshot",
+            "See attached",
+            "[Slack file uploaded]",
+            "[Slack file uploaded]",
+        ]) {
+            assert_eq!(channel, "D1");
+            assert_eq!(thread, "1.0");
+            let (actual_caption, metadata) = request
+                .split_once("\n\nSlack files (message metadata): ")
+                .unwrap();
+            assert_eq!(actual_caption, caption);
+            assert_eq!(
+                serde_json::from_str::<Value>(metadata).unwrap(),
+                json!({"message_ts": "2.0", "files": [{"id": "F1", "mimetype": "image/png"}]})
+            );
+        }
     }
     #[test]
     fn restart_does_not_blindly_replay_ambiguous_delivery() {

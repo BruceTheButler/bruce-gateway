@@ -152,3 +152,7 @@ supply the header name and session check under their old `authentication` field.
 
 `bruce_gateway_credential_requests_total` counts managed HTTP and HTTPS Git
 request outcomes across workers. The labels are `transport` and `outcome`.
+
+Slack image reads report outcomes in `bruce_gateway_slack_image_reads_total`
+and latency in the `bruce_gateway_slack_image_read_duration_seconds` histogram.
+Both aggregate across workers with bounded success and failure labels.
