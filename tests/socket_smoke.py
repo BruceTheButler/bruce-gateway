@@ -311,7 +311,13 @@ with tempfile.TemporaryDirectory() as tmp:
                                user="U1", subtype="file_share", thread_ts="32.0",
                                files=[{"id": "F1", "url_private": "https://files.slack.com/private-fixture"}])
                 send(upload)
-                seen = result("D1", "32.0", "Check the screenshot")
+                metadata = json.dumps(
+                    {"files": [{"id": "F1"}], "message_ts": "32.1"}, separators=(",", ":")
+                )
+                seen = result(
+                    "D1", "32.0", "Check the screenshot",
+                    answer="echo: Check the screenshot\n\nSlack files (message metadata): " + metadata,
+                )
                 broadcast = frame("EvBroadcast", "C1", "channel", "33.1", "<@U98> Broadcast reply",
                                   subtype="thread_broadcast", thread_ts="33.0")
                 send(broadcast)
