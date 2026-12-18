@@ -147,20 +147,31 @@ fn invalidate_delivery(tx: &rusqlite::Transaction<'_>, agent: &str) -> rusqlite:
     Ok(())
 }
 
+fn api_request(
+    client: &reqwest::Client,
+    method: &str,
+    token: &str,
+    args: &Value,
+) -> reqwest::RequestBuilder {
+    let url = format!("{API}/{method}");
+    let request = match method {
+        "bots.info" => client.get(url).query(args),
+        "apps.connections.open" => client
+            .post(url)
+            .header("Content-Type", "application/x-www-form-urlencoded")
+            .body(""),
+        _ => client.post(url).json(args),
+    };
+    request.bearer_auth(token)
+}
+
 async fn api(
     client: &reqwest::Client,
     method: &str,
     token: &str,
     args: Value,
 ) -> Result<Value, &'static str> {
-    let request = client.post(format!("{API}/{method}")).bearer_auth(token);
-    let request = if method == "apps.connections.open" {
-        request
-            .header("Content-Type", "application/x-www-form-urlencoded")
-            .body("")
-    } else {
-        request.json(&args)
-    };
+    let request = api_request(client, method, token, &args);
     let response = request
         .send()
         .await
@@ -250,6 +261,23 @@ pub(crate) async fn validate(tokens: Tokens) -> Result<Binding, &'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bots_info_sends_bot_id_in_get_query() {
+        let request = api_request(
+            &reqwest::Client::new(),
+            "bots.info",
+            "fixture-bot",
+            &json!({"bot":"B123"}),
+        )
+        .build()
+        .unwrap();
+        assert_eq!(request.method(), reqwest::Method::GET);
+        assert_eq!(request.url().path(), "/api/bots.info");
+        assert_eq!(request.url().query(), Some("bot=B123"));
+        assert!(request.body().is_none());
+        assert_eq!(request.headers()["authorization"], "Bearer fixture-bot");
+    }
 
     fn fixture(workspace: &str) -> Binding {
         Binding {
