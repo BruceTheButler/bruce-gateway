@@ -581,33 +581,10 @@ async fn worker(
             }
             let d = db.clone();
             tokio::task::spawn_blocking(move || {
-                let conn = d.lock().expect("db lock");
-                conn.execute(
+                d.lock().expect("db lock").execute(
                     "UPDATE outbox SET state=?1,receipt=?2 WHERE id=?3",
                     params![state, receipt, id],
-                )?;
-                if state == "sent"
-                    && method != "chat.update"
-                    && !thread.is_empty()
-                    && let Err(error) = working::reply_posted(&conn, &channel, &thread)
-                {
-                    let log_error = || {
-                        diagnostics::detail(
-                            "outbox",
-                            "refresh_working_status",
-                            "database_error",
-                            format_args!(
-                                "id={id} method={method} sqlite_code={:?}",
-                                error.sqlite_error_code()
-                            ),
-                        );
-                    };
-                    match automation_run {
-                        Some(turn) => diagnostics::TURN.sync_scope(turn, log_error),
-                        None => log_error(),
-                    }
-                }
-                Ok::<(), rusqlite::Error>(())
+                )
             })
             .await??;
         } else {
