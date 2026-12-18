@@ -104,10 +104,19 @@ pub async fn run(db: Db, token: String) -> Result<(), Box<dyn std::error::Error 
         for (channel, thread, active) in pending {
             if active {
                 // Record intent so a restart can clear an ambiguous Slack write.
-                db.lock().expect("db lock").execute(
+                if let Err(error) = db.lock().expect("db lock").execute(
                     "INSERT OR IGNORE INTO working_sessions(agent_id,channel,thread) VALUES (gateway_agent(),?1,?2)",
                     params![channel, thread],
-                )?;
+                ) {
+                    crate::diagnostics::detail(
+                        "working",
+                        "record_status_intent",
+                        "database_error",
+                        format_args!("channel={channel} thread_ts={thread} sqlite_code={:?}", error.sqlite_error_code()),
+                    );
+                    delay = Duration::from_secs(5);
+                    continue;
+                }
             }
             let status = if active { "processing" } else { "active" };
             let response = client
@@ -189,9 +198,27 @@ pub async fn run(db: Db, token: String) -> Result<(), Box<dyn std::error::Error 
             } else {
                 "DELETE FROM working_sessions WHERE agent_id=gateway_agent() AND channel=?1 AND thread=?2"
             };
-            db.lock()
+            if let Err(error) = db
+                .lock()
                 .expect("db lock")
-                .execute(sql, params![channel, thread])?;
+                .execute(sql, params![channel, thread])
+            {
+                let stage = if active {
+                    "confirm_status"
+                } else {
+                    "clear_status_record"
+                };
+                crate::diagnostics::detail(
+                    "working",
+                    stage,
+                    "database_error",
+                    format_args!(
+                        "channel={channel} thread_ts={thread} sqlite_code={:?}",
+                        error.sqlite_error_code()
+                    ),
+                );
+                delay = Duration::from_secs(5);
+            }
         }
         tokio::time::sleep(delay).await;
     }

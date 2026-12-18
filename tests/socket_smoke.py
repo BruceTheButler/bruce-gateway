@@ -625,6 +625,23 @@ with tempfile.TemporaryDirectory() as tmp:
             else:
                 seen = result("D1", "62.0", "The gateway restarted while this turn was running.",
                               model=NEXT_MODEL, answer="Finished after gateway restart.")
+                with sqlite3.connect(db) as conn:
+                    conn.execute("""
+                        CREATE TRIGGER reject_status_intent BEFORE INSERT ON working_sessions
+                        WHEN NEW.thread = '63.0'
+                        BEGIN SELECT RAISE(ABORT, 'fixture private error'); END
+                    """)
+                send(frame("status-intent-failure", "D1", "im", "63.0", "Test status failure", user="U1"))
+                deadline = time.monotonic() + 8
+                while True:
+                    logs = gateway_log.read_text()
+                    if "stage=record_status_intent outcome=database_error" in logs:
+                        assert "channel=D1 thread_ts=63.0 sqlite_code=Some(ConstraintViolation)" in logs
+                        assert "fixture private error" not in logs
+                        break
+                    assert time.monotonic() < deadline, logs[-2000:]
+                    time.sleep(.02)
+                result("D1", "63.0", "Test status failure", model=NEXT_MODEL)
             if launch != "after_crash":
                 thread = "61.0" if launch == "initial" else "62.0"
                 send(frame("restart-" + launch, "D1", "im", thread, "Wait for gateway restart", user="U1"))
