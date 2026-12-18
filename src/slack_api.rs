@@ -365,6 +365,14 @@ impl SlackApi {
             }
         }
         if call.method == READ_IMAGE {
+            if origin.0 == crate::voice::ORIGIN {
+                crate::diagnostics::event(
+                    "slack_api",
+                    "read_image",
+                    "voice_image_output_unavailable",
+                );
+                return failure("voice_image_output_unavailable");
+            }
             if blocked("files.info", &denied) {
                 crate::diagnostics::event("slack_api", "read_image_metadata", "method_denied");
                 return failure("method_denied");
