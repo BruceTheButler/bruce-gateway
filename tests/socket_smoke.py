@@ -166,9 +166,11 @@ with tempfile.TemporaryDirectory() as tmp:
         "HostConfig": {"NetworkMode": "none"}, "State": {"Running": True},
     }))
     (existing_workspace / "existing.txt").write_text("existing workspace file")
-    env = dict(os.environ, SLACK_APP_TOKEN="xapp-mock", SLACK_BOT_TOKEN="fake",
-               BRUCE_TEST_SOCKET_PORT=str(fixture.server_port),
-               SLACK_TEAM_ID="T1", SLACK_USER_ID="U1",
+    (gateway_cwd / "slack-fixture.json").write_text(json.dumps({
+        "app_token": "xapp-mock", "bot_token": "fake",
+        "workspace": "T1", "user": "U1",
+    }))
+    env = dict(os.environ, BRUCE_TEST_SOCKET_PORT=str(fixture.server_port),
                BRUCE_AGENT_STATE_DIR=str(state),
                BRUCE_DB=db, BRUCE_BIND=f"127.0.0.1:{port}",
                NO_PROXY="127.0.0.1", no_proxy="127.0.0.1",

@@ -103,7 +103,7 @@ the proxy if the listener is published.
 
 ## Runtime configuration
 
-The deployment sets the Slack identity and state paths. Each agent loads
+The deployment sets the state paths. Connect Slack in Settings. Each agent loads
 `/workspace/AGENTS.md` from its own sandbox when present.
 
 Set `additional_instructions` through the primary agent’s configuration tool.
@@ -132,13 +132,9 @@ registered tools, and settings. Any authorised member can propose and approve
 changes in Slack. GitHub sign-in connects the agent's shared account and sends
 the device card as a reply in the same Slack thread.
 
-Each agent stores its additional authorised members in the SQLite
-`slack_allowed_users` setting. For example, ask it to set the list to
-`["U0123456789", "U0987654321"]` and approve the change in Slack. The initial
-authorised member comes from `SLACK_USER_ID` for the default agent and
-`user_id` for each secondary agent. This member has the same access as
-members added through the setting. An empty list or `null` admits only
-the initial member.
+Each agent stores its authorised Slack members in the SQLite
+`slack_allowed_users` setting. Configure the initial allowlist in Settings
+when connecting Slack. An empty list or `null` admits no Slack members.
 
 Use `configuration` to add or update one entry in `mcp_servers`,
 `http_connections`, `git_repositories` or `credential_services`. Use `entry_id`
@@ -303,8 +299,7 @@ allowlist, and sandbox mounts. Omitting `agent_id` selects the calling agent.
 Deployment-wide settings apply across agents. Slack approval cards identify
 the scope of each change. MCP server and authenticated HTTP definitions are
 shared. Managed account grants determine which agent can use an authenticated
-connector. Agent tool policies can further limit MCP operations. The primary
-Slack operator approves shared connector changes. Migrate legacy MCP secret
+connector. Agent tool policies can further limit MCP operations. Any authorised Slack member of the agent that issued the card can approve shared connector changes. Migrate legacy MCP secret
 files to managed credentials before upgrading.
 
 The primary agent has access to `configuration` by default. Secondary agents
@@ -312,7 +307,7 @@ default to rejection and the tool is omitted from their catalog. Override the
 default for an agent by editing its `configuration` entry in `tool_policies`.
 `bruce_gateway_configuration_access_total` counts tool access decisions
 across workers by outcome. The `connector_admin_required` outcome counts
-rejected shared-connector proposals and approval attempts.
+shared-connector proposals rejected when submitted by secondary agents.
 
 In **Settings → Connections → Slack**, choose an agent and copy its manifest.
 Create and install the Slack app in Slack, then enter its app-level Socket

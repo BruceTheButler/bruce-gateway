@@ -379,12 +379,6 @@ pub fn handle(app: &crate::App, payload: Value) -> rusqlite::Result<()> {
     else {
         return Ok(());
     };
-    if crate::model::connector_registry(&key) && (crate::agents::secondary() || user != app.user) {
-        crate::diagnostics::event("slack", "approve_configuration", "connector_admin_required");
-        crate::metrics::configuration_access_on(&tx, "connector_admin_required");
-        tx.commit()?;
-        return Ok(());
-    }
     let Some(receipt) = receipt else {
         return Ok(());
     };

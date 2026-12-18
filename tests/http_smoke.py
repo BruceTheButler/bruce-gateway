@@ -23,8 +23,11 @@ with tempfile.TemporaryDirectory() as tmp:
         port = s.getsockname()[1]
     base = f"http://127.0.0.1:{port}"
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    env = dict(os.environ, SLACK_SIGNING_SECRET="smoke-secret", SLACK_BOT_TOKEN="fixture",
-               SLACK_TEAM_ID="T1", SLACK_USER_ID="U1",
+    (pathlib.Path(tmp) / "slack-fixture.json").write_text(json.dumps({
+        "signing_secret": "smoke-secret", "bot_token": "fixture",
+        "workspace": "T1", "user": "U1",
+    }))
+    env = dict(os.environ,
                PATH=tmp, FIXTURE_DOCKER_LOG=str(pathlib.Path(tmp) / "docker.jsonl"),
                HOSTNAME="fixture-gateway",
                BRUCE_TEST_SLACK_PORT=str(port), BRUCE_DB=db, BRUCE_BIND=f"127.0.0.1:{port}")

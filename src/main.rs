@@ -623,33 +623,33 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         return Err(std::io::Error::other("invalid agent worker invocation").into());
     }
     agents::validate_id()?;
-    let unbound = secondary || std::env::var_os("BRUCE_TEST_SLACK_PORT").is_none();
-    let (socket_token, secret, token, workspace, user) = if unbound {
-        (None, None, String::new(), String::new(), String::new())
+    let (socket_token, secret, token, workspace, user) = if !secondary
+        && std::env::var_os("BRUCE_TEST_SLACK_PORT").is_some()
+        && std::path::Path::new("slack-fixture.json").is_file()
+    {
+        #[derive(serde::Deserialize)]
+        struct SlackFixture {
+            app_token: Option<String>,
+            signing_secret: Option<String>,
+            bot_token: String,
+            workspace: String,
+            user: String,
+        }
+        let bytes = std::fs::read("slack-fixture.json").inspect_err(|_| {
+            diagnostics::event("slack", "test_fixture", "read_failed");
+        })?;
+        let fixture: SlackFixture = serde_json::from_slice(&bytes).inspect_err(|_| {
+            diagnostics::event("slack", "test_fixture", "parse_failed");
+        })?;
+        (
+            fixture.app_token,
+            fixture.signing_secret,
+            fixture.bot_token,
+            fixture.workspace,
+            fixture.user,
+        )
     } else {
-        let socket_token = env("SLACK_APP_TOKEN").ok().or_else(|| {
-            std::fs::read_to_string("/run/secrets/slack_app")
-                .ok()
-                .map(|s| s.trim().to_owned())
-                .filter(|s| !s.is_empty())
-        });
-        let secret = env("SLACK_SIGNING_SECRET").ok();
-        let token = env("SLACK_BOT_TOKEN")
-            .or_else(|_| {
-                let token = std::fs::read_to_string("/run/secrets/slack_bot")?;
-                if token.trim().is_empty() {
-                    return Err(std::io::Error::other("empty Slack bot token"));
-                }
-                Ok(token.trim().to_owned())
-            })
-            .unwrap_or_default();
-        let workspace = env("SLACK_TEAM_ID").unwrap_or_default();
-        let user = if secondary {
-            env("BRUCE_INTERNAL_AGENT_SLACK_USER_ID").unwrap_or_default()
-        } else {
-            env("SLACK_USER_ID").unwrap_or_default()
-        };
-        (socket_token, secret, token, workspace, user)
+        (None, None, String::new(), String::new(), String::new())
     };
     let bind = std::env::var("BRUCE_BIND").unwrap_or_else(|_| "127.0.0.1:8080".into());
     let path = env("BRUCE_DB")?;
