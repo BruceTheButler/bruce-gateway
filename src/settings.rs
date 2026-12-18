@@ -365,7 +365,8 @@ impl Web {
             }
             None => return Err((StatusCode::CONFLICT, "slack_not_connected")),
         };
-        let members = self.directory_using(&api, &workspace).await?;
+        let mut members = self.directory_using(&api, &workspace).await?;
+        members.retain(|member| !member.is_bot && !member.is_app_user);
         Ok((workspace, members))
     }
 
@@ -406,8 +407,6 @@ impl Web {
                 .map_err(|_| (DIRECTORY.0, "slack_directory_invalid"))?;
             members.extend(page.into_iter().filter(|m| {
                 !m.deleted
-                    && !m.is_bot
-                    && !m.is_app_user
                     && slack_id(&m.id)
                     && m.team_id.as_deref().is_none_or(|team| team == workspace)
             }));
@@ -722,10 +721,7 @@ async fn slack_members(
                 binding.tokens.bot_token,
             )
             .map_err(|_| DIRECTORY)?;
-            let mut members = web.directory_using(&slack, &binding.workspace).await?;
-            members.retain(|member| {
-                !member.deleted && !member.is_bot && !member.is_app_user && slack_id(&member.id)
-            });
+            let members = web.directory_using(&slack, &binding.workspace).await?;
             Ok(axum::Json(
                 json!({"members":members,"selected":selected,"workspace":binding.workspace}),
             )

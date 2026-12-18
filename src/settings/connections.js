@@ -159,11 +159,12 @@ function showSlackSetup(agents, container) {
 
   function renderSearch() {
     results.replaceChildren();
-    const query = search.value.trim().toLowerCase();
+    const query = search.value.trim().replace(/^<@([^>]+)>$/, '$1').toLowerCase();
     searchStatus.textContent = '';
     if (!query) return;
     const matches = current.members.filter(member =>
-      !selected.has(member.id) && memberName(member).toLowerCase().includes(query));
+      !selected.has(member.id) && [member.id, member.name, member.real_name]
+        .some(value => value.toLowerCase().includes(query)));
     if (!matches.length) searchStatus.textContent = 'No matching members to add.';
     for (const member of matches) {
       results.append(memberRow(memberName(member), 'Add', () => {
