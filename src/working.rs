@@ -9,7 +9,12 @@ const METHOD: &str = "agents.sessions.setStatus";
 // once Slack acknowledges the first message.
 const SCHEDULED_THREADS: &str = "scheduled_threads AS (
     SELECT r.id,u.channel,u.thread FROM automation_runs r JOIN updates u ON u.id=r.id
-    WHERE u.agent_id=gateway_agent() AND r.destination IS NULL
+    WHERE u.agent_id=gateway_agent() AND (
+        r.destination IS NULL OR (r.script IS NOT NULL AND substr(u.channel,1,1) IN ('C','D','G')
+        AND NOT EXISTS (SELECT 1 FROM outbox o WHERE o.id=(
+            SELECT min(id) FROM outbox WHERE automation_run=r.id AND progress_post IS NULL AND slack_upload_params IS NULL
+        ) AND o.receipt IS NOT NULL))
+    )
     UNION ALL
     SELECT r.id,o.channel,o.receipt FROM automation_runs r JOIN outbox o ON o.id=(
         SELECT min(id) FROM outbox WHERE automation_run=r.id AND progress_post IS NULL AND slack_upload_params IS NULL

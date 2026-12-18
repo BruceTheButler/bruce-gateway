@@ -226,9 +226,11 @@ function automationCards(agent) {
         ['Schedule issue', job.schedule_error],
       ]),
     );
-    if (definition?.prompt) {
+    const script = definition?.script;
+    if (script || definition?.prompt) {
       const details = element('details', undefined, 'gateway-details');
-      details.append(element('summary', 'Prompt'), element('p', definition.prompt, 'gateway-prompt'));
+      details.append(element('summary', script ? 'JavaScript' : 'Prompt'),
+        element(script ? 'pre' : 'p', script || definition.prompt, 'gateway-prompt'));
       node.append(details);
     }
     stack.append(node);

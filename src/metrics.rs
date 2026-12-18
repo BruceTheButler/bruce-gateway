@@ -436,7 +436,7 @@ fn automation_metrics(db: &Connection, registry: &Registry) -> rusqlite::Result<
     let counter = prometheus::IntCounterVec::new(
         Opts::new(
             "bruce_gateway_automation_dispatch_total",
-            "Scheduled turn dispatch outcomes across agents.",
+            "Scheduled job dispatch outcomes across agents.",
         ),
         &["outcome"],
     )
@@ -467,6 +467,23 @@ fn automation_metrics(db: &Connection, registry: &Registry) -> rusqlite::Result<
     .unwrap();
     completed.inc_by(removed as u64);
     registry.register(Box::new(completed)).unwrap();
+    let scripts = prometheus::IntCounterVec::new(
+        Opts::new(
+            "bruce_gateway_automation_script_runs_total",
+            "Scheduled JavaScript runs finished across agents.",
+        ),
+        &["outcome"],
+    )
+    .unwrap();
+    for outcome in ["completed", "failed", "cancelled"] {
+        let count: i64 = db.query_row(
+            "SELECT COALESCE(sum(count),0) FROM automation_script_metrics WHERE outcome=?1",
+            [outcome],
+            |row| row.get(0),
+        )?;
+        scripts.with_label_values(&[outcome]).inc_by(count as u64);
+    }
+    registry.register(Box::new(scripts)).unwrap();
     Ok(())
 }
 

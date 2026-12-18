@@ -111,7 +111,7 @@ with tempfile.TemporaryDirectory() as tmp:
                                  "VALUES ('bruce','D1','1.0','invalid stored post','[]')")
                     conn.execute("INSERT INTO updates(id,agent_id,channel,thread,request,state) "
                                  "VALUES (101,'bruce','D1','1.0','Upload fixture','answered')")
-                    conn.execute("INSERT INTO automation_runs VALUES (101,1,'C2')")
+                    conn.execute("INSERT INTO automation_runs(id,job_id,destination) VALUES (101,1,'C2')")
                     conn.execute("INSERT INTO outbox(agent_id,channel,thread,text,automation_run,slack_upload_params) "
                                  "VALUES ('bruce','C2','','',101,'{}')")
                 deadline = time.monotonic() + 5
@@ -147,6 +147,76 @@ with tempfile.TemporaryDirectory() as tmp:
                     if "bruce_gateway_automation_completed_removed_total 1" in metrics:
                         break
                     assert time.monotonic() < deadline, metrics
+                    time.sleep(.05)
+                with sqlite3.connect(db) as conn:
+                    scripts = [
+                        """
+                        const result = tool("authenticated_http", {action: "list"});
+                        if (!Array.isArray(result.connections)) throw Error("missing connections");
+                        if (!tool("unregistered__fixture", {}).error) throw Error("unexpected grant");
+                        """,
+                        'throw new Error("private script exception");',
+                    ]
+                    for script in scripts:
+                        definition = json.dumps({
+                            "name": "Script fixture",
+                            "script": script,
+                            "schedule": {"kind": "once", "at": "2000-01-01T00:00:00Z"},
+                        })
+                        conn.execute(
+                            "INSERT INTO automation_jobs "
+                            "(agent_id,definition,channel,thread,enabled,next_due) "
+                            "VALUES ('bruce',?,'D1','1.0',1,0)", (definition,))
+                deadline = time.monotonic() + 5
+                while True:
+                    with opener.open(base + "/metrics", timeout=2) as response:
+                        metrics = response.read().decode()
+                    if all(f'bruce_gateway_automation_script_runs_total{{outcome="{outcome}"}} 1'
+                           in metrics for outcome in ("completed", "failed")):
+                        break
+                    assert time.monotonic() < deadline, (metrics, log_path.read_text())
+                    time.sleep(.05)
+                with sqlite3.connect(db) as conn:
+                    failure, = conn.execute(
+                        "SELECT u.id FROM updates u JOIN automation_runs r ON r.id=u.id "
+                        "WHERE r.script IS NOT NULL AND u.state='failed'").fetchone()
+                logs = log_path.read_text()
+                assert f"component=automation stage=script outcome=script_evaluation_failed turn={failure}" in logs
+                assert "private script exception" not in logs
+                with sqlite3.connect(db) as conn:
+                    definition = json.dumps({
+                        "name": "Stop script fixture",
+                        "script": "while (true) {}",
+                        "schedule": {"kind": "once", "at": "2000-01-01T00:00:00Z"},
+                        "delivery": {"kind": "new_message", "channel": "C2"},
+                    })
+                    conn.execute(
+                        "INSERT INTO automation_jobs "
+                        "(agent_id,definition,channel,thread,enabled,next_due) "
+                        "VALUES ('bruce',?,'D1','2.0',1,0)", (definition,))
+                deadline = time.monotonic() + 5
+                while True:
+                    with sqlite3.connect(db) as conn:
+                        active = conn.execute(
+                            "SELECT 1 FROM updates u JOIN working_sessions w "
+                            "ON w.channel=u.channel AND w.thread=u.thread "
+                            "WHERE u.thread='2.0' AND u.state='running'").fetchone()
+                    if active:
+                        break
+                    assert time.monotonic() < deadline, log_path.read_text()
+                    time.sleep(.05)
+                assert request({
+                    "type": "event_callback", "team_id": "T1", "event_id": "script-stop",
+                    "event": {"type": "agent_session_stopped", "channel": "D1",
+                              "thread_ts": "2.0", "event_ts": "3.0", "user": "U1"},
+                })[0] == 200
+                deadline = time.monotonic() + 5
+                while True:
+                    with opener.open(base + "/metrics", timeout=2) as response:
+                        metrics = response.read().decode()
+                    if 'bruce_gateway_automation_script_runs_total{outcome="cancelled"} 1' in metrics:
+                        break
+                    assert time.monotonic() < deadline, (metrics, log_path.read_text())
                     time.sleep(.05)
         finally:
             proc.kill()

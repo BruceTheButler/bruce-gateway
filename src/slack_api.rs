@@ -882,8 +882,11 @@ mod tests {
         crate::init(&conn).unwrap();
         crate::turns::enqueue(&conn, "D1", "1.0", "Upload a file", None, None).unwrap();
         let turn = conn.last_insert_rowid();
-        conn.execute("INSERT INTO automation_runs VALUES (?1,1,'C2')", [turn])
-            .unwrap();
+        conn.execute(
+            "INSERT INTO automation_runs(id,job_id,destination) VALUES (?1,1,'C2')",
+            [turn],
+        )
+        .unwrap();
         conn.execute("UPDATE updates SET automation_run=?1 WHERE id=?1", [turn])
             .unwrap();
         let db = std::sync::Arc::new(std::sync::Mutex::new(conn));

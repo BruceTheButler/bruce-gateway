@@ -25,3 +25,4 @@ toml = { version = "1.2", default-features = false, features = ["parse", "serde"
 chrono = { version = "0.4", default-features = false, features = ["std"] }
 chrono-tz = "0.10"
 croner = "5"
+rquickjs = "0.15.0"

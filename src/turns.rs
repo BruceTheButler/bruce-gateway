@@ -5,6 +5,8 @@ pub fn recover(c: &Connection) -> rusqlite::Result<()> {
     c.execute_batch("BEGIN IMMEDIATE;
 UPDATE updates SET state='interrupted' WHERE agent_id=gateway_agent() AND channel='agent-contact' AND state='running';
 UPDATE updates SET state='failed' WHERE channel='agent-contact' AND state IN ('preparing','publishing') AND id IN (SELECT id FROM agent_requests WHERE source_agent=gateway_agent());
+UPDATE updates SET state='interrupted' WHERE agent_id=gateway_agent() AND state='running'
+    AND automation_run IN (SELECT id FROM automation_runs WHERE script IS NOT NULL);
 INSERT OR IGNORE INTO resumed_updates SELECT id FROM updates WHERE agent_id=gateway_agent() AND state='running';
 UPDATE updates SET state='steered' WHERE agent_id=gateway_agent() AND state='steering' AND id IN (
     SELECT s.id FROM turn_steers s JOIN updates u ON u.id=s.turn_id WHERE u.state='running'
@@ -56,6 +58,13 @@ pub fn enqueue_approval(
     result: &str,
     automation_run: Option<i64>,
 ) -> rusqlite::Result<()> {
+    if c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM automation_runs WHERE id=?1 AND script IS NOT NULL)",
+        [automation_run],
+        |row| row.get::<_, bool>(0),
+    )? {
+        return Ok(());
+    }
     c.execute(
         "INSERT INTO updates(agent_id,channel,thread,request,state,automation_run) VALUES (gateway_agent(),?1,?2,?3,'queued',?4)",
         params![channel, thread, result, automation_run],
@@ -145,19 +154,29 @@ type Job = (
     Option<bool>,
     bool,
     Option<String>,
+    Option<String>,
 );
 
 fn claim(c: &mut Connection) -> rusqlite::Result<Option<Job>> {
     let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let row = tx.query_row(
-                "SELECT id,channel,thread,request,(SELECT sender FROM update_senders WHERE id=queued.id),(SELECT tagged FROM shared_updates WHERE id=queued.id),automation_run IS NOT NULL,(SELECT destination FROM automation_runs WHERE id=queued.automation_run) FROM updates AS queued WHERE queued.agent_id=gateway_agent() AND state='queued' AND NOT EXISTS (SELECT 1 FROM updates AS active WHERE active.agent_id=queued.agent_id AND active.channel=queued.channel AND active.thread=queued.thread AND active.state IN ('running','cancelling')) AND NOT EXISTS (SELECT 1 FROM automation_runs current JOIN automation_runs older USING(job_id) JOIN updates prior ON prior.automation_run=older.id WHERE current.id=queued.automation_run AND older.id<current.id AND prior.state IN ('queued','running','cancelling')) ORDER BY id LIMIT 1",
-                [], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?, r.get::<_, Option<String>>(4)?, r.get::<_, Option<bool>>(5)?,r.get::<_, bool>(6)?,r.get::<_,Option<String>>(7)?)),
+                "SELECT id,channel,thread,request,(SELECT sender FROM update_senders WHERE id=queued.id),(SELECT tagged FROM shared_updates WHERE id=queued.id),automation_run IS NOT NULL,(SELECT destination FROM automation_runs WHERE id=queued.automation_run),(SELECT script FROM automation_runs WHERE id=queued.automation_run) FROM updates AS queued WHERE queued.agent_id=gateway_agent() AND state='queued' AND NOT EXISTS (SELECT 1 FROM updates AS active WHERE active.agent_id=queued.agent_id AND active.channel=queued.channel AND active.thread=queued.thread AND active.state IN ('running','cancelling')) AND NOT EXISTS (SELECT 1 FROM automation_runs current JOIN automation_runs older USING(job_id) JOIN updates prior ON prior.automation_run=older.id WHERE current.id=queued.automation_run AND older.id<current.id AND prior.state IN ('queued','running','cancelling')) ORDER BY id LIMIT 1",
+                [], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?, r.get::<_, Option<String>>(4)?, r.get::<_, Option<bool>>(5)?,r.get::<_, bool>(6)?,r.get::<_,Option<String>>(7)?,r.get::<_,Option<String>>(8)?)),
             ).optional()?;
     if let Some((id, ..)) = &row {
         tx.execute("UPDATE updates SET state='running' WHERE id=?1", [id])?;
     }
     tx.commit()?;
     Ok(row)
+}
+
+fn record_script_outcome(c: &Connection, outcome: &str) -> rusqlite::Result<()> {
+    c.execute(
+        "INSERT INTO automation_script_metrics VALUES (?1,1)
+         ON CONFLICT(outcome) DO UPDATE SET count=count+1",
+        [outcome],
+    )?;
+    Ok(())
 }
 
 pub async fn run(
@@ -181,59 +200,18 @@ async fn worker(
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     loop {
         let job = claim(&mut db.lock().expect("db lock"))?;
-        if let Some((id, channel, thread, task, sender, tagged, scheduled, scheduled_destination)) =
-            job
+        if let Some((
+            id,
+            channel,
+            thread,
+            task,
+            sender,
+            tagged,
+            scheduled,
+            scheduled_destination,
+            script,
+        )) = job
         {
-            let (history, model_name, recovered_steers) = {
-                let c = db.lock().expect("db lock");
-                let mut statement = c.prepare("SELECT request,answer,(SELECT json_group_array(request) FROM (SELECT q.request FROM turn_steers s JOIN updates q ON q.id=s.id WHERE s.turn_id=h.id AND q.state='steered' ORDER BY q.id)),(SELECT evidence FROM codex_checkpoints WHERE id=h.id) FROM (SELECT u.id,u.request,COALESCE(t.answer, CASE u.state WHEN 'silent' THEN NULL WHEN 'interrupted' THEN 'Turn interrupted; workspace changes may be partial. Inspect existing work before retrying.' ELSE 'Turn failed; workspace changes may be partial. Inspect existing work before retrying.' END) AS answer FROM updates u LEFT JOIN turn_replies t USING(id) WHERE u.agent_id=gateway_agent() AND u.channel=?1 AND u.thread=?2 AND u.id<?3 AND (t.answer IS NOT NULL OR u.state IN ('failed','interrupted','silent')) ORDER BY u.id DESC LIMIT 6) h ORDER BY id")?;
-                let history = statement
-                    .query_map(params![channel, thread, id], |r| {
-                        let mut messages =
-                            vec![json!({"role":"user","content":r.get::<_,String>(0)?})];
-                        let steers: Vec<String> = serde_json::from_str(&r.get::<_, String>(2)?)
-                            .map_err(|err| {
-                                rusqlite::Error::FromSqlConversionFailure(
-                                    2,
-                                    rusqlite::types::Type::Text,
-                                    Box::new(err),
-                                )
-                            })?;
-                        messages.extend(
-                            steers
-                                .into_iter()
-                                .map(|text| json!({"role":"user","content":text})),
-                        );
-                        if let Some(evidence) = r.get::<_, Option<String>>(3)? {
-                            messages.push(json!({"role":"tool","content":evidence}));
-                        }
-                        if let Some(answer) = r.get::<_, Option<String>>(1)? {
-                            messages.push(json!({"role":"assistant","content":answer}));
-                        }
-                        Ok(messages)
-                    })?
-                    .collect::<rusqlite::Result<Vec<_>>>()?
-                    .into_iter()
-                    .flatten()
-                    .collect::<Vec<_>>();
-                let recovered_steers = c
-                    .query_row(
-                        "SELECT (SELECT json_group_array(request) FROM (
-                        SELECT q.request FROM turn_steers s JOIN updates q ON q.id=s.id
-                        WHERE s.turn_id=?1 AND q.state='steered' ORDER BY q.id
-                    )) FROM resumed_updates WHERE id=?1",
-                        [id],
-                        |r| r.get::<_, String>(0),
-                    )
-                    .optional()?;
-                (history, crate::model::selected(&c)?, recovered_steers)
-            };
-            let task = match recovered_steers {
-                Some(steers) => format!(
-                    "The gateway restarted while this turn was running. Continue the task after checking existing work and verifying the outcome of any previous actions before retrying them. If an outcome cannot be verified and repeating the action could have side effects, pause that action and report the uncertainty.\n\nOriginal request:\n{task}\n\nFollow-up messages received before restart (JSON array, oldest first):\n{steers}"
-                ),
-                None => task,
-            };
             let cancelled = async {
                 loop {
                     let running = db.lock().expect("db lock").query_row(
@@ -248,20 +226,94 @@ async fn worker(
                 }
             };
             let started = std::time::Instant::now();
+            let is_script = script.is_some();
+            let execute = async {
+                let model_name = crate::model::selected(&db.lock().expect("db lock"))?;
+                let slack = crate::behavior::SlackTurn {
+                    identity,
+                    tagged,
+                    scheduled,
+                    scheduled_destination: scheduled_destination.as_deref(),
+                    api: Some(slack_api),
+                    requester: sender.as_deref(),
+                };
+                if let Some(script) = script {
+                    return crate::codex::automation_script::run(
+                        &db,
+                        (&channel, &thread),
+                        &slack,
+                        &model_name,
+                        script,
+                    )
+                    .await;
+                }
+                let (history, recovered_steers) = {
+                    let c = db.lock().expect("db lock");
+                    let mut statement = c.prepare("SELECT request,answer,(SELECT json_group_array(request) FROM (SELECT q.request FROM turn_steers s JOIN updates q ON q.id=s.id WHERE s.turn_id=h.id AND q.state='steered' ORDER BY q.id)),(SELECT evidence FROM codex_checkpoints WHERE id=h.id) FROM (SELECT u.id,u.request,COALESCE(t.answer, CASE u.state WHEN 'silent' THEN NULL WHEN 'interrupted' THEN 'Turn interrupted; workspace changes may be partial. Inspect existing work before retrying.' ELSE 'Turn failed; workspace changes may be partial. Inspect existing work before retrying.' END) AS answer FROM updates u LEFT JOIN turn_replies t USING(id) WHERE u.agent_id=gateway_agent() AND u.channel=?1 AND u.thread=?2 AND u.id<?3 AND NOT EXISTS (SELECT 1 FROM automation_runs WHERE id=u.automation_run AND script IS NOT NULL) AND (t.answer IS NOT NULL OR u.state IN ('failed','interrupted','silent')) ORDER BY u.id DESC LIMIT 6) h ORDER BY id")?;
+                    let history = statement
+                        .query_map(params![channel, thread, id], |r| {
+                            let mut messages =
+                                vec![json!({"role":"user","content":r.get::<_,String>(0)?})];
+                            let steers: Vec<String> = serde_json::from_str(&r.get::<_, String>(2)?)
+                                .map_err(|err| {
+                                    rusqlite::Error::FromSqlConversionFailure(
+                                        2,
+                                        rusqlite::types::Type::Text,
+                                        Box::new(err),
+                                    )
+                                })?;
+                            messages.extend(
+                                steers
+                                    .into_iter()
+                                    .map(|text| json!({"role":"user","content":text})),
+                            );
+                            if let Some(evidence) = r.get::<_, Option<String>>(3)? {
+                                messages.push(json!({"role":"tool","content":evidence}));
+                            }
+                            if let Some(answer) = r.get::<_, Option<String>>(1)? {
+                                messages.push(json!({"role":"assistant","content":answer}));
+                            }
+                            Ok(messages)
+                        })?
+                        .collect::<rusqlite::Result<Vec<_>>>()?
+                        .into_iter()
+                        .flatten()
+                        .collect::<Vec<_>>();
+                    let recovered_steers = c
+                        .query_row(
+                            "SELECT (SELECT json_group_array(request) FROM (
+                            SELECT q.request FROM turn_steers s JOIN updates q ON q.id=s.id
+                            WHERE s.turn_id=?1 AND q.state='steered' ORDER BY q.id
+                        )) FROM resumed_updates WHERE id=?1",
+                            [id],
+                            |r| r.get::<_, String>(0),
+                        )
+                        .optional()?;
+                    (history, recovered_steers)
+                };
+                let task = match recovered_steers {
+                    Some(steers) => format!(
+                        "The gateway restarted while this turn was running. Continue the task after checking existing work and verifying the outcome of any previous actions before retrying them. If an outcome cannot be verified and repeating the action could have side effects, pause that action and report the uncertainty.\n\nOriginal request:\n{task}\n\nFollow-up messages received before restart (JSON array, oldest first):\n{steers}"
+                    ),
+                    None => task,
+                };
+                crate::codex::turn(
+                    &model_name,
+                    &task,
+                    history,
+                    db.clone(),
+                    (&channel, &thread),
+                    slack,
+                )
+                .await
+            };
             let reply = tokio::select! {
                 biased;
                 result = cancelled => {
                     result?;
                     None
                 }
-                reply = crate::diagnostics::TURN.scope(id, crate::codex::turn(
-                    &model_name,
-                    &task,
-                    history,
-                    db.clone(),
-                    (&channel, &thread),
-                    crate::behavior::SlackTurn { identity, tagged, scheduled, scheduled_destination: scheduled_destination.as_deref(), api: Some(slack_api), requester: sender.as_deref() },
-                )) => Some(reply),
+                reply = crate::diagnostics::TURN.scope(id, execute) => Some(reply),
             };
             let mut c = db.lock().expect("db lock");
             let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -296,7 +348,11 @@ async fn worker(
                     );
                     (
                         "failed",
-                        "The turn failed or its result is unknown. Check before retrying any action.",
+                        if is_script {
+                            "The automation script failed. Check its run before retrying any action."
+                        } else {
+                            "The turn failed or its result is unknown. Check before retrying any action."
+                        },
                     )
                 }
             };
@@ -304,6 +360,16 @@ async fn worker(
                 "UPDATE updates SET state=?1 WHERE agent_id=gateway_agent() AND id=?2 AND state='running'",
                 params![state, id],
             )?;
+            if is_script && completed == 1 {
+                record_script_outcome(
+                    &tx,
+                    if state == "failed" {
+                        "failed"
+                    } else {
+                        "completed"
+                    },
+                )?;
+            }
             if completed == 0 || state == "silent" {
                 tx.commit()?;
                 if channel == crate::agent_contact::ORIGIN {

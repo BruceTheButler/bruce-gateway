@@ -41,6 +41,19 @@ pub(super) const ALL: &[super::Migration] = &[
     },
     version_024,
     version_025,
+    |db| {
+        db.execute_batch(
+            "ALTER TABLE automation_runs ADD COLUMN script TEXT;
+        CREATE TABLE automation_script_metrics (outcome TEXT PRIMARY KEY, count INTEGER NOT NULL);
+        CREATE TRIGGER count_script_cancellation AFTER UPDATE OF state ON updates
+        WHEN NEW.state='cancelled' AND OLD.state<>'cancelled'
+            AND EXISTS (SELECT 1 FROM automation_runs WHERE id=NEW.automation_run AND script IS NOT NULL)
+        BEGIN
+            INSERT INTO automation_script_metrics VALUES ('cancelled',1)
+            ON CONFLICT(outcome) DO UPDATE SET count=count+1;
+        END;",
+        )
+    },
 ];
 
 fn version_021(db: &Connection) -> rusqlite::Result<()> {

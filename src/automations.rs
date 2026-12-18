@@ -69,7 +69,10 @@ impl Delivery {
 #[serde(deny_unknown_fields)]
 struct Definition {
     name: String,
-    prompt: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    prompt: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    script: Option<String>,
     schedule: Schedule,
     #[serde(default)]
     delivery: Delivery,
@@ -80,8 +83,14 @@ impl Definition {
         if self.name.trim().is_empty() || self.name.len() > 120 {
             return Err("Use a name of 1 to 120 bytes.");
         }
-        if self.prompt.trim().is_empty() || self.prompt.len() > 4000 {
-            return Err("Use a prompt of 1 to 4,000 bytes.");
+        match (&self.prompt, &self.script) {
+            (Some(prompt), None) if !prompt.trim().is_empty() && prompt.len() <= 4000 => {}
+            (None, Some(script)) if !script.trim().is_empty() && script.len() <= 32_768 => {}
+            _ => {
+                return Err(
+                    "Provide exactly one nonempty prompt (up to 4,000 bytes) or script (up to 32,768 bytes).",
+                );
+            }
         }
         if let Some(channel) = self.delivery.channel()
             && (!matches!(channel.as_bytes().first(), Some(b'C' | b'G' | b'D'))
@@ -111,6 +120,7 @@ enum Action {
         id: i64,
         name: Option<String>,
         prompt: Option<String>,
+        script: Option<String>,
         schedule: Option<Schedule>,
         delivery: Option<Delivery>,
         #[serde(default)]
@@ -120,6 +130,9 @@ enum Action {
         id: i64,
     },
     Resume {
+        id: i64,
+    },
+    Stop {
         id: i64,
     },
     Remove {
@@ -137,13 +150,13 @@ pub fn tool() -> Value {
         {"type":"object","required":["kind","channel"],"additionalProperties":false,"properties":{"kind":{"const":"new_message"},"channel":{"type":"string","description":"Slack channel or DM conversation ID"}}}
     ]});
     json!({"type":"function","name":"automation",
-        "description":"Manage this agent's scheduled turns from any admitted conversation. The agent owns the jobs. Interpret natural-language requests and answer in the conversation where they were made. Use the delivery destination the user chooses for scheduled output and approval cards. Use Slack to resolve a requested DM to its conversation ID. Delivery defaults to the saved thread.",
+        "description":"Manage this agent's scheduled prompt or JavaScript jobs from any admitted conversation. The agent owns the jobs. Interpret natural-language requests and answer in the conversation where they were made. Use the delivery destination the user chooses for scheduled output and approval cards. Use Slack to resolve a requested DM to its conversation ID. Delivery defaults to the saved thread.",
         "inputSchema":{"type":"object","required":["action"],"additionalProperties":false,
-        "properties":{"action":{"enum":["list","get","create","update","pause","resume","remove"]},
-        "id":{"type":"integer"},"outbox_id":{"type":"integer","description":"For get, look up a specific delivery from this job"},"name":{"type":"string"},"prompt":{"type":"string"},
+        "properties":{"action":{"enum":["list","get","create","update","pause","resume","stop","remove"]},
+        "id":{"type":"integer"},"outbox_id":{"type":"integer","description":"For get, look up a specific delivery from this job"},"name":{"type":"string"},"prompt":{"type":"string"},"script":{"type":"string","description":"JavaScript function body. Use tool(name, args) to call gateway tools. Return a string for delivery or return nothing for silence."},
         "schedule":schedule,"delivery":delivery,"use_current_thread":{"type":"boolean"},
-        "definition":{"type":"object","additionalProperties":false,"required":["name","prompt","schedule"],
-        "properties":{"name":{"type":"string"},"prompt":{"type":"string"},"schedule":schedule,"delivery":delivery}}}}})
+        "definition":{"type":"object","additionalProperties":false,"required":["name","schedule"],"oneOf":[{"required":["prompt"]},{"required":["script"]}],
+        "properties":{"name":{"type":"string"},"prompt":{"type":"string"},"script":{"type":"string","description":"JavaScript function body. Use tool(name, args) to call gateway tools. Return a string for delivery or return nothing for silence."},"schedule":schedule,"delivery":delivery}}}}})
 }
 
 struct Job {
@@ -299,6 +312,7 @@ fn apply(
             id,
             name,
             prompt,
+            script,
             schedule,
             delivery,
             use_current_thread,
@@ -314,8 +328,19 @@ fn apply(
             if let Some(name) = name {
                 definition.name = name;
             }
-            if let Some(prompt) = prompt {
-                definition.prompt = prompt;
+            match (prompt, script) {
+                (Some(_), Some(_)) => {
+                    return Ok(json!({"error":"Provide either prompt or script."}));
+                }
+                (Some(prompt), None) => {
+                    definition.prompt = Some(prompt);
+                    definition.script = None;
+                }
+                (None, Some(script)) => {
+                    definition.prompt = None;
+                    definition.script = Some(script);
+                }
+                (None, None) => {}
             }
             if let Some(delivery) = delivery {
                 definition.delivery = delivery;
@@ -369,6 +394,15 @@ fn apply(
             job.enabled = enabled;
             tx.execute("UPDATE automation_jobs SET enabled=?2,next_due=?3,schedule_error=?4 WHERE agent_id=gateway_agent() AND id=?1",params![id,job.enabled,job.next_due,job.schedule_error])?;
             view(&tx, job)?
+        }
+        Action::Stop { id } => {
+            let stopped = tx.execute(
+                "UPDATE updates SET state=CASE state WHEN 'running' THEN 'cancelling' ELSE 'cancelled' END
+                 WHERE agent_id=gateway_agent() AND state IN ('queued','running')
+                   AND automation_run IN (SELECT id FROM automation_runs WHERE job_id=?1 AND script IS NOT NULL)",
+                [id],
+            )?;
+            json!({"id":id,"stopped":stopped})
         }
         Action::Remove { id } => {
             let removed = tx.execute(
@@ -455,7 +489,10 @@ fn enqueue_job(c: &mut Connection, id: i64, cutoff: i64) -> rusqlite::Result<()>
         &tx,
         &job.channel,
         &job.thread,
-        &definition.prompt,
+        definition
+            .prompt
+            .as_deref()
+            .unwrap_or("Scheduled JavaScript"),
         None,
         None,
     )?
@@ -465,8 +502,13 @@ fn enqueue_job(c: &mut Connection, id: i64, cutoff: i64) -> rusqlite::Result<()>
     }
     let turn = tx.last_insert_rowid();
     tx.execute(
-        "INSERT INTO automation_runs(id,job_id,destination) VALUES (?1,?2,?3)",
-        params![turn, job.id, definition.delivery.channel()],
+        "INSERT INTO automation_runs(id,job_id,destination,script) VALUES (?1,?2,?3,?4)",
+        params![
+            turn,
+            job.id,
+            definition.delivery.channel(),
+            definition.script
+        ],
     )?;
     tx.execute("UPDATE updates SET automation_run=?1 WHERE id=?1", [turn])?;
     tx.execute(
@@ -579,7 +621,8 @@ mod tests {
             Action::Create {
                 definition: Definition {
                     name: "Example".into(),
-                    prompt: "Check the build.".into(),
+                    prompt: Some("Check the build.".into()),
+                    script: None,
                     schedule,
                     delivery,
                 },
@@ -588,6 +631,38 @@ mod tests {
         )
         .unwrap();
         result["id"].as_i64().unwrap()
+    }
+
+    #[test]
+    fn counts_script_cancellation_at_stop_and_recovery() {
+        let mut c = Connection::open_in_memory().unwrap();
+        crate::init(&c).unwrap();
+        c.execute_batch(
+            "INSERT INTO updates(id,agent_id,channel,thread,request,state)
+             VALUES (1,gateway_agent(),'D1','1','script','queued'),
+                    (2,gateway_agent(),'D1','2','script','running');
+             INSERT INTO automation_runs(id,job_id,script)
+             VALUES (1,1,'return'),(2,2,'return');
+             UPDATE updates SET automation_run=id;",
+        )
+        .unwrap();
+        for id in [1, 2] {
+            assert_eq!(
+                apply(&mut c, ("D1", "1"), Action::Stop { id }, 0).unwrap()["stopped"],
+                1
+            );
+        }
+        crate::turns::recover(&c).unwrap();
+        crate::turns::recover(&c).unwrap();
+        assert_eq!(
+            c.query_row(
+                "SELECT count FROM automation_script_metrics WHERE outcome='cancelled'",
+                [],
+                |row| row.get::<_, i64>(0)
+            )
+            .unwrap(),
+            2
+        );
     }
 
     #[test]
@@ -666,6 +741,7 @@ mod tests {
                     id,
                     name: None,
                     prompt: Some("Check again.".into()),
+                    script: None,
                     schedule: None,
                     delivery: None,
                     use_current_thread: move_thread,

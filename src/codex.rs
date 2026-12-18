@@ -473,27 +473,11 @@ struct Thread {
     instructions: String,
 }
 
-async fn open_thread(
-    name: &str,
+fn gateway_catalog(
     db: &crate::Db,
-    origin: (&str, &str),
-    slack: &crate::behavior::SlackTurn<'_>,
-) -> Result<Thread> {
-    let mut server = Server::spawn(false)
-        .inspect_err(|_| crate::diagnostics::event("codex", "spawn", "failed"))?;
-    server
-        .initialize()
-        .await
-        .inspect_err(|_| crate::diagnostics::event("codex", "initialize", "failed"))?;
-    let models = server
-        .models()
-        .await
-        .inspect_err(|_| crate::diagnostics::event("codex", "model_catalog", "failed"))?;
-    if !models.iter().any(|model| model == name) {
-        crate::diagnostics::event("codex", "model_catalog", "model_unavailable");
-        return Err("configured model is not in the authenticated Codex catalog".into());
-    }
-    let connectors = crate::mcp::catalog(db).await;
+    has_slack: bool,
+    connectors: &[crate::mcp::Server],
+) -> Result<Value> {
     let mut tools = dynamic_tools();
     use crate::tool_policy::{ToolPolicy, configuration_fallback, resolve};
     let policy = resolve(db, "configuration", configuration_fallback());
@@ -527,7 +511,7 @@ async fn open_thread(
         .as_array_mut()
         .expect("tool array")
         .push(crate::authenticated_http::tool());
-    if slack.api.is_some() {
+    if has_slack {
         tools
             .as_array_mut()
             .expect("tool array")
@@ -554,6 +538,34 @@ async fn open_thread(
         .as_array_mut()
         .expect("tool array")
         .extend(connectors.iter().flat_map(|server| server.specs(db)));
+    Ok(tools)
+}
+
+#[path = "automation_script.rs"]
+pub(crate) mod automation_script;
+
+async fn open_thread(
+    name: &str,
+    db: &crate::Db,
+    origin: (&str, &str),
+    slack: &crate::behavior::SlackTurn<'_>,
+) -> Result<Thread> {
+    let mut server = Server::spawn(false)
+        .inspect_err(|_| crate::diagnostics::event("codex", "spawn", "failed"))?;
+    server
+        .initialize()
+        .await
+        .inspect_err(|_| crate::diagnostics::event("codex", "initialize", "failed"))?;
+    let models = server
+        .models()
+        .await
+        .inspect_err(|_| crate::diagnostics::event("codex", "model_catalog", "failed"))?;
+    if !models.iter().any(|model| model == name) {
+        crate::diagnostics::event("codex", "model_catalog", "model_unavailable");
+        return Err("configured model is not in the authenticated Codex catalog".into());
+    }
+    let connectors = crate::mcp::catalog(db).await;
+    let tools = gateway_catalog(db, slack.api.is_some(), &connectors)?;
     let mut instructions = INSTRUCTIONS.to_owned();
     if let Some(workspace) = workspace_instructions().await {
         instructions.push_str("\n\n");

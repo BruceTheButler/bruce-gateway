@@ -28,6 +28,14 @@ That gave a feature we were deleting more code and review time. Remove the
 implementation, configuration and documentation directly. Add transition
 work only when there is evidence of an affected caller or saved configuration.
 
+## Let work run to completion
+
+Do not impose arbitrary elapsed-time deadlines on a task, automation, or run.
+Respect deadlines explicitly requested by the user and constraints required by
+the execution environment. Use timeouts on individual operations, such as HTTP
+requests, where they bound a specific failure and allow recovery or reporting.
+Keep cancellation available for the overall work.
+
 ## Keep identity and runtime permissions with the agent
 
 The agent is the execution identity. Resolve tools, sandbox access,

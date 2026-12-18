@@ -41,14 +41,33 @@ length limit. The completed reply is posted separately.
 Ask Bruce to create, list, edit, pause, resume or remove a scheduled job.
 Jobs accept a one-off time or a recurring five-field cron schedule with an IANA
 timezone. You can manage the agent’s jobs from any conversation admitted to it.
-The gateway starts an ordinary turn with the owning agent’s permissions. It queues one catch-up per overdue job on startup and resumes
-interrupted turns through the normal turn recovery path.
+A job accepts either a `prompt` for an agent turn or a `script` for direct
+JavaScript execution. With a script, supply a function body such as:
+
+```javascript
+const connections = tool("authenticated_http", { action: "list" });
+return String(connections.connections.length) + " connections available";
+```
+
+`tool(name, args)` calls the same gateway tools, including MCP connectors, under
+the owning agent’s current grants and approval policy. Scripts have no direct
+filesystem, network, or shell APIs. Return a string of up to 4,000 bytes for
+delivery, or return nothing to finish silently. Individual tool calls retain their own timeouts. Explicitly calling a model-backed tool such as
+`run_subagent` still uses that tool’s normal behaviour.
+
+Use the automation tool’s `stop` action with the job ID to cancel queued or
+running scripts. Slack Stop is also available from the saved Slack thread
+while a new-message run is waiting for its destination thread.
+
+The gateway queues one catch-up per overdue job on startup. It resumes
+interrupted prompt turns through normal recovery and marks interrupted script
+runs as interrupted to avoid replaying tool calls.
 
 Output defaults to the saved Slack thread. You can choose a new message in a
 Slack channel or DM, and its progress, approvals and results share the new
 thread. In new-message mode, uploads go directly to the selected channel or
 DM. Editing the saved conversation or destination applies to future runs.
-Pausing or removing a job stops future dispatch. A queued or running turn
+Pausing or removing a job stops future dispatch. A queued or running job
 keeps the schedule and delivery context captured at dispatch.
 
 ## Prometheus metrics
@@ -79,6 +98,8 @@ the proxy if the listener is published.
   automatically removed after their final run and delivery attempts settle.
 - `bruce_gateway_automation_dispatch_total` reports scheduled enqueue and
   scheduler failure totals across agent workers.
+- `bruce_gateway_automation_script_runs_total` counts finished script runs by
+  outcome (`completed`, `failed`, or `cancelled`).
 - Standard Linux `process_*` metrics describe the primary gateway process.
 
 ## Runtime configuration
