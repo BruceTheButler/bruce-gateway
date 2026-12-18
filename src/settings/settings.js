@@ -42,7 +42,7 @@ function render(data) {
   byId('empty').hidden = data.links.length > 0;
   slackOptions.clear();
   for (const member of data.slack) {
-    const label = [member.real_name, member.name && '@' + member.name, member.id].filter(Boolean).join(' · ');
+    const label = [...new Set([member.display_name, member.name && '@' + member.name, member.id].filter(Boolean))].join(' · ');
     slackOptions.set(label, member.id);
   }
   setOptions('google-users', data.google);

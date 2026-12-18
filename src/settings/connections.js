@@ -130,7 +130,7 @@ function showSlackSetup(agents, container) {
   const empty = memberForm.querySelector('.slack-empty');
   const results = memberForm.querySelector('.slack-search-results');
   const searchStatus = memberForm.querySelector('.slack-search-status');
-  const memberName = member => member.real_name || member.name || member.id;
+  const memberName = member => member.display_name;
 
   function memberRow(name, action, activate) {
     const row = document.createElement('li');

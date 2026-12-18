@@ -335,14 +335,7 @@ impl Web {
         let (workspace, members) = self.directory(agent).await?;
         let names = members
             .into_iter()
-            .filter_map(|member| {
-                let name = if member.real_name.is_empty() {
-                    member.name
-                } else {
-                    member.real_name
-                };
-                (!name.is_empty()).then_some((member.id, name))
-            })
+            .map(|member| (member.id, member.display_name))
             .collect();
         Ok((workspace, names))
     }
@@ -409,11 +402,22 @@ impl Web {
             }
             let page: Vec<Member> = serde_json::from_value(result["members"].clone())
                 .map_err(|_| (DIRECTORY.0, "slack_directory_invalid"))?;
-            members.extend(page.into_iter().filter(|m| {
-                !m.deleted
-                    && slack_id(&m.id)
-                    && m.team_id.as_deref().is_none_or(|team| team == workspace)
-            }));
+            members.extend(
+                page.into_iter()
+                    .filter(|m| {
+                        !m.deleted
+                            && slack_id(&m.id)
+                            && m.team_id.as_deref().is_none_or(|team| team == workspace)
+                    })
+                    .map(|mut member| {
+                        member.display_name = [&member.real_name, &member.name]
+                            .into_iter()
+                            .find(|name| !name.is_empty())
+                            .unwrap_or(&member.id)
+                            .clone();
+                        member
+                    }),
+            );
             cursor = result["response_metadata"]["next_cursor"]
                 .as_str()
                 .unwrap_or("")
@@ -477,6 +481,8 @@ struct Member {
     name: String,
     #[serde(default)]
     real_name: String,
+    #[serde(skip_deserializing)]
+    display_name: String,
     #[serde(default, skip_serializing)]
     team_id: Option<String>,
     #[serde(default, skip_serializing)]
