@@ -245,7 +245,7 @@ const connectorTypes = [
 function connectorFields(key, entry, agentId) {
   const service = entry.credential_service;
   const credential = service
-    ? link(service, '/settings/accounts/' + encodeURIComponent(service) + '?' + new URLSearchParams({ agent: agentId }))
+    ? link(service, '/settings/accounts/' + encodeURIComponent(service) + (agentId ? '?' + new URLSearchParams({ agent: agentId }) : ''))
     : null;
   const common = [
     ['Credential service', credential],
@@ -319,6 +319,11 @@ async function load() {
       case 'agents': agents(data); break;
       case 'automations': automations(data); break;
       case 'connectors':
+        if (data.shared_connectors) {
+          const group = element('section', undefined, 'gateway-section');
+          group.append(element('h2', 'Shared connectors'), connectorCards({ settings: data.shared_connectors }));
+          content.append(group);
+        }
         if (data.agents.length) agentGroups(data, connectorCards);
         else status.textContent = 'No agents are configured yet.';
         break;

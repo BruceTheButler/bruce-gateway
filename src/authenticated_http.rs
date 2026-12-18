@@ -142,6 +142,7 @@ fn normalize_legacy_connections(value: &mut Value) {
 fn parse(value: Value) -> Result<Connections, &'static str> {
     let connections: Connections =
         serde_json::from_value(value).map_err(|_| "invalid HTTP connection configuration")?;
+    let mut service_origins = BTreeMap::new();
     for (name, connection) in &connections {
         if !identifier(name)
             || origin(&connection.origin).is_none()
@@ -162,6 +163,15 @@ fn parse(value: Value) -> Result<Connections, &'static str> {
             })
         {
             return Err("invalid HTTP connection, origin, routes or account binding");
+        }
+        let destination = origin(&connection.origin)
+            .ok_or("invalid HTTP connection origin")?
+            .origin();
+        if let Some(previous) =
+            service_origins.insert(&connection.credential_service, destination.clone())
+            && previous != destination
+        {
+            return Err("Use a separate credential service for each distinct HTTP origin.");
         }
         if let Some(websocket) = &connection.websocket {
             if !connection.origin.starts_with("https://") {
@@ -857,7 +867,7 @@ mod tests {
         let mut config = fixtures();
         config["catalog"]["credential_query_parameter"] = json!("key");
         db.execute(
-            "INSERT INTO agent_settings VALUES (gateway_agent(),'http_connections', ?1)",
+            "INSERT INTO settings VALUES ('http_connections', ?1)",
             [config.to_string()],
         )
         .unwrap();
@@ -1039,7 +1049,7 @@ mod tests {
         crate::credential_services::seed(&db, "adrian", json!({"shop":{"kind":"cookies"}}));
         crate::credential_services::seed(&db, "family", json!({"shop":{"kind":"cookies"}}));
         db.execute(
-            "INSERT INTO agent_settings VALUES (gateway_agent(),'http_connections', ?1)",
+            "INSERT INTO settings VALUES ('http_connections', ?1)",
             [fixtures().to_string()],
         )
         .unwrap();
@@ -1275,7 +1285,7 @@ mod tests {
         }});
         assert!(parse(config.clone()).is_ok());
         db.execute(
-            "INSERT INTO agent_settings VALUES (gateway_agent(),'http_connections', ?1)",
+            "INSERT INTO settings VALUES ('http_connections', ?1)",
             [config.to_string()],
         )
         .unwrap();

@@ -358,7 +358,7 @@ const TOOL_POLICIES: Setting = Setting {
     web_view: |value| value,
     key: crate::tool_policy::KEY,
     label: "Tool approval policies",
-    description: "Agent-scoped policies keyed by operation. Native tools use their tool name; MCP tools use mcp:<connector>:<tool>. Unlisted operations keep their existing defaults.",
+    description: "Agent-scoped policies keyed by operation. Native tools use their tool name; MCP tools use mcp:<connector>:<tool>. Use mcp-default:<connector> for a connector-wide fallback. Unlisted operations keep their existing defaults.",
     value_schema: |_| json!({"type":"object","additionalProperties":{"type":"object","required":["decision"],"additionalProperties":false,"properties":{"decision":{"enum":["allow","require_approval","reject"]}}}}),
     default_raw: "{}",
     decode: |raw| serde_json::from_str(&raw),
@@ -443,14 +443,8 @@ pub fn http_connections(db: &Connection) -> rusqlite::Result<String> {
 
 #[cfg(test)]
 pub fn mcp_options_for_agent(db: &Connection, agent: &str) -> Result<Value, &'static str> {
-    let raw: Option<String> = db
-        .query_row(
-            "SELECT value FROM agent_settings WHERE agent_id=?1 AND key='mcp_servers'",
-            [agent],
-            |row| row.get(0),
-        )
-        .optional()
-        .map_err(|_| "settings_read_failed")?;
+    let raw =
+        read_setting_for(db, MCP_SERVERS.key, agent, false).map_err(|_| "settings_read_failed")?;
     raw.map_or_else(
         || Ok(MCP_SERVERS.default()),
         |raw| (MCP_SERVERS.decode)(raw).map_err(|_| "settings_decode_failed"),
@@ -466,15 +460,20 @@ pub fn mcp_options(db: &Connection) -> Result<Value, &'static str> {
 
 // Global settings are administered by the primary gateway. The model has a
 // global default, with an optional override owned by a secondary agent.
+pub(crate) fn connector_registry(key: &str) -> bool {
+    matches!(key, "mcp_servers" | "http_connections")
+}
+
 fn global_setting(key: &str) -> bool {
-    matches!(
-        key,
-        "web_settings"
-            | "additional_instructions"
-            | crate::credential_services::KEY
-            | "credential_admin_agents"
-            | "agent_contacts"
-    )
+    connector_registry(key)
+        || matches!(
+            key,
+            "web_settings"
+                | "additional_instructions"
+                | crate::credential_services::KEY
+                | "credential_admin_agents"
+                | "agent_contacts"
+        )
 }
 
 pub(crate) fn writes_global_setting(key: &str, secondary: bool) -> bool {
@@ -908,6 +907,11 @@ fn config_call_inner(
         return json!({"error":"could not read configuration"});
     };
     if let Some(proposal) = proposal {
+        if connector_registry(&key) && current_agent != crate::agents::primary_id() {
+            crate::metrics::configuration_access_on(&db, "connector_admin_required");
+            crate::diagnostics::event("configuration", "propose", "connector_admin_required");
+            return json!({"error":"Manage shared connector definitions from the primary agent."});
+        }
         let previous = stored.as_deref().unwrap_or(setting.default_raw);
         let next = if let Some((id, add)) = &entry {
             if !entry_map(setting.key) {
@@ -1063,12 +1067,15 @@ mod tests {
             origin,
         );
         let id = result["approval_id"].as_i64().expect("pending approval ID");
+        crate::metrics::configuration_access_on(&primary, "connector_admin_required");
         let primary = std::sync::Arc::new(std::sync::Mutex::new(primary));
         let metrics = crate::metrics::scrape(axum::extract::State(primary)).await;
         let body = axum::body::to_bytes(metrics.into_body(), usize::MAX)
             .await
             .unwrap();
         let metrics = std::str::from_utf8(&body).unwrap();
+        assert!(metrics.lines().any(|line| line
+            == "bruce_gateway_configuration_access_total{outcome=\"connector_admin_required\"} 1"));
         for (operation, outcome, count) in
             [("add_entry", "rejected", 2), ("update_entry", "pending", 1)]
         {

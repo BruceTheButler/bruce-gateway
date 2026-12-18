@@ -413,12 +413,26 @@ fn configured_servers(
     Ok(servers)
 }
 
+pub(crate) fn shared_credentials_only(value: &Value) -> bool {
+    value.as_object().is_some_and(|entries| {
+        entries.values().all(|entry| {
+            entry.get("secret_files").is_none_or(|files| {
+                files.is_null() || files.as_object().is_some_and(|files| files.is_empty())
+            })
+        })
+    })
+}
+
 pub(crate) fn valid_approved_options(raw: &str) -> bool {
-    serde_json::from_str(raw)
-        .is_ok_and(|value| configured_servers(value, CONNECTOR_DIR, true).is_ok())
+    serde_json::from_str(raw).is_ok_and(|value| {
+        shared_credentials_only(&value) && configured_servers(value, CONNECTOR_DIR, true).is_ok()
+    })
 }
 
 pub fn encode_options(value: Value, _: &[String]) -> Result<String, &'static str> {
+    if !shared_credentials_only(&value) {
+        return Err("Shared MCP connectors require managed credentials instead of secret files.");
+    }
     let raw = value.to_string();
     configured_servers(value, CONNECTOR_DIR, false)?;
     Ok(raw)
@@ -862,9 +876,7 @@ impl Server {
             .ok();
         self.tools.values().filter_map(move |tool| {
             let operation = format!("mcp:{}:{}", self.name, tool.name);
-            let policy = rules
-                .as_ref()?
-                .get(&operation)
+            let policy = crate::tool_policy::matching_rule(rules.as_ref()?, &operation)
                 .map(|rule| rule.decision)
                 .unwrap_or_else(|| self.tool_policy(&tool.name));
             if policy == ToolPolicy::Reject {

@@ -85,10 +85,10 @@ mod tests {
             "on": {"executable":"on"},
             "plain": {"url":"https://example.test/mcp"},
         });
-        for table in ["settings", "agent_settings"] {
+        {
             let raw: String = db
                 .query_row(
-                    &format!("SELECT value FROM {table} WHERE key='mcp_servers'"),
+                    "SELECT value FROM settings WHERE key='mcp_servers'",
                     [],
                     |row| row.get(0),
                 )
@@ -100,6 +100,88 @@ mod tests {
             assert!(crate::mcp::valid_approved_options(&raw));
         }
         assert!(!crate::mcp::valid_approved_options(&old.to_string()));
+    }
+
+    #[test]
+    fn global_connectors_preserve_agent_mcp_permissions() {
+        let db = Connection::open_in_memory().unwrap();
+        configure(&db, "primary").unwrap();
+        run_migrations(&db, &migrations::ALL[..24]).unwrap();
+        db.execute_batch(
+            r#"INSERT INTO agent_settings VALUES
+            ('primary','mcp_servers','{"grafana":{"executable":"grafana"}}'),
+            ('family','mcp_servers','{"grafana":{"executable":"grafana","allow_tools":["read","*"],"default_tool_policy":null,"enabled":true},"paprika":{"executable":"paprika","allow_tools":null}}'),
+            ('family','http_connections','{"ha":{"origin":"https://ha.example","credential_service":"ha","routes":[{"method":"GET","path":"/api/*"}]}}'),
+            ('family','tool_policies','{"mcp:grafana:read":{"decision":"require_approval"},"mcp:grafana:*":{"decision":"allow"},"mcp:paprika:*":{"decision":"reject"}}');"#,
+        ).unwrap();
+        migrate(&db).unwrap();
+
+        let primary = crate::model::mcp_options_for_agent(&db, "primary").unwrap();
+        let family = crate::model::mcp_options_for_agent(&db, "family").unwrap();
+        assert_eq!(primary, family);
+        assert_eq!(
+            family["grafana"],
+            serde_json::json!({"executable":"grafana"})
+        );
+        let http = crate::model::http_connections(&db).unwrap();
+        assert!(http.contains("https://ha.example"));
+
+        use crate::tool_policy::{ToolPolicy, matching_rule};
+        let raw = crate::model::read_setting_for(&db, "tool_policies", "family", true)
+            .unwrap()
+            .unwrap();
+        let rules = serde_json::from_str(&raw).unwrap();
+        assert_eq!(
+            matching_rule(&rules, "mcp:grafana:read").unwrap().decision,
+            ToolPolicy::RequireApproval
+        );
+        assert_eq!(
+            matching_rule(&rules, "mcp:grafana:tool:write")
+                .unwrap()
+                .decision,
+            ToolPolicy::Reject
+        );
+        assert!(matching_rule(&rules, "mcp:paprika:read").is_none());
+        assert_eq!(
+            matching_rule(&rules, "mcp:grafana:*").unwrap().decision,
+            ToolPolicy::Allow
+        );
+    }
+
+    #[test]
+    fn conflicting_connector_definitions_leave_the_migration_unapplied() {
+        let db = Connection::open_in_memory().unwrap();
+        configure(&db, "primary").unwrap();
+        run_migrations(&db, &migrations::ALL[..24]).unwrap();
+        db.execute_batch(
+            r#"INSERT INTO agent_settings VALUES
+            ('primary','mcp_servers','{"reports":{"executable":"reports"}}'),
+            ('family','mcp_servers','{"reports":{"executable":"other"}}');"#,
+        )
+        .unwrap();
+        assert!(migrate(&db).is_err());
+        let rows: i64 = db
+            .query_row(
+                "SELECT count(*) FROM agent_settings WHERE key='mcp_servers'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(rows, 2);
+    }
+
+    #[test]
+    fn global_http_migration_rejects_cross_origin_credential_reuse() {
+        let db = Connection::open_in_memory().unwrap();
+        configure(&db, "primary").unwrap();
+        run_migrations(&db, &migrations::ALL[..24]).unwrap();
+        db.execute_batch(
+            r#"INSERT INTO agent_settings VALUES
+            ('primary','http_connections','{"one":{"origin":"https://one.example","credential_service":"reports","routes":[{"method":"GET","path":"/reports"}]}}'),
+            ('family','http_connections','{"two":{"origin":"https://two.example","credential_service":"reports","routes":[{"method":"GET","path":"/reports"}]}}');"#,
+        ).unwrap();
+        assert!(migrate(&db).is_err());
+        assert_eq!(crate::model::http_connections(&db).unwrap(), "{}");
     }
 
     #[test]
@@ -270,7 +352,7 @@ mod tests {
         assert!(mcp["reports"].get("oauth").is_none());
         let raw: String = db
             .query_row(
-                "SELECT value FROM agent_settings WHERE key='http_connections'",
+                "SELECT value FROM settings WHERE key='http_connections'",
                 [],
                 |row| row.get(0),
             )
@@ -313,20 +395,18 @@ mod tests {
 
         migrate(&db).unwrap();
 
-        let value = |agent, key| {
+        let value = |key| {
             let raw: String = db
-                .query_row(
-                    "SELECT value FROM agent_settings WHERE agent_id=?1 AND key=?2",
-                    [agent, key],
-                    |row| row.get(0),
-                )
+                .query_row("SELECT value FROM settings WHERE key=?1", [key], |row| {
+                    row.get(0)
+                })
                 .unwrap();
             serde_json::from_str::<serde_json::Value>(&raw).unwrap()
         };
-        let mcp = value("primary", "mcp_servers");
+        let mcp = value("mcp_servers");
         assert!(mcp["metrics"].get("linked_token").is_none());
         assert!(crate::mcp::encode_options(mcp, &[]).is_ok());
-        let http = value("secondary", "http_connections");
+        let http = value("http_connections");
         assert!(http.get("old").is_none());
         assert_eq!(
             http["keep"]["routes"],

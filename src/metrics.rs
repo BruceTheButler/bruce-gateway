@@ -57,9 +57,11 @@ pub(crate) fn record_connector_proposal(db: &Connection, operation: &str, outcom
 }
 
 pub(crate) fn configuration_access(db: &Db, outcome: &'static str) {
+    configuration_access_on(&db.lock().expect("db lock"), outcome);
+}
+
+pub(crate) fn configuration_access_on(db: &Connection, outcome: &'static str) {
     if db
-        .lock()
-        .expect("db lock")
         .execute(
             "INSERT INTO configuration_access_metrics VALUES (?1,1)
          ON CONFLICT(outcome) DO UPDATE SET count=count+1",
@@ -80,7 +82,13 @@ fn configuration_access_metrics(db: &Connection, registry: &Registry) -> rusqlit
         &["outcome"],
     )
     .unwrap();
-    for outcome in ["allowed", "requires_approval", "rejected", "policy_error"] {
+    for outcome in [
+        "allowed",
+        "requires_approval",
+        "rejected",
+        "policy_error",
+        "connector_admin_required",
+    ] {
         let count = db.query_row(
             "SELECT COALESCE((SELECT count FROM configuration_access_metrics WHERE outcome=?1),0)",
             [outcome],

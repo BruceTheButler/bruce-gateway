@@ -184,6 +184,11 @@ fn snapshot(
     if page == "agents" {
         data["deployment_sandbox_image"] = json!(crate::sandbox::deployment_image());
     }
+    if page == "connectors" && (viewer.admin || !viewer.admitted.is_empty()) {
+        let mut values = crate::model::overview_settings(db, primary, false, true)?;
+        values.retain(|key, _| crate::model::connector_registry(key));
+        data["shared_connectors"] = json!(values);
+    }
     if page == "configuration" && viewer.admin {
         data["settings"] = json!(crate::model::overview_settings(db, primary, false, true)?);
     }
@@ -240,7 +245,7 @@ mod tests {
             ).unwrap();
         }
         db.execute(
-            "INSERT INTO agent_settings VALUES ('open','mcp_servers',?1)",
+            "INSERT INTO settings VALUES ('mcp_servers',?1)",
             [json!({"reports":{"url":"https://example.com/PRIVATE_URL","env":{"TOKEN":"PRIVATE_ENV"},"allow_tools":["read_reports"]}}).to_string()],
         ).unwrap();
         let ids = BTreeSet::from(["open".into(), "closed".into()]);
@@ -302,7 +307,7 @@ mod tests {
         );
         let connectors = get("connectors", false);
         assert_eq!(
-            connectors["agents"][1]["settings"]["mcp_servers"]["reports"]["default_tool_policy"],
+            connectors["shared_connectors"]["mcp_servers"]["reports"]["default_tool_policy"],
             "reject"
         );
         for result in [jobs, connectors, get("overview", false)] {

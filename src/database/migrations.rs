@@ -40,6 +40,7 @@ pub(super) const ALL: &[super::Migration] = &[
     )
     },
     version_024,
+    version_025,
 ];
 
 fn version_021(db: &Connection) -> rusqlite::Result<()> {
@@ -484,4 +485,140 @@ fn version_024(db: &Connection) -> rusqlite::Result<()> {
         UNIQUE(source_agent, source_turn, request_key)
     ); CREATE TABLE agent_contact_metrics (outcome TEXT PRIMARY KEY, count INTEGER NOT NULL)",
     )
+}
+
+fn version_025(db: &Connection) -> rusqlite::Result<()> {
+    use rusqlite::OptionalExtension;
+    use serde_json::{Map, Value, json};
+
+    fn decode(raw: String) -> rusqlite::Result<Map<String, Value>> {
+        serde_json::from_str(&raw)
+            .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))
+    }
+
+    fn normalize_mcp(definition: &mut Value) {
+        if let Some(entry) = definition.as_object_mut()
+            && entry.get("enabled") == Some(&Value::Bool(true))
+        {
+            entry.remove("enabled");
+        }
+    }
+
+    db.execute_batch(
+        "UPDATE config_approvals SET status='stale'
+         WHERE setting_key IN ('mcp_servers','http_connections') AND status='pending'",
+    )?;
+
+    for key in ["mcp_servers", "http_connections"] {
+        let mut definitions = db
+            .query_row("SELECT value FROM settings WHERE key=?1", [key], |row| {
+                row.get(0)
+            })
+            .optional()?
+            .map(decode)
+            .transpose()?
+            .unwrap_or_default();
+        if key == "mcp_servers" {
+            definitions.values_mut().for_each(normalize_mcp);
+        }
+        let mut query = db.prepare("SELECT agent_id,value FROM agent_settings WHERE key=?1")?;
+        let rows = query.query_map([key], |row| Ok((row.get::<_, String>(0)?, row.get(1)?)))?;
+        for row in rows {
+            let (agent, raw) = row?;
+            let mut policies = db
+                .query_row(
+                    "SELECT value FROM agent_settings WHERE agent_id=?1 AND key='tool_policies'",
+                    [&agent],
+                    |row| row.get(0),
+                )
+                .optional()?
+                .map(decode)
+                .transpose()?
+                .unwrap_or_default();
+            let original_policies = policies.clone();
+            for (name, mut definition) in decode(raw)? {
+                if key == "mcp_servers" {
+                    normalize_mcp(&mut definition);
+                    let entry = definition
+                        .as_object_mut()
+                        .ok_or(rusqlite::Error::InvalidQuery)?;
+                    let default = entry
+                        .remove("default_tool_policy")
+                        .filter(|value| !value.is_null());
+                    let overrides = entry.remove("tool_policies");
+                    let allow = entry.remove("allow_tools").filter(|value| !value.is_null());
+                    let fallback = format!("mcp-default:{name}");
+                    if let Some(default) =
+                        default.or_else(|| allow.as_ref().map(|_| json!("reject")))
+                    {
+                        policies.insert(fallback, json!({"decision":default}));
+                    } else {
+                        policies.remove(&fallback);
+                    }
+                    if let Some(Value::Object(overrides)) = overrides {
+                        for (tool, decision) in overrides {
+                            policies
+                                .entry(format!("mcp:{name}:{tool}"))
+                                .or_insert(json!({"decision":decision}));
+                        }
+                    }
+                    if let Some(Value::Array(allow)) = allow {
+                        for tool in allow {
+                            let tool = tool.as_str().ok_or(rusqlite::Error::InvalidQuery)?;
+                            policies
+                                .entry(format!("mcp:{name}:{tool}"))
+                                .or_insert(json!({"decision":"allow"}));
+                        }
+                    }
+                }
+                if definitions
+                    .get(&name)
+                    .is_some_and(|existing| existing != &definition)
+                {
+                    crate::diagnostics::detail(
+                        "connectors",
+                        "migration",
+                        "conflicting_connector_definitions",
+                        format_args!("registry={key} connector={}", json!(name)),
+                    );
+                    return Err(rusqlite::Error::InvalidQuery);
+                }
+                definitions.insert(name, definition);
+            }
+            if policies != original_policies {
+                db.execute(
+                    "INSERT INTO agent_settings VALUES (?1,'tool_policies',?2)
+                     ON CONFLICT(agent_id,key) DO UPDATE SET value=excluded.value",
+                    rusqlite::params![agent, Value::Object(policies).to_string()],
+                )?;
+            }
+        }
+        let definitions = Value::Object(definitions);
+        if key == "http_connections"
+            && crate::authenticated_http::encode(definitions.clone(), &[]).is_err()
+        {
+            crate::diagnostics::event("connectors", "migration", "invalid_shared_http_registry");
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+        if key == "mcp_servers" && !crate::mcp::shared_credentials_only(&definitions) {
+            crate::diagnostics::event(
+                "connectors",
+                "migration",
+                "legacy_secret_files_require_migration",
+            );
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+        if definitions
+            .as_object()
+            .is_some_and(|entries| !entries.is_empty())
+        {
+            db.execute(
+                "INSERT INTO settings VALUES (?1,?2)
+                 ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                rusqlite::params![key, definitions.to_string()],
+            )?;
+        }
+        db.execute("DELETE FROM agent_settings WHERE key=?1", [key])?;
+    }
+    Ok(())
 }

@@ -33,13 +33,27 @@ pub(crate) fn configuration_fallback() -> ToolPolicy {
     }
 }
 
+pub(crate) fn matching_rule<'a>(
+    rules: &'a std::collections::BTreeMap<String, Rule>,
+    operation: &str,
+) -> Option<&'a Rule> {
+    if let Some((connector, _)) = operation
+        .strip_prefix("mcp:")
+        .and_then(|value| value.split_once(':'))
+    {
+        return rules
+            .get(operation)
+            .or_else(|| rules.get(&format!("mcp-default:{connector}")));
+    }
+    rules.get(operation)
+}
+
 pub(crate) fn resolve(
     db: &crate::Db,
     operation: &str,
     fallback: ToolPolicy,
 ) -> Result<ToolPolicy, &'static str> {
-    Ok(rules(db)?
-        .get(operation)
+    Ok(matching_rule(&rules(db)?, operation)
         .map(|rule| rule.decision)
         .unwrap_or(fallback))
 }
