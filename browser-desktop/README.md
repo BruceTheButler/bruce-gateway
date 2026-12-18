@@ -28,3 +28,13 @@ The gateway ships Playwright's [Docker seccomp profile](https://github.com/micro
 to allow Chrome's unprivileged user namespace sandbox. The target host
 must also permit unprivileged user namespaces. The container runs as
 UID 1000 and never passes Chrome's no-sandbox option.
+
+Use `tabs` to get the tab ID, then use the `devtools` action with `tab`,
+`method` and optional `params`. Each call sends one Chrome DevTools Protocol
+command to that tab and returns its result. The connection closes after each
+command, so commands that depend on event subscriptions across calls need a
+persistent CDP client. The same tab remains available to the UI controls.
+Deploy a matching gateway and browser image to enable the action.
+
+The gateway exports `bruce_gateway_browser_devtools_commands_total` with
+`success` and `failure` outcomes for commands submitted to an enabled browser.

@@ -3,6 +3,7 @@
 
 import base64
 import json
+import re
 import subprocess
 import sys
 import urllib.request
@@ -11,6 +12,11 @@ from urllib.parse import urlsplit
 import websocket
 
 WIDTH, HEIGHT = 1600, 1000
+DEVTOOLS_RESULT_LIMIT = 256 * 1024
+
+
+class CommandRejected(ValueError):
+    pass
 
 
 def xdotool(*args):
@@ -30,7 +36,7 @@ def tabs():
         return [tab for tab in json.load(response) if tab["type"] == "page"]
 
 
-def cdp(tab_id, method, params):
+def cdp(tab_id, method, params, *, strict=False):
     tab = next(tab for tab in tabs() if tab["id"] == tab_id)
     connection = websocket.create_connection(tab["webSocketDebuggerUrl"],
                                              timeout=5, suppress_origin=True)
@@ -40,14 +46,54 @@ def cdp(tab_id, method, params):
             message = json.loads(connection.recv())
             if message.get("id") == 1:
                 if "error" in message:
-                    raise ValueError("Chrome rejected the action")
+                    raise CommandRejected("Chrome rejected the action")
+                if strict and not isinstance(message.get("result"), dict):
+                    raise ValueError("Invalid Chrome reply")
                 return message.get("result", {})
     finally:
         connection.close()
 
 
+def devtools(action):
+    tab = action.get("tab")
+    method = action.get("method")
+    params = action.get("params", {})
+    if (
+        not isinstance(tab, str)
+        or not isinstance(method, str)
+        or not re.fullmatch(r"[A-Za-z]+\.[A-Za-z][A-Za-z0-9]*", method)
+        or not isinstance(params, dict)
+    ):
+        return {"ok": False, "reason": "invalid_devtools_command"}
+    if method == "Page.navigate":
+        url = params.get("url")
+        try:
+            allowed = isinstance(url, str) and urlsplit(url).scheme in ("http", "https")
+        except ValueError:
+            allowed = False
+        if not allowed:
+            return {"ok": False, "reason": "invalid_devtools_command"}
+    try:
+        result = cdp(tab, method, params, strict=True)
+    except CommandRejected:
+        return {"ok": False, "reason": "devtools_command_rejected"}
+    except StopIteration:
+        return {"ok": False, "reason": "devtools_tab_unavailable"}
+    except (TimeoutError, websocket.WebSocketTimeoutException):
+        return {"ok": False, "reason": "devtools_timeout"}
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return {"ok": False, "reason": "invalid_devtools_reply"}
+    except (OSError, websocket.WebSocketException):
+        return {"ok": False, "reason": "devtools_connection_failed"}
+    if len(json.dumps(result)) > DEVTOOLS_RESULT_LIMIT:
+        return {"ok": False, "reason": "devtools_result_too_large"}
+    return {"ok": True, "result": result}
+
+
 def execute(action):
     operation = action["action"]
+    if operation == "devtools":
+        return devtools(action)
     if operation == "screenshot":
         image = subprocess.run(
             ["import", "-window", "root", "-quality", "70", "jpeg:-"],

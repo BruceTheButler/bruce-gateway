@@ -297,7 +297,7 @@ fn mcp_discovery_metrics(
             }
         }
         let count = buckets.iter().sum();
-        counter.with_label_values(&[outcome]).inc_by(count);
+        counter.with_label_values(&[outcome]).inc_by(count as u64);
         let mut histogram = Histogram::default();
         histogram.set_sample_count(count);
         histogram.set_sample_sum(seconds);
@@ -489,6 +489,43 @@ fn credential_service_read_metrics(db: &Connection, registry: &Registry) -> rusq
     Ok(())
 }
 
+pub(crate) fn browser_devtools(db: &Db, succeeded: bool) {
+    let outcome = if succeeded { "success" } else { "failure" };
+    if db
+        .lock()
+        .expect("db lock")
+        .execute(
+            "INSERT INTO browser_devtools_metrics VALUES (?1,1)
+         ON CONFLICT(outcome) DO UPDATE SET count=count+1",
+            [outcome],
+        )
+        .is_err()
+    {
+        diagnostics::event("metrics", "record_browser_devtools", "sqlite_error");
+    }
+}
+
+fn browser_devtools_metrics(db: &Connection, registry: &Registry) -> rusqlite::Result<()> {
+    let counter = prometheus::IntCounterVec::new(
+        Opts::new(
+            "bruce_gateway_browser_devtools_commands_total",
+            "DevTools command outcomes across gateway workers.",
+        ),
+        &["outcome"],
+    )
+    .unwrap();
+    for outcome in ["success", "failure"] {
+        let count: i64 = db.query_row(
+            "SELECT COALESCE((SELECT count FROM browser_devtools_metrics WHERE outcome=?1),0)",
+            [outcome],
+            |row| row.get(0),
+        )?;
+        counter.with_label_values(&[outcome]).inc_by(count as u64);
+    }
+    registry.register(Box::new(counter)).unwrap();
+    Ok(())
+}
+
 pub(crate) async fn scrape(State(db): State<Db>) -> Response {
     crate::voice::init_metrics();
     LazyLock::force(&BUILD);
@@ -521,6 +558,7 @@ pub(crate) async fn scrape(State(db): State<Db>) -> Response {
         mcp_tool_result_metrics(&db, &registry)?;
         let discovery = mcp_discovery_metrics(&db, &registry)?;
         credential_request_metrics(&db, &registry)?;
+        browser_devtools_metrics(&db, &registry)?;
         connector_proposal_metrics(&db, &registry)?;
         automation_metrics(&db, &registry)?;
         if let Err(error) = credential_service_read_metrics(&db, &registry) {

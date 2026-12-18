@@ -52,12 +52,12 @@ pub fn tool(db: &crate::Db) -> Option<Value> {
     configuration(db)?;
     Some(json!({
         "type":"function","name":"browser_desktop",
-        "description":"Use the agent's persistent Chrome desktop. open starts it and returns the SSH tunnel target port. screenshot, click, drag, scroll, type and key control the desktop. tabs, navigate, read and focus use the same Chrome session. Stop browser work when the user asks to take over.",
+        "description":"Use the agent's persistent Chrome desktop. open starts it and returns the SSH tunnel target port. screenshot, click, drag, scroll, type and key control the desktop. tabs, navigate, read and focus use the same Chrome session. devtools sends one Chrome DevTools Protocol command (method and optional params) to a tab from tabs. Stop browser work when the user asks to take over.",
         "inputSchema":{"type":"object","required":["action"],"properties":{
-            "action":{"type":"string","enum":["open","screenshot","click","drag","scroll","type","key","tabs","navigate","read","focus"]},
+            "action":{"type":"string","enum":["open","screenshot","click","drag","scroll","type","key","tabs","navigate","read","focus","devtools"]},
             "x":{"type":"integer"},"y":{"type":"integer"},"to_x":{"type":"integer"},"to_y":{"type":"integer"},
             "steps":{"type":"integer"},"text":{"type":"string"},"key":{"type":"string"},
-            "tab":{"type":"string"},"url":{"type":"string"}
+            "tab":{"type":"string"},"url":{"type":"string"},"method":{"type":"string"},"params":{"type":"object"}
         },"additionalProperties":false}
     }))
 }
@@ -178,7 +178,7 @@ async fn control(name: &str, args: &Value) -> io::Result<Value> {
     input.write_all(args.to_string().as_bytes()).await?;
     drop(input);
     let output = checked(timeout(Duration::from_secs(18), child.wait_with_output()).await??)?;
-    serde_json::from_slice(&output).map_err(io::Error::other)
+    serde_json::from_slice(&output).map_err(|_| io::ErrorKind::InvalidData.into())
 }
 
 pub async fn call(db: &crate::Db, args: &Value) -> Value {
@@ -219,7 +219,29 @@ pub async fn call(db: &crate::Db, args: &Value) -> Value {
         }
         let result = control(&name, args)
             .await
-            .map_err(|_| "action_transport_failed")?;
+            .map_err(|error| match error.kind() {
+                io::ErrorKind::TimedOut => "action_timeout",
+                io::ErrorKind::InvalidData => "invalid_controller_reply",
+                _ => "action_transport_failed",
+            })?;
+        if args["action"] == "devtools" {
+            if result["ok"] == true && result["result"].is_object() {
+                return Ok(json!({"ok":true, "result":result["result"]}));
+            }
+            if result["ok"] != false {
+                return Err("invalid_controller_reply");
+            }
+            return Err(match result["reason"].as_str() {
+                Some("invalid_devtools_command") => "invalid_devtools_command",
+                Some("devtools_command_rejected") => "devtools_command_rejected",
+                Some("devtools_result_too_large") => "devtools_result_too_large",
+                Some("devtools_tab_unavailable") => "devtools_tab_unavailable",
+                Some("devtools_timeout") => "devtools_timeout",
+                Some("invalid_devtools_reply") => "invalid_devtools_reply",
+                Some("devtools_connection_failed") => "devtools_connection_failed",
+                _ => "invalid_controller_reply",
+            });
+        }
         if result.get("content").is_some() {
             return crate::mcp::project_tool_result(&result);
         }
@@ -229,8 +251,53 @@ pub async fn call(db: &crate::Db, args: &Value) -> Value {
         Ok(result)
     }
     .await;
+    report_outcome(db, args["action"] == "devtools", outcome)
+}
+
+fn report_outcome(db: &crate::Db, devtools: bool, outcome: Result<Value, &'static str>) -> Value {
+    if devtools {
+        crate::metrics::browser_devtools(db, outcome.is_ok());
+    }
     outcome.unwrap_or_else(|reason| {
         crate::diagnostics::event("browser_desktop", "tool_call", reason);
         json!({"error":format!("Browser desktop request failed ({reason})")})
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn devtools_outcomes_reach_metrics_and_diagnostics() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        crate::database::configure(&conn, "adrian").unwrap();
+        crate::database::migrate(&conn).unwrap();
+        let db = std::sync::Arc::new(std::sync::Mutex::new(conn));
+        let rejected = crate::diagnostics::TURN
+            .scope(42, async {
+                report_outcome(&db, true, Err("devtools_command_rejected"))
+            })
+            .await;
+        assert_eq!(
+            rejected,
+            json!({"error":"Browser desktop request failed (devtools_command_rejected)"})
+        );
+        for reason in ["devtools_timeout", "invalid_devtools_reply"] {
+            crate::diagnostics::TURN
+                .scope(42, async { report_outcome(&db, true, Err(reason)) })
+                .await;
+        }
+        report_outcome(&db, true, Ok(json!({"ok":true})));
+        let response = crate::metrics::scrape(axum::extract::State(db)).await;
+        let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let body = std::str::from_utf8(&body).unwrap();
+        for (outcome, count) in [("success", 1), ("failure", 3)] {
+            assert!(body.contains(&format!(
+                "bruce_gateway_browser_devtools_commands_total{{outcome=\"{outcome}\"}} {count}"
+            )));
+        }
+    }
 }

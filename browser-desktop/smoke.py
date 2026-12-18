@@ -40,6 +40,15 @@ try:
         time.sleep(0.5)
         return "Ready" in control("read", tab=tab).get("text", "")
     until(ready)
+    reply = control("devtools", tab=tab, method="Runtime.evaluate",
+                    params={"expression": "document.querySelector('button').textContent",
+                            "returnByValue": True})
+    assert reply["result"]["result"]["value"] == "Ready", reply
+    rejected = control("devtools", tab=tab, method="Runtime.noSuchMethod")
+    assert rejected == {"ok": False, "reason": "devtools_command_rejected"}
+    blocked = control("devtools", tab=tab, method="Page.navigate",
+                      params={"url": "file:///tmp/"})
+    assert blocked == {"ok": False, "reason": "invalid_devtools_command"}
     control("focus", tab=tab)
     first = control("screenshot")["content"][1]
     assert first["mimeType"] == "image/jpeg"
