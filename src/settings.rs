@@ -330,9 +330,10 @@ impl Web {
 
     async fn directory_names(
         &self,
-    ) -> ResultWeb<std::collections::BTreeMap<(String, String), String>> {
-        let (workspace, members) = self.directory().await?;
-        Ok(members
+        agent: &str,
+    ) -> ResultWeb<(String, std::collections::BTreeMap<String, String>)> {
+        let (workspace, members) = self.directory(agent).await?;
+        let names = members
             .into_iter()
             .filter_map(|member| {
                 let name = if member.real_name.is_empty() {
@@ -340,17 +341,15 @@ impl Web {
                 } else {
                     member.real_name
                 };
-                (!name.is_empty()).then_some(((workspace.clone(), member.id), name))
+                (!name.is_empty()).then_some((member.id, name))
             })
-            .collect())
+            .collect();
+        Ok((workspace, names))
     }
 
-    async fn directory(&self) -> ResultWeb<(String, Vec<Member>)> {
-        let binding = crate::slack_connection::load(
-            &self.app.db.lock().expect("db lock"),
-            &crate::agents::id(),
-        )
-        .map_err(|_| DATABASE)?;
+    async fn directory(&self, agent: &str) -> ResultWeb<(String, Vec<Member>)> {
+        let binding = crate::slack_connection::load(&self.app.db.lock().expect("db lock"), agent)
+            .map_err(|_| DATABASE)?;
         let (workspace, api) = match binding {
             Some(binding) => (
                 binding.workspace,
@@ -360,12 +359,17 @@ impl Web {
                 )
                 .map_err(|_| DIRECTORY)?,
             ),
-            None if !self.app.workspace.is_empty() => {
+            None if agent == crate::agents::id() && !self.app.workspace.is_empty() => {
                 (self.app.workspace.clone(), self.slack.clone())
             }
             None => return Err((StatusCode::CONFLICT, "slack_not_connected")),
         };
-        let mut members = self.directory_using(&api, &workspace).await?;
+        let members = self.directory_using(&api, &workspace).await?;
+        Ok((workspace, members))
+    }
+
+    async fn identity_directory(&self) -> ResultWeb<(String, Vec<Member>)> {
+        let (workspace, mut members) = self.directory(&crate::agents::id()).await?;
         members.retain(|member| !member.is_bot && !member.is_app_user);
         Ok((workspace, members))
     }
@@ -440,7 +444,7 @@ impl Web {
                 }
                 Ok(true) => {}
             }
-            let (workspace, directory) = match self.directory().await {
+            let (workspace, directory) = match self.identity_directory().await {
                 Ok(directory) => directory,
                 Err((_, reason)) => {
                     eprintln!("component=settings operation=resolve_slack reason={reason}");
@@ -894,7 +898,7 @@ async fn list(State(web): State<Web>, headers: HeaderMap) -> Response {
     reply(async {
         let (config, claims) = web.authenticate(&headers).await?;
         let admin = config.admins.contains(&claims.email);
-        let directory = if admin { Some(web.directory().await) } else { None };
+        let directory = if admin { Some(web.identity_directory().await) } else { None };
         let workspace = web.workspace();
         let mut db = web.app.db.lock().expect("db lock");
         record_login(&mut db, &claims).map_err(|_| DATABASE)?;
@@ -955,7 +959,7 @@ async fn save(
         if input.is_empty() || input.len() > 80 || !input.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)) {
             return Err((StatusCode::BAD_REQUEST, "invalid_slack_username"));
         }
-        let (workspace, members) = web.directory().await?;
+        let (workspace, members) = web.identity_directory().await?;
         let member = find_member(&members, input)?;
         if member.is_none() && slack_id(input) {
             return Err((StatusCode::BAD_REQUEST, "unknown_slack_member"));

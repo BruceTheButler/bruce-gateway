@@ -90,29 +90,29 @@ async fn resolve_names(web: &Web, data: &mut Value) {
     let Some(agents) = data["agents"].as_array_mut() else {
         return;
     };
-    if !agents.iter().any(|agent| {
-        agent["people"]
-            .as_array()
-            .is_some_and(|people| !people.is_empty())
-    }) {
-        return;
-    }
-    let names = match web.directory_names().await {
-        Ok(names) => names,
-        Err((_, reason)) => {
-            eprintln!("component=settings operation=overview_directory reason={reason}");
-            return;
-        }
-    };
-    for person in agents
-        .iter_mut()
-        .filter_map(|agent| agent["people"].as_array_mut())
-        .flatten()
-    {
-        if let (Some(team), Some(id)) = (person["team"].as_str(), person["id"].as_str())
-            && let Some(name) = names.get(&(team.to_owned(), id.to_owned()))
-        {
-            person["name"] = json!(name);
+    for agent in agents {
+        let Some(agent_id) = agent["id"].as_str().map(str::to_owned) else {
+            continue;
+        };
+        let Some(people) = agent["people"]
+            .as_array_mut()
+            .filter(|people| !people.is_empty())
+        else {
+            continue;
+        };
+        let (workspace, names) = match web.directory_names(&agent_id).await {
+            Ok(directory) => directory,
+            Err((_, reason)) => {
+                crate::diagnostics::event("settings", "overview_directory", reason);
+                continue;
+            }
+        };
+        for person in people {
+            if person["team"].as_str() == Some(workspace.as_str())
+                && let Some(name) = person["id"].as_str().and_then(|id| names.get(id))
+            {
+                person["name"] = json!(name);
+            }
         }
     }
 }
