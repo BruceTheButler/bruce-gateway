@@ -180,8 +180,9 @@ upstream tool name in `tool_policies`. The choices are `allow`,
 
 Rejected tools are hidden and blocked. Every approval-required call posts
 its connector, tool and complete arguments in the originating Slack thread
-and waits up to five minutes for a decision. A denial, expiry, failed card
-delivery, or connector registration change blocks the call. Arguments that
+and waits without a time limit while the turn is active. A denial, cancellation
+of the waiting turn, failed card delivery, or connector registration change
+blocks the call. Arguments that
 cannot fit in the Slack card are rejected. Use connector-managed credentials
 to keep secrets out of call arguments.
 

@@ -532,7 +532,12 @@ impl Drop for PendingToolCall<'_> {
                 |row| row.get::<_, bool>(0),
             )?;
             if pending {
-                resolve(&tx, self.id, "stale", "This tool approval request expired.")?;
+                resolve(
+                    &tx,
+                    self.id,
+                    "stale",
+                    "This tool approval request was cancelled because the waiting turn ended.",
+                )?;
             }
             tx.commit()
         })();
@@ -728,44 +733,37 @@ async fn await_call_approval(
         db,
         id: queue().map_err(db_error)?,
     };
-    let decision = tokio::time::timeout(std::time::Duration::from_secs(300), async {
-        loop {
-            let (status, delivery): (String, String) = db
-                .lock()
-                .expect("db lock")
-                .query_row(
-                    "SELECT a.status,o.state FROM config_approvals a
-                 JOIN outbox o ON a.outbox_id=o.id WHERE a.id=?1",
-                    [pending.id],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
-                )
-                .map_err(db_error)?;
-            match (status.as_str(), delivery.as_str()) {
-                ("approved", _) => return Ok(()),
-                ("denied", _) => {
-                    return Err(("approval_denied", "The tool call was denied in Slack."));
-                }
-                ("pending", "failed" | "unknown") => {
-                    return Err((
-                        "approval_delivery_failed",
-                        "Slack approval card delivery could not be confirmed.",
-                    ));
-                }
-                ("pending", _) => tokio::time::sleep(std::time::Duration::from_millis(250)).await,
-                _ => {
-                    return Err((
-                        "approval_inactive",
-                        "The tool approval is no longer active.",
-                    ));
-                }
+    loop {
+        let (status, delivery): (String, String) = db
+            .lock()
+            .expect("db lock")
+            .query_row(
+                "SELECT a.status,o.state FROM config_approvals a
+             JOIN outbox o ON a.outbox_id=o.id WHERE a.id=?1",
+                [pending.id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .map_err(db_error)?;
+        match (status.as_str(), delivery.as_str()) {
+            ("approved", _) => return Ok(()),
+            ("denied", _) => {
+                return Err(("approval_denied", "The tool call was denied in Slack."));
+            }
+            ("pending", "failed" | "unknown") => {
+                return Err((
+                    "approval_delivery_failed",
+                    "Slack approval card delivery could not be confirmed.",
+                ));
+            }
+            ("pending", _) => tokio::time::sleep(std::time::Duration::from_millis(250)).await,
+            _ => {
+                return Err((
+                    "approval_inactive",
+                    "The tool approval is no longer active.",
+                ));
             }
         }
-    })
-    .await;
-    decision.unwrap_or(Err((
-        "approval_timeout",
-        "The tool approval request expired after five minutes.",
-    )))
+    }
 }
 
 pub async fn run_pushes(db: crate::Db) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
