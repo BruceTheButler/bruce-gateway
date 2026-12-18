@@ -22,6 +22,7 @@
     "scopes": {
       "bot": [
         "assistant:write",
+        "app_mentions:read",
         "chat:write",
         "channels:read",
         "channels:history",
@@ -59,7 +60,19 @@
         "message.im",
         "message.channels",
         "message.groups",
-        "agent_session_stopped"
+        "agent_session_stopped",
+        "app_context_changed",
+        "app_home_opened",
+        "agent_session_title_changed",
+        "app_mention",
+        "message.mpim",
+        "reaction_added",
+        "reaction_removed",
+        "channel_rename",
+        "member_joined_channel",
+        "member_left_channel",
+        "pin_added",
+        "pin_removed"
       ]
     },
     "token_rotation_enabled": false
