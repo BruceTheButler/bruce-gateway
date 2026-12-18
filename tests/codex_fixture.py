@@ -78,6 +78,8 @@ def serve():
                   origins={}, layers=None)
         elif method == "thread/start":
             assert initialized
+            for tool in params["dynamicTools"]:
+                assert isinstance(tool.get("inputSchema"), dict), tool["name"]
             guidance = params["developerInstructions"]
             delegated = not worker and params["ephemeral"]
             if worker:

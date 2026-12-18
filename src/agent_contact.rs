@@ -8,10 +8,10 @@ pub fn tool() -> Value {
     json!({
         "type": "function", "name": "agent_contact",
         "description": "Send a request to an agent allowed by agent_contacts, or retrieve a request's status and reply.",
-        "parameters": {"type":"object","additionalProperties":false,
+        "inputSchema": {"type":"object","additionalProperties":false,
             "required":["action"],
             "properties":{
-                "action":{"enum":["send","status"]},
+                "action":{"type":"string","enum":["send","status"]},
                 "target_agent":{"type":"string"},
                 "message":{"type":"string"},
                 "request_key":{"type":"string"},
