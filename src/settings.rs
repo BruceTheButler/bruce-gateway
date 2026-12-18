@@ -1432,6 +1432,40 @@ mod tests {
             .await
             .unwrap();
         let id = crate::agents::id();
+        let mut credential_headers = headers.clone();
+        credential_headers.insert(
+            header::ORIGIN,
+            "https://settings.example.com".parse().unwrap(),
+        );
+        let response = crate::diagnostics::TURN
+            .scope(
+                726,
+                slack_connect(
+                    State(web.clone()),
+                    credential_headers,
+                    Path(id.clone()),
+                    Ok(axum::Json(SlackConnectRequest {
+                        app_token: None,
+                        bot_token: "fixture-bot-token".into(),
+                    })),
+                ),
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let error = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&error).unwrap(),
+            json!({"error":"slack_app_token_required"})
+        );
+        let scrape = crate::metrics::scrape(State(web.app.db.clone())).await;
+        let metrics = axum::body::to_bytes(scrape.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert!(std::str::from_utf8(&metrics).unwrap().contains(
+            "bruce_gateway_agent_lifecycle_total{operation=\"slack_connect\",outcome=\"failed\"} 1"
+        ));
         let roster = serde_json::from_slice::<Value>(&body).unwrap();
         assert_eq!(roster["agents"], json!([id]));
         assert_eq!(roster["display_names"][&id], id);
