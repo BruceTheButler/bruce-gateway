@@ -31,7 +31,7 @@ the unversioned agent-scoping migration.
 | Codex thread mappings | Always agent-specific | Scoped by agent, channel and thread. |
 | GitHub sign-in commands and username collection | Always agent-specific | Commands and requests belong to the agent collecting the login. |
 | Settings Access configuration and shared instructions | Always global | Shared configuration, administered through the primary gateway. |
-| Model | Global default with agent override | Primary sets the deployment default. A secondary can set its own model through the existing configuration flow. |
+| Model | Global default with agent override | Primary sets the deployment default. The configuration tool can set an override by targeting a secondary agent. |
 | Slack member allowlist and API denials | Always agent-specific | Membership and method policy follow each bot and its audience. |
 | Sandbox configuration | Always agent-specific | Image, network and bind mounts follow the runtime agent. |
 | MCP registrations and tool policies | Always agent-specific in this migration | Each agent retains its own connector and tool exposure. Credential availability is a separate decision. |

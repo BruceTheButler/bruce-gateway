@@ -442,17 +442,21 @@ fn global_setting(key: &str) -> bool {
     )
 }
 
+pub(crate) fn writes_global_setting(key: &str, secondary: bool) -> bool {
+    global_setting(key) || (key == MODEL.key && !secondary)
+}
+
 pub fn read_setting(db: &Connection, key: &str) -> rusqlite::Result<Option<String>> {
     read_setting_for(db, key, &crate::agents::id(), crate::agents::secondary())
 }
 
-fn read_setting_for(
+pub(crate) fn read_setting_for(
     db: &Connection,
     key: &str,
     agent: &str,
     secondary: bool,
 ) -> rusqlite::Result<Option<String>> {
-    if !global_setting(key) && (key != MODEL.key || secondary) {
+    if !writes_global_setting(key, secondary) {
         let value = db
             .query_row(
                 "SELECT value FROM agent_settings WHERE agent_id=?1 AND key=?2",
@@ -494,8 +498,25 @@ pub(crate) fn overview_settings(
         .collect()
 }
 
+#[cfg(test)]
 pub fn write_setting(db: &Connection, key: &str, value: &str) -> rusqlite::Result<()> {
-    if global_setting(key) || (key == MODEL.key && !crate::agents::secondary()) {
+    write_setting_for(
+        db,
+        key,
+        value,
+        &crate::agents::id(),
+        crate::agents::secondary(),
+    )
+}
+
+pub(crate) fn write_setting_for(
+    db: &Connection,
+    key: &str,
+    value: &str,
+    agent: &str,
+    secondary: bool,
+) -> rusqlite::Result<()> {
+    if writes_global_setting(key, secondary) {
         db.execute(
             "INSERT INTO settings(key,value) VALUES (?1,?2)
              ON CONFLICT(key) DO UPDATE SET value=excluded.value",
@@ -505,7 +526,7 @@ pub fn write_setting(db: &Connection, key: &str, value: &str) -> rusqlite::Resul
         db.execute(
             "INSERT INTO agent_settings(agent_id,key,value) VALUES (?1,?2,?3)
              ON CONFLICT(agent_id,key) DO UPDATE SET value=excluded.value",
-            rusqlite::params![crate::agents::id(), key, value],
+            rusqlite::params![agent, key, value],
         )?;
     }
     Ok(())
@@ -731,6 +752,7 @@ pub fn config_schema() -> Value {
         "properties":{
             "action":{"type":"string","enum":["list","get","propose","add_entry","update_entry","add_member","remove_member"]},
             "key":{"type":"string"},
+            "agent_id":{"type":"string","description":"Registered agent ID. Omit to use the current agent."},
             "entry_id":{"type":"string","description":"Stable entry ID for add_entry or update_entry"},
             "value":{"type":["string","boolean","number","object","array","null"]}
         },
@@ -770,16 +792,48 @@ fn config_call_inner(
     available_models: &[String],
     origin: (&str, &str),
 ) -> Value {
-    let Ok(args) = serde_json::from_value::<ConfigArgs>(args.clone()) else {
+    let mut operation = args.clone();
+    let requested_agent = operation
+        .as_object_mut()
+        .and_then(|fields| fields.remove("agent_id"));
+    let current_agent = crate::agents::id();
+    let agent = match requested_agent.as_ref() {
+        None => current_agent.as_str(),
+        Some(value) => match value.as_str().filter(|id| crate::agents::valid_id(id)) {
+            Some(id) => id,
+            None => {
+                crate::diagnostics::event("configuration", "target", "invalid_agent_id");
+                return json!({"error":"Provide a valid registered agent ID."});
+            }
+        },
+    };
+    let Ok(args) = serde_json::from_value::<ConfigArgs>(operation) else {
         crate::diagnostics::event("configuration", "parse", "invalid_operation");
         return json!({"error":"Use list or get to discover supported operations. Supply key and value for proposals, plus entry_id for entry edits."});
     };
-    let mut settings = SETTINGS
-        .iter()
-        .filter(|setting| !global_setting(setting.key) || !crate::agents::secondary());
+    let mut db = db.lock().expect("db lock");
+    let secondary = agent != crate::agents::primary_id();
+    if agent != current_agent && secondary {
+        match db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM registered_agents WHERE id=?1)",
+            [agent],
+            |row| row.get::<_, bool>(0),
+        ) {
+            Ok(true) => {}
+            Ok(false) => {
+                crate::diagnostics::event("configuration", "target", "agent_not_registered");
+                return json!({"error":"Unknown agent ID. Use list_agents to discover registered agents."});
+            }
+            Err(_) => {
+                crate::diagnostics::event("configuration", "target", "registry_read_failed");
+                return json!({"error":"Could not verify the target agent."});
+            }
+        }
+    }
+    let mut settings = SETTINGS.iter();
     let (key, proposal, entry, membership) = match args {
         ConfigArgs::List {} => {
-            return json!({"settings": settings.map(|setting| setting.metadata(available_models)).collect::<Vec<_>>()});
+            return json!({"agent_id":agent,"settings": settings.map(|setting| setting.metadata(available_models)).collect::<Vec<_>>()});
         }
         ConfigArgs::Get { key } => (key, None, None, None),
         ConfigArgs::Propose { key, value } => (key, Some(value), None, None),
@@ -814,8 +868,7 @@ fn config_call_inner(
         );
         return json!({"error":"unknown configuration key; use list to discover settings"});
     };
-    let mut db = db.lock().expect("db lock");
-    let Ok(stored) = setting.read(&db) else {
+    let Ok(stored) = read_setting_for(&db, setting.key, agent, secondary) else {
         crate::diagnostics::event("configuration", "read_setting", "sqlite_error");
         return json!({"error":"could not read configuration"});
     };
@@ -879,11 +932,12 @@ fn config_call_inner(
                 Err(error) => return json!({"error":error}),
             }
         };
-        let Ok(result) = crate::approvals::propose_config(
+        let Ok(result) = crate::approvals::propose_setting(
             &mut db,
             origin,
             setting.key,
             setting.label,
+            agent,
             previous,
             &next,
         ) else {
@@ -892,7 +946,8 @@ fn config_call_inner(
         if result.get("error").is_some() {
             return result;
         }
-        let mut response = json!({"key":setting.key,"value":proposal,"status":result["status"]});
+        let mut response =
+            json!({"key":setting.key,"agent_id":agent,"value":proposal,"status":result["status"]});
         if let Some((id, _)) = entry {
             response["entry_id"] = json!(id);
         }
@@ -910,6 +965,7 @@ fn config_call_inner(
     };
     let mut result = setting.metadata(available_models);
     result["value"] = value;
+    result["agent_id"] = json!(agent);
     if key == MCP_SERVERS.key {
         result["available_runtimes"] = crate::mcp::available_runtimes();
     }

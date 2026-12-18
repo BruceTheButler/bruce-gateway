@@ -25,6 +25,14 @@ pub(crate) fn rules(
     serde_json::from_str(raw.as_deref().unwrap_or("{}")).map_err(|_| "tool_policy_invalid")
 }
 
+pub(crate) fn configuration_fallback() -> ToolPolicy {
+    if crate::agents::secondary() {
+        ToolPolicy::Reject
+    } else {
+        ToolPolicy::Allow
+    }
+}
+
 pub(crate) fn resolve(
     db: &crate::Db,
     operation: &str,

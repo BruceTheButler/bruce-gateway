@@ -52,12 +52,19 @@ impl ToolDispatcher<'_> {
             };
             let fallback = if tool == "create_agent" {
                 ToolPolicy::RequireApproval
+            } else if tool == "configuration" {
+                crate::tool_policy::configuration_fallback()
             } else {
                 ToolPolicy::Allow
             };
             match resolve(self.db, tool, fallback) {
                 Ok(ToolPolicy::Allow) => {}
-                Ok(ToolPolicy::Reject) => return json!({"error":"Tool rejected by policy."}),
+                Ok(ToolPolicy::Reject) => {
+                    if tool == "configuration" {
+                        crate::diagnostics::event("configuration", "dispatch", "policy_rejected");
+                    }
+                    return json!({"error":"Tool rejected by policy."});
+                }
                 Ok(ToolPolicy::RequireApproval) if has_detailed_approval => {}
                 Ok(ToolPolicy::RequireApproval) => {
                     if let Err((reason, message)) =

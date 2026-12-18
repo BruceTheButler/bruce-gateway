@@ -7,10 +7,12 @@ pub fn secondary() -> bool {
     env::var_os("BRUCE_INTERNAL_AGENT_ID").is_some()
 }
 
+pub fn primary_id() -> String {
+    env::var("BRUCE_AGENT_ID").unwrap_or_else(|_| DEFAULT_AGENT_ID.into())
+}
+
 pub fn id() -> String {
-    env::var("BRUCE_INTERNAL_AGENT_ID")
-        .or_else(|_| env::var("BRUCE_AGENT_ID"))
-        .unwrap_or_else(|_| DEFAULT_AGENT_ID.into())
+    env::var("BRUCE_INTERNAL_AGENT_ID").unwrap_or_else(|_| primary_id())
 }
 
 pub fn valid_id(id: &str) -> bool {

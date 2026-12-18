@@ -343,7 +343,7 @@ fn dynamic_tools() -> Value {
         subagent::tool(),
         subagent::read_tool(),
         {"type":"function","name":"refresh_tools","description":"Rediscover this agent’s MCP tools now if the catalog is stale. New turns and voice connections use the refreshed tools.","inputSchema":{"type":"object","properties":{},"additionalProperties":false}},
-        {"type":"function","name":"configuration","description":"Use list to discover Bruce settings and their value schemas, get with key to read a setting, or propose with key and a typed value. Use list or get to discover supported operations. For named maps, add_entry takes key, entry_id and a new entry object as value. update_entry takes only the top-level fields to replace. For membership lists, add_member and remove_member take key and one string value. Changes take effect only after Slack approval.","inputSchema":crate::model::config_schema()}
+        {"type":"function","name":"configuration","description":"Use agent_id to target any registered agent, or omit it to target the current agent. Deployment-wide settings are shared. Use list to discover settings and their value schemas, get with key to read a setting, or propose with key and a typed value. Use list or get to discover supported operations. For named maps, add_entry takes key, entry_id and a new entry object as value. update_entry takes only the top-level fields to replace. For membership lists, add_member and remove_member take key and one string value. Changes take effect only after Slack approval.","inputSchema":crate::model::config_schema()}
     ])
 }
 
@@ -495,6 +495,27 @@ async fn open_thread(
     }
     let connectors = crate::mcp::catalog(db).await;
     let mut tools = dynamic_tools();
+    use crate::tool_policy::{ToolPolicy, configuration_fallback, resolve};
+    let policy = resolve(db, "configuration", configuration_fallback());
+    let outcome = match policy {
+        Ok(ToolPolicy::Allow) => "allowed",
+        Ok(ToolPolicy::RequireApproval) => "requires_approval",
+        Ok(ToolPolicy::Reject) => {
+            crate::diagnostics::event("configuration", "discover", "policy_rejected");
+            "rejected"
+        }
+        Err(reason) => {
+            crate::diagnostics::event("configuration", "discover", reason);
+            "policy_error"
+        }
+    };
+    crate::metrics::configuration_access(db, outcome);
+    if !matches!(policy, Ok(ToolPolicy::Allow | ToolPolicy::RequireApproval)) {
+        tools
+            .as_array_mut()
+            .expect("tool array")
+            .retain(|tool| tool["name"] != "configuration");
+    }
     if let Some(tool) = crate::browser_desktop::tool(db) {
         tools.as_array_mut().expect("tool array").push(tool);
     }

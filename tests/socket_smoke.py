@@ -401,7 +401,7 @@ with tempfile.TemporaryDirectory() as tmp:
                 click("U5", "unlisted-click", thread="16.0")
                 assert saved_model() is None
                 click("U2", "allowed-click", thread="16.0")
-                check_update("Approved change to default model.")
+                check_update("Approved change to default model (deployment-wide).")
                 click("U1", "owner-replayed-click", thread="16.0")
                 assert saved_model() == (NEXT_MODEL,)
                 seen = approval_result("16.0", "Slack decision=approved, state=approved", NEXT_MODEL)
@@ -653,7 +653,8 @@ with tempfile.TemporaryDirectory() as tmp:
     with sqlite3.connect(db) as conn:
         conn.execute("INSERT INTO settings VALUES (?, ?)",
                      ("additional_instructions", "Shared fixture instructions"))
-    proc = subprocess.Popen([binary], env=env, cwd=gateway_cwd)
+    with gateway_log.open("ab") as stderr:
+        proc = subprocess.Popen([binary], env=env, cwd=gateway_cwd, stderr=stderr)
     try:
         assert connections.get(timeout=8)
         with sqlite3.connect(db) as conn:
@@ -721,6 +722,18 @@ with tempfile.TemporaryDirectory() as tmp:
         invocations = [json.loads(line)["argv"] for line in docker_log.read_text().splitlines()]
         assert any("secondary-id" in argv for argv in invocations), invocations
 
+        send_secondary(frame("configuration-denied", "D2", "im", "24.5",
+                             "Check configuration permission", user="U2"))
+        assert secondary_sent.get(timeout=8)["text"] == "Configuration denied."
+        assert "component=configuration stage=discover outcome=policy_rejected turn=" in gateway_log.read_text()
+        with http.open(f"http://127.0.0.1:{port}/metrics", timeout=2) as response:
+            sample = next(line for line in response.read().decode().splitlines()
+                          if line.startswith('bruce_gateway_configuration_access_total{outcome="rejected"} '))
+            assert int(sample.rsplit(" ", 1)[1]) > 0
+        with sqlite3.connect(db) as conn:
+            conn.execute("INSERT INTO agent_settings VALUES ('secondary','tool_policies',?)",
+                         (json.dumps({"configuration": {"decision": "allow"}}),))
+
         send_secondary(frame("set-slack-users", "D2", "im", "25.0", "Set Slack allowed users", user="U2"))
         card = secondary_sent.get(timeout=8)
         approval = card["blocks"][1]["elements"][0]["value"]
@@ -732,7 +745,7 @@ with tempfile.TemporaryDirectory() as tmp:
             "channel": {"id": "D2"}, "message": {"thread_ts": "25.0", "ts": "10.1"},
             "actions": [{"action_id": "bruce_approve", "value": approval}]}})
         assert secondary_acks.get(timeout=8) == "approve-slack-users"
-        assert secondary_sent.get(timeout=8)["text"].startswith("Approved change to Slack allowed users.")
+        assert secondary_sent.get(timeout=8)["text"].startswith("Approved change to Slack allowed users (agent secondary).")
         followup = secondary_sent.get(timeout=8)
         assert (followup["thread_ts"], followup["text"]) == ("25.0", "Received the approval result.")
         with sqlite3.connect(db) as conn:

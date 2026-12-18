@@ -44,6 +44,47 @@ pub fn propose_config(
     Ok(result)
 }
 
+pub(crate) fn propose_setting(
+    db: &mut Connection,
+    origin: (&str, &str),
+    key: &str,
+    label: &str,
+    agent: &str,
+    previous: &str,
+    proposed: &str,
+) -> rusqlite::Result<Value> {
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let scope = if crate::model::writes_global_setting(key, agent != crate::agents::primary_id()) {
+        "deployment-wide".to_owned()
+    } else {
+        format!("agent {agent}")
+    };
+    let result = queue_config(
+        &tx,
+        origin,
+        key,
+        &format!("{label} ({scope})"),
+        previous,
+        proposed,
+    )?;
+    if let Some(id) = result["approval_id"].as_i64() {
+        tx.execute(
+            "UPDATE config_approvals SET target_agent=?1 WHERE id=?2",
+            params![agent, id],
+        )
+        .inspect_err(|error| {
+            crate::diagnostics::detail(
+                "configuration",
+                "persist_approval_target",
+                "sqlite_error",
+                format_args!("sqlite_code={:?}", error.sqlite_error_code()),
+            );
+        })?;
+    }
+    tx.commit()?;
+    Ok(result)
+}
+
 fn voice_delivery_available(db: &Connection) -> rusqlite::Result<bool> {
     db.query_row(
         "SELECT EXISTS(SELECT 1 FROM updates u
@@ -315,8 +356,8 @@ pub fn handle(app: &crate::App, payload: Value) -> rusqlite::Result<()> {
         return Ok(());
     }
     let row = tx.query_row(
-        "SELECT a.channel,a.thread,a.previous,a.proposed,o.receipt,a.setting_key,a.label,o.channel,o.thread,o.automation_run FROM config_approvals a JOIN outbox o ON o.id=a.outbox_id WHERE o.agent_id=gateway_agent() AND a.id=?1 AND a.status='pending'",
-        [id], |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,Option<String>>(4)?,r.get::<_,String>(5)?,r.get::<_,String>(6)?,r.get::<_,String>(7)?,r.get::<_,String>(8)?,r.get::<_,Option<i64>>(9)?))
+        "SELECT a.channel,a.thread,a.previous,a.proposed,o.receipt,a.setting_key,a.label,o.channel,o.thread,o.automation_run,a.target_agent FROM config_approvals a JOIN outbox o ON o.id=a.outbox_id WHERE o.agent_id=gateway_agent() AND a.id=?1 AND a.status='pending'",
+        [id], |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,Option<String>>(4)?,r.get::<_,String>(5)?,r.get::<_,String>(6)?,r.get::<_,String>(7)?,r.get::<_,String>(8)?,r.get::<_,Option<i64>>(9)?,r.get::<_,Option<String>>(10)?))
     ).optional()?;
     let Some((
         channel,
@@ -329,6 +370,7 @@ pub fn handle(app: &crate::App, payload: Value) -> rusqlite::Result<()> {
         delivery_channel,
         delivery_thread,
         automation_run,
+        target_agent,
     )) = row
     else {
         return Ok(());
@@ -384,7 +426,9 @@ pub fn handle(app: &crate::App, payload: Value) -> rusqlite::Result<()> {
             format!("Approval {id} expired. Submit a new proposal for {label}."),
         )
     } else {
-        let current = crate::model::read_setting(&tx, &key)?;
+        let agent = target_agent.unwrap_or_else(crate::agents::id);
+        let secondary = agent != crate::agents::primary_id();
+        let current = crate::model::read_setting_for(&tx, &key, &agent, secondary)?;
         let current = current
             .as_deref()
             .or_else(|| crate::model::default_raw(&key));
@@ -394,7 +438,7 @@ pub fn handle(app: &crate::App, payload: Value) -> rusqlite::Result<()> {
                 format!("Approval {id} was not applied: {label} changed since it was requested."),
             )
         } else {
-            crate::model::write_setting(&tx, &key, &proposed)?;
+            crate::model::write_setting_for(&tx, &key, &proposed, &agent, secondary)?;
             ("approved", format!("Approved change to {label}."))
         }
     };
@@ -1077,6 +1121,117 @@ mod tests {
                 "{result}\n\n{}",
                 original.strip_prefix("Approval requested: ").unwrap()
             )
+        );
+    }
+
+    #[tokio::test]
+    async fn target_write_failure_rolls_back_configuration_approval() {
+        let mut db = Connection::open_in_memory().unwrap();
+        crate::init(&db).unwrap();
+        db.execute_batch(
+            "CREATE TRIGGER fail_target BEFORE UPDATE OF target_agent ON config_approvals
+             BEGIN SELECT RAISE(ABORT, 'fixture'); END;",
+        )
+        .unwrap();
+        crate::diagnostics::TURN
+            .scope(42, async {
+                let result = propose_setting(
+                    &mut db,
+                    ("D1", "1.0"),
+                    "agent_display_name",
+                    "agent display name",
+                    "family",
+                    r#""""#,
+                    r#""Family 2.0""#,
+                );
+                assert!(result.is_err());
+            })
+            .await;
+        let counts: (i64, i64) = db
+            .query_row(
+                "SELECT (SELECT count(*) FROM config_approvals), (SELECT count(*) FROM outbox)",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(counts, (0, 0));
+    }
+
+    #[test]
+    fn model_approval_cards_show_the_default_and_override_scopes() {
+        let mut db = Connection::open_in_memory().unwrap();
+        crate::init(&db).unwrap();
+        for (thread, agent, expected) in [
+            ("1.0", crate::agents::primary_id(), "deployment-wide"),
+            ("2.0", "family".into(), "agent family"),
+        ] {
+            propose_setting(
+                &mut db,
+                ("D1", thread),
+                "model",
+                "default model",
+                &agent,
+                r#""gpt-6.2-sol""#,
+                r#""gpt-6.3-astra""#,
+            )
+            .unwrap();
+            let card: String = db
+                .query_row("SELECT text FROM outbox WHERE thread=?1", [thread], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+            assert!(card.contains(expected));
+        }
+    }
+
+    #[test]
+    fn configuration_approval_updates_the_named_agent_only() {
+        let db = Connection::open_in_memory().unwrap();
+        crate::init(&db).unwrap();
+        db.execute("INSERT INTO registered_agents(id) VALUES ('family')", [])
+            .unwrap();
+        let app = crate::App {
+            identity: crate::behavior::SlackIdentity::default(),
+            db: Arc::new(Mutex::new(db)),
+            secret: "test".into(),
+            workspace: "T1".into(),
+            user: "U1".into(),
+            slack_app_id: None,
+        };
+        let configure = |args| crate::model::config_call(&app.db, &args, &[], ("D1", "1.0"));
+        assert!(configure(json!({"action":"get","key":"agent_display_name","agent_id":"missing"}))["error"].is_string());
+        let proposal = configure(json!({
+            "action":"propose","key":"agent_display_name","agent_id":"family","value":"Family 2.0"
+        }));
+        let id = proposal["approval_id"].as_i64().unwrap();
+        {
+            let db = app.db.lock().unwrap();
+            let card: String = db
+                .query_row("SELECT text FROM outbox", [], |row| row.get(0))
+                .unwrap();
+            assert!(card.contains("agent family"));
+            assert_eq!(
+                crate::model::agent_display_name(&db, "family").unwrap(),
+                "family"
+            );
+            db.execute("UPDATE outbox SET receipt='2.0'", []).unwrap();
+        }
+        handle(
+            &app,
+            json!({
+                "team":{"id":"T1"},"user":{"id":"U1"},"channel":{"id":"D1"},
+                "message":{"thread_ts":"1.0","ts":"2.0"},
+                "actions":[{"action_id":"bruce_approve","value":id.to_string()}]
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            configure(json!({"action":"get","key":"agent_display_name","agent_id":"family"}))["value"],
+            "Family 2.0",
+        );
+        assert_eq!(
+            configure(json!({"action":"get","key":"agent_display_name"}))["value"],
+            ""
         );
     }
 

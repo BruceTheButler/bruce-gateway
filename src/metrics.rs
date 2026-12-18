@@ -56,6 +56,42 @@ pub(crate) fn record_connector_proposal(db: &Connection, operation: &str, outcom
     }
 }
 
+pub(crate) fn configuration_access(db: &Db, outcome: &'static str) {
+    if db
+        .lock()
+        .expect("db lock")
+        .execute(
+            "INSERT INTO configuration_access_metrics VALUES (?1,1)
+         ON CONFLICT(outcome) DO UPDATE SET count=count+1",
+            [outcome],
+        )
+        .is_err()
+    {
+        diagnostics::event("metrics", "configuration_access", "sqlite_error");
+    }
+}
+
+fn configuration_access_metrics(db: &Connection, registry: &Registry) -> rusqlite::Result<()> {
+    let counter = prometheus::IntCounterVec::new(
+        Opts::new(
+            "bruce_gateway_configuration_access_total",
+            "Configuration tool access decisions across gateway workers.",
+        ),
+        &["outcome"],
+    )
+    .unwrap();
+    for outcome in ["allowed", "requires_approval", "rejected", "policy_error"] {
+        let count = db.query_row(
+            "SELECT COALESCE((SELECT count FROM configuration_access_metrics WHERE outcome=?1),0)",
+            [outcome],
+            |row| row.get::<_, i64>(0),
+        )?;
+        counter.with_label_values(&[outcome]).inc_by(count as u64);
+    }
+    registry.register(Box::new(counter)).unwrap();
+    Ok(())
+}
+
 fn connector_proposal_metrics(db: &Connection, registry: &Registry) -> rusqlite::Result<()> {
     let counter = prometheus::IntCounterVec::new(
         Opts::new(
@@ -610,6 +646,7 @@ pub(crate) async fn scrape(State(db): State<Db>) -> Response {
             ["success", "failure"],
         )?;
         browser_devtools_metrics(&db, &registry)?;
+        configuration_access_metrics(&db, &registry)?;
         connector_proposal_metrics(&db, &registry)?;
         automation_metrics(&db, &registry)?;
         if let Err(error) = credential_service_read_metrics(&db, &registry) {

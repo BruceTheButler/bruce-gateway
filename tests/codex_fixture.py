@@ -211,6 +211,9 @@ def serve():
                     assert time.monotonic() < deadline, "test did not release scheduled turn"
                     time.sleep(.02)
                 answer = "Scheduled check complete."
+            elif prompt == "Check configuration permission":
+                assert "configuration" not in tools, tools
+                answer = "Configuration denied."
             elif prompt == "Set Slack allowed users":
                 result = call("configuration", {"action": "get", "key": "slack_allowed_users"})
                 assert result["value"] == ["U2"], result

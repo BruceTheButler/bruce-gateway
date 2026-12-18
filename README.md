@@ -276,7 +276,17 @@ The default agent uses `BRUCE_AGENT_ID` (default `bruce`). Keep that ID
 and `BRUCE_DB` unchanged when upgrading. Ask an agent to use `create_agent`
 with a unique lowercase ID. The primary supervisor starts a worker with
 isolated state beside the gateway database. `list_agents` shows the registry.
-Use `configuration` to set a display name and grant sandbox mounts as needed.
+From the primary agent, use `configuration` with the registered `agent_id`
+to read or change that agent's settings, including its display name, Slack
+allowlist, and sandbox mounts. Omitting `agent_id` selects the calling agent.
+Deployment-wide settings apply across agents. Slack approval cards identify
+the scope of each change.
+
+The primary agent has access to `configuration` by default. Secondary agents
+default to rejection and the tool is omitted from their catalog. Override the
+default for an agent by editing its `configuration` entry in `tool_policies`.
+`bruce_gateway_configuration_access_total` counts tool access decisions
+across workers by outcome (allowed, requires approval, rejected, or policy error).
 
 In **Settings → Connections → Slack**, choose an agent and copy its manifest.
 Create and install the Slack app in Slack, then enter its app-level Socket
@@ -545,7 +555,7 @@ session-scoped voice selector in Codex.
     "avatar_urls": {"bruce": "/settings/icons/akubra.svg?v=2"}
   }
   ```
-  Set `agent_display_name` through `configuration` in the agent’s conversation.
+  Set `agent_display_name` through the primary agent’s `configuration` tool with the target `agent_id`.
   The label takes effect after Slack approval. An empty or unset label uses the ID.
   With a valid Access identity but no admitted agents, the roster returns HTTP
   403 with one of these JSON error codes:

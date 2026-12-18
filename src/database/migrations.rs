@@ -33,6 +33,12 @@ pub(super) const ALL: &[super::Migration] = &[
     )",
         )
     },
+    |db| {
+        db.execute_batch(
+        "ALTER TABLE config_approvals ADD COLUMN target_agent TEXT;
+         CREATE TABLE configuration_access_metrics (outcome TEXT PRIMARY KEY, count INTEGER NOT NULL);"
+    )
+    },
 ];
 
 fn version_021(db: &Connection) -> rusqlite::Result<()> {
