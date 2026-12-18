@@ -38,8 +38,10 @@ mod sandbox;
 mod settings;
 mod skills;
 mod slack_api;
+mod slack_connection;
 mod slack_format;
 mod socket;
+mod tool_policy;
 mod turns;
 mod working;
 mod workspace_token;
@@ -51,7 +53,28 @@ struct App {
     workspace: String,
     user: String,
     identity: behavior::SlackIdentity,
+    slack_app_id: Option<String>,
 }
+impl App {
+    fn slack_binding_current(&self, db: &Connection) -> rusqlite::Result<bool> {
+        use rusqlite::OptionalExtension;
+        let active: Option<(Option<String>, String)> = db
+            .query_row(
+                "SELECT app_id,workspace FROM slack_bindings WHERE agent=gateway_agent()",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        Ok(match (active, &self.slack_app_id) {
+            (None, None) => true,
+            (Some((Some(active), workspace)), Some(current)) => {
+                active == *current && workspace == self.workspace
+            }
+            _ => false,
+        })
+    }
+}
+
 #[derive(Deserialize)]
 struct Envelope {
     #[serde(rename = "type")]
@@ -216,10 +239,13 @@ fn enqueue(app: &App, msg: Envelope) -> rusqlite::Result<()> {
         (None, _) => return skip("missing_message_text"),
     };
     let mut conn = app.db.lock().expect("db lock");
-    if !model::slack_sender_allowed(&conn, user, &app.user)? {
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    if !app.slack_binding_current(&tx)? {
+        return skip("slack_binding_changed");
+    }
+    if !model::slack_sender_allowed(&tx, user, &app.user)? {
         return skip("unauthorised_sender");
     }
-    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let inserted = tx.execute(
         "INSERT OR IGNORE INTO inbox(agent_id,id,channel,thread,text) VALUES (gateway_agent(),?1,?2,?3,?4)",
         params![id, channel, thread, text],
@@ -247,8 +273,11 @@ fn enqueue(app: &App, msg: Envelope) -> rusqlite::Result<()> {
 }
 
 type Job = (String, String, String, String, Option<String>, Option<bool>);
-fn process(conn: &mut Connection) -> rusqlite::Result<bool> {
+fn process(conn: &mut Connection, app: &App) -> rusqlite::Result<bool> {
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    if !app.slack_binding_current(&tx)? {
+        return Ok(false);
+    }
     let job: Option<Job> = tx
         .query_row(
             "SELECT i.id,i.channel,i.thread,i.text,s.sender,g.tagged FROM inbox i LEFT JOIN inbox_senders s USING(agent_id,id) LEFT JOIN inbox_shared g USING(agent_id,id) WHERE i.agent_id=gateway_agent() AND i.done=0 ORDER BY i.rowid LIMIT 1",
@@ -295,8 +324,13 @@ type OutboxMessage = (
     Option<String>,
 );
 
-fn claim(conn: &mut Connection) -> rusqlite::Result<Option<OutboxMessage>> {
+fn claim(conn: &mut Connection, app: Option<&App>) -> rusqlite::Result<Option<OutboxMessage>> {
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    if let Some(app) = app
+        && !app.slack_binding_current(&tx)?
+    {
+        return Ok(None);
+    }
     // A write with an uncertain outcome must never cause a second progress post.
     tx.execute(
         "UPDATE outbox SET state='failed'
@@ -352,6 +386,19 @@ fn claim(conn: &mut Connection) -> rusqlite::Result<Option<OutboxMessage>> {
 }
 
 async fn events(State(app): State<Arc<App>>, headers: HeaderMap, body: Bytes) -> Response {
+    if app
+        .db
+        .lock()
+        .expect("db lock")
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM slack_bindings WHERE agent=gateway_agent())",
+            [],
+            |row| row.get::<_, bool>(0),
+        )
+        .unwrap_or(true)
+    {
+        return StatusCode::NOT_FOUND.into_response();
+    }
     let header = |key| headers.get(key).and_then(|v| v.to_str().ok()).unwrap_or("");
     if !verify(
         &app.secret,
@@ -385,7 +432,11 @@ fn slack_endpoint() -> Result<String, std::num::ParseIntError> {
     })
 }
 
-async fn worker(db: Db, token: String) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+async fn worker(
+    app: Arc<App>,
+    token: String,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let db = app.db.clone();
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(15))
         .redirect(reqwest::redirect::Policy::none())
@@ -393,11 +444,11 @@ async fn worker(db: Db, token: String) -> Result<(), Box<dyn std::error::Error +
     let endpoint = slack_endpoint()?;
     let slack = slack_api::SlackApi::new(endpoint.clone(), token.clone())?;
     loop {
-        let d = db.clone();
+        let agent = app.clone();
         let next = tokio::task::spawn_blocking(move || {
-            let mut c = d.lock().expect("db lock");
-            process(&mut c)?;
-            claim(&mut c)
+            let mut c = agent.db.lock().expect("db lock");
+            process(&mut c, &agent)?;
+            claim(&mut c, Some(&agent))
         })
         .await??;
         if let Some((
@@ -552,28 +603,33 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         return Err(std::io::Error::other("invalid agent worker invocation").into());
     }
     agents::validate_id()?;
-    let socket_token = env("SLACK_APP_TOKEN").ok().or_else(|| {
-        std::fs::read_to_string("/run/secrets/slack_app")
-            .ok()
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty())
-    });
-    let secret = env("SLACK_SIGNING_SECRET").ok();
-    if socket_token.is_none() && secret.is_none() {
-        return Err(std::io::Error::other("missing Slack app token").into());
-    }
-    let token = env("SLACK_BOT_TOKEN").or_else(|_| {
-        let token = std::fs::read_to_string("/run/secrets/slack_bot")?;
-        if token.trim().is_empty() {
-            return Err(std::io::Error::other("empty Slack bot token"));
-        }
-        Ok(token.trim().to_owned())
-    })?;
-    let workspace = env("SLACK_TEAM_ID")?;
-    let user = if secondary {
-        env("BRUCE_INTERNAL_AGENT_SLACK_USER_ID")?
+    let unbound = secondary || std::env::var_os("BRUCE_TEST_SLACK_PORT").is_none();
+    let (socket_token, secret, token, workspace, user) = if unbound {
+        (None, None, String::new(), String::new(), String::new())
     } else {
-        env("SLACK_USER_ID")?
+        let socket_token = env("SLACK_APP_TOKEN").ok().or_else(|| {
+            std::fs::read_to_string("/run/secrets/slack_app")
+                .ok()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+        });
+        let secret = env("SLACK_SIGNING_SECRET").ok();
+        let token = env("SLACK_BOT_TOKEN")
+            .or_else(|_| {
+                let token = std::fs::read_to_string("/run/secrets/slack_bot")?;
+                if token.trim().is_empty() {
+                    return Err(std::io::Error::other("empty Slack bot token"));
+                }
+                Ok(token.trim().to_owned())
+            })
+            .unwrap_or_default();
+        let workspace = env("SLACK_TEAM_ID").unwrap_or_default();
+        let user = if secondary {
+            env("BRUCE_INTERNAL_AGENT_SLACK_USER_ID").unwrap_or_default()
+        } else {
+            env("SLACK_USER_ID").unwrap_or_default()
+        };
+        (socket_token, secret, token, workspace, user)
     };
     let bind = std::env::var("BRUCE_BIND").unwrap_or_else(|_| "127.0.0.1:8080".into());
     let path = env("BRUCE_DB")?;
@@ -600,8 +656,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             &reason,
         );
     })?;
+    let slack_connected = !token.is_empty() && !workspace.is_empty();
+    let socket_token = socket_token.filter(|_| slack_connected);
+    let secret = secret.filter(|_| slack_connected);
     let db = Arc::new(Mutex::new(conn));
-    let identity = behavior::SlackIdentity::resolve(&slack_endpoint()?, &token, &workspace).await;
+    let identity = if slack_connected {
+        behavior::SlackIdentity::resolve(&slack_endpoint()?, &token, &workspace).await
+    } else {
+        behavior::SlackIdentity::default()
+    };
     let slack_api = slack_api::SlackApi::new(slack_endpoint()?, token.clone())?;
     let app = Arc::new(App {
         db: db.clone(),
@@ -609,6 +672,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         workspace,
         user: user.clone(),
         identity: identity.clone(),
+        slack_app_id: None,
     });
     let mut router = Router::new()
         .route("/healthz", get(|| async { "ok" }))
@@ -660,16 +724,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         settings::Web::new(app.clone(), slack_api.clone())?.with_voice_directory(voice_directory);
 
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-    let mut children = if secondary {
-        Vec::new()
-    } else {
-        agents::start(
-            std::path::Path::new(&path),
-            socket_token.as_deref(),
-            &token,
-            voice_workers.as_ref().map(voice::Workers::path),
-        )?
-    };
     let result: Result<(), Box<dyn std::error::Error + Send + Sync>> = async {
         tokio::select! {
             r=async { match listener { Some(listener)=>axum::serve(listener,router).await, None=>std::future::pending().await } }=>diagnostics::check("gateway","http",r)?,
@@ -679,11 +733,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                     None => std::future::pending().await,
                 }
             }=>diagnostics::check("settings","http",r)?,
-            r=agents::monitor(&mut children)=>r?,
+            r=async {
+                if secondary { std::future::pending().await }
+                else { agents::supervise(&db, std::path::Path::new(&path), voice_workers.as_ref().map(voice::Workers::path)).await }
+            }=>r?,
             r=voice::serve(voice_listener, db.clone(), identity.clone(), slack_api.clone())=>diagnostics::check("voice","worker_listener",r)?,
-            r=worker(db.clone(),token.clone())=>diagnostics::check("gateway","outbox",r)?,
-            r=working::run(db.clone(),token)=>diagnostics::check("gateway","working",r)?,
-            r=async { match socket_token { Some(token)=>socket::run(app,token).await, None=>std::future::pending().await } }=>diagnostics::check("gateway","socket",r)?,
+            r=slack_runtime(app.clone(), &slack_api, socket_token.as_deref(), &token)=>r?,
             _=automations::run(db.clone())=>{},
             _=mcp::refresh_periodically(&db)=>{},
             r=turns::run(db.clone(),&identity,&slack_api)=>diagnostics::check("gateway","turns",r)?,
@@ -693,13 +748,89 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         }
         Ok(())
     }.await;
-    for (_, child) in &mut children {
-        let _ = child.start_kill();
-    }
-    for (_, child) in &mut children {
-        let _ = child.wait().await;
-    }
     result
+}
+
+async fn slack_runtime(
+    legacy: Arc<App>,
+    api: &slack_api::SlackApi,
+    legacy_app_token: Option<&str>,
+    legacy_bot_token: &str,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let agent = agents::id();
+    let read = || {
+        let db = legacy.db.lock().expect("db lock");
+        let managed: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM slack_bindings WHERE agent=?1)",
+            [&agent],
+            |row| row.get(0),
+        )?;
+        Ok::<_, rusqlite::Error>((managed, slack_connection::load(&db, &agent)?))
+    };
+    let mut binding = read()?;
+    loop {
+        let (application, token, app_token) = match &binding.1 {
+            Some(binding) => {
+                let identity = behavior::SlackIdentity::resolve(
+                    &slack_endpoint()?,
+                    &binding.tokens.bot_token,
+                    &binding.workspace,
+                )
+                .await;
+                (
+                    Arc::new(App {
+                        db: legacy.db.clone(),
+                        secret: String::new(),
+                        workspace: binding.workspace.clone(),
+                        user: String::new(),
+                        identity,
+                        slack_app_id: Some(binding.app_id.clone()),
+                    }),
+                    binding.tokens.bot_token.as_str(),
+                    Some(binding.tokens.app_token.as_str()),
+                )
+            }
+            None if !binding.0 => (legacy.clone(), legacy_bot_token, legacy_app_token),
+            None => (legacy.clone(), "", None),
+        };
+        api.set_token(token);
+        let next = tokio::select! {
+            next = async {
+                let mut tick = tokio::time::interval(Duration::from_secs(2));
+                loop {
+                    tick.tick().await;
+                    match read() {
+                        Ok(current) if current != binding => break current,
+                        Ok(_) => {}
+                        Err(_) => diagnostics::event("slack", "reconcile_connection", "binding_read_failed"),
+                    }
+                }
+            } => Some(next),
+            result = async {
+                if token.is_empty() { std::future::pending().await }
+                else { worker(application.clone(),token.to_owned()).await }
+            } => { diagnostics::check("gateway", "outbox", result)?; None },
+            result = async {
+                if token.is_empty() { std::future::pending().await }
+                else { working::run(legacy.db.clone(),token.to_owned()).await }
+            } => { diagnostics::check("gateway", "working", result)?; None },
+            result = async {
+                match app_token {
+                    Some(token) => socket::run(application.clone(),token.to_owned()).await,
+                    None => std::future::pending().await,
+                }
+            } => { diagnostics::check("gateway", "socket", result)?; None },
+        };
+        if let Some(next) = next {
+            binding = next;
+            // A cancelled delivery may have reached Slack. Never retry it blindly.
+            legacy.db.lock().expect("db lock").execute(
+                "UPDATE outbox SET state='unknown' WHERE agent_id=gateway_agent() AND state='sending'", [],
+            )?;
+        } else {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -714,6 +845,7 @@ mod tests {
             workspace: "T1".into(),
             user: "U1".into(),
             identity: behavior::SlackIdentity::default(),
+            slack_app_id: None,
         }
     }
     fn event(id: &str, user: &str, thread: &str, text: &str) -> Envelope {
@@ -738,12 +870,12 @@ mod tests {
             enqueue(&a, event(id, user, thread, "ping")).unwrap();
         }
         let mut c = a.db.lock().unwrap();
-        assert!(process(&mut c).unwrap());
-        assert!(process(&mut c).unwrap());
-        assert!(!process(&mut c).unwrap());
-        assert_eq!(claim(&mut c).unwrap().unwrap().2, "t1");
-        assert_eq!(claim(&mut c).unwrap().unwrap().2, "t2");
-        assert!(claim(&mut c).unwrap().is_none());
+        assert!(process(&mut c, &a).unwrap());
+        assert!(process(&mut c, &a).unwrap());
+        assert!(!process(&mut c, &a).unwrap());
+        assert_eq!(claim(&mut c, Some(&a)).unwrap().unwrap().2, "t1");
+        assert_eq!(claim(&mut c, Some(&a)).unwrap().unwrap().2, "t2");
+        assert!(claim(&mut c, Some(&a)).unwrap().is_none());
     }
     #[test]
     fn slack_file_shares_queue_turns_on_the_original_thread() {
@@ -770,7 +902,7 @@ mod tests {
             enqueue(&a, serde_json::from_value(payload).unwrap()).unwrap();
         }
         let mut c = a.db.lock().unwrap();
-        while process(&mut c).unwrap() {}
+        while process(&mut c, &a).unwrap() {}
         let mut stmt = c
             .prepare("SELECT channel, thread, request FROM updates ORDER BY id")
             .unwrap();
@@ -793,10 +925,10 @@ mod tests {
         let a = app();
         enqueue(&a, event("a", "U1", "t1", "ping")).unwrap();
         let mut c = a.db.lock().unwrap();
-        assert!(process(&mut c).unwrap());
-        assert!(claim(&mut c).unwrap().is_some());
+        assert!(process(&mut c, &a).unwrap());
+        assert!(claim(&mut c, Some(&a)).unwrap().is_some());
         init(&c).unwrap();
-        assert!(claim(&mut c).unwrap().is_none());
+        assert!(claim(&mut c, Some(&a)).unwrap().is_none());
         assert_eq!(
             c.query_row("SELECT state FROM outbox", [], |r| r.get::<_, String>(0))
                 .unwrap(),

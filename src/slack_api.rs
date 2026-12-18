@@ -12,7 +12,7 @@ const DENIED_METHODS: &[&str] = &["conversations.join", "channels.join"];
 pub struct SlackApi {
     client: reqwest::Client,
     endpoint: String,
-    token: String,
+    token: std::sync::Arc<std::sync::RwLock<String>>,
 }
 
 #[derive(Deserialize)]
@@ -90,15 +90,102 @@ fn apply_origin(call: &mut Call, (channel, thread): (&str, &str)) {
     }
 }
 
+pub(crate) fn approval_preview(db: &crate::Db, origin: (&str, &str), args: &Value) -> Value {
+    let Ok(mut call) = serde_json::from_value::<Call>(args.clone()) else {
+        return args.clone();
+    };
+    let scheduled = crate::diagnostics::TURN.try_with(|turn| {
+        db.lock().expect("db lock").query_row(
+            "SELECT run.destination FROM updates u JOIN automation_runs run ON run.id=u.automation_run
+             WHERE u.agent_id=gateway_agent() AND u.id=?1",
+            [turn], |row| row.get::<_, Option<String>>(0),
+        ).optional()
+    }).ok().and_then(Result::ok).flatten();
+    let scheduled_post = call.method == "chat.postMessage"
+        && call.get != Some(true)
+        && !call.params.contains_key("channel")
+        && !call.params.contains_key("thread_ts");
+    let mut scheduled_thread = false;
+    if let Some(destination) = scheduled.filter(|_| scheduled_post || call.method == UPLOAD) {
+        let channel_key = if call.method == UPLOAD {
+            "channel_id"
+        } else {
+            "channel"
+        };
+        let explicit = call.params.contains_key(channel_key);
+        let explicit_thread = call.params.contains_key("thread_ts");
+        scheduled_thread = destination.is_some() && !explicit && !explicit_thread;
+        let channel = if explicit_thread {
+            origin.0
+        } else {
+            destination.as_deref().unwrap_or(origin.0)
+        };
+        call.params
+            .entry(channel_key.to_owned())
+            .or_insert_with(|| json!(channel));
+        if !explicit && !explicit_thread && destination.is_none() && !origin.1.is_empty() {
+            call.params.insert("thread_ts".to_owned(), json!(origin.1));
+        }
+    } else if call.method == UPLOAD {
+        if origin.0 != crate::voice::ORIGIN {
+            apply_upload_origin(&mut call.params, origin);
+        }
+    } else {
+        apply_origin(
+            &mut call,
+            if origin.0 == crate::voice::ORIGIN {
+                ("", "")
+            } else {
+                origin
+            },
+        );
+    }
+    let mut preview = json!({"method":call.method,"params":call.params});
+    if scheduled_thread {
+        preview["delivery_thread"] =
+            json!("Reply in the scheduled run's Slack thread (the approval card may open it).");
+    }
+    preview
+}
+
+fn slack_dispatch_current(
+    db: &rusqlite::Connection,
+    turn: Option<i64>,
+    token: &str,
+) -> rusqlite::Result<bool> {
+    let agent = crate::agents::id();
+    if let Some(turn) = turn
+        && db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM updates WHERE id=?1 AND agent_id=?2 AND state='cancelled')",
+            rusqlite::params![turn, agent], |r| r.get::<_, bool>(0),
+        )?
+    {
+        return Ok(false);
+    }
+    let managed: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM slack_bindings WHERE agent=?1)",
+        [&agent],
+        |r| r.get(0),
+    )?;
+    Ok(!managed
+        || crate::slack_connection::load(db, &agent)?
+            .is_some_and(|binding| binding.tokens.bot_token == token))
+}
+
 fn queue_scheduled_post(
     db: &crate::Db,
     turn: i64,
     origin: (&str, &str),
     params: &Map<String, Value>,
     upload: bool,
+    token: &str,
 ) -> rusqlite::Result<Option<i64>> {
     let mut c = db.lock().expect("db lock");
     let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    if !slack_dispatch_current(&tx, Some(turn), token)? {
+        crate::diagnostics::event("slack_api", "queue_scheduled_delivery", "binding_changed");
+        return Err(rusqlite::Error::QueryReturnedNoRows);
+    }
     let scheduled = tx.query_row(
         "SELECT automation_run IS NOT NULL FROM updates WHERE agent_id=gateway_agent() AND id=?1",
         [turn], |row| row.get::<_,bool>(0),
@@ -201,11 +288,47 @@ impl SlackApi {
                 .redirect(reqwest::redirect::Policy::none())
                 .build()?,
             endpoint,
-            token,
+            token: std::sync::Arc::new(std::sync::RwLock::new(token)),
         })
     }
 
+    pub(crate) fn set_token(&self, token: &str) {
+        *self.token.write().expect("Slack token lock") = token.to_owned();
+    }
+
     pub async fn call(&self, db: &crate::Db, origin: (&str, &str), args: &Value) -> Value {
+        let token = self.token.read().expect("Slack token lock").clone();
+        if token.is_empty() {
+            return failure("slack_not_connected");
+        }
+        let usable = slack_dispatch_current(
+            &db.lock().expect("db lock"),
+            crate::diagnostics::TURN.try_with(|id| *id).ok(),
+            &token,
+        );
+        if !matches!(usable, Ok(true)) {
+            crate::diagnostics::event("slack_api", "dispatch", "binding_changed");
+            return failure("slack_connection_changed");
+        }
+        self.with_token(token)
+            .call_with_token(db, origin, args)
+            .await
+    }
+
+    fn with_token(&self, token: String) -> Self {
+        Self {
+            client: self.client.clone(),
+            endpoint: self.endpoint.clone(),
+            token: std::sync::Arc::new(std::sync::RwLock::new(token)),
+        }
+    }
+
+    pub(crate) async fn call_with_token(
+        &self,
+        db: &crate::Db,
+        origin: (&str, &str),
+        args: &Value,
+    ) -> Value {
         let Ok(mut call) = serde_json::from_value::<Call>(args.clone()) else {
             return failure("invalid_arguments");
         };
@@ -227,13 +350,14 @@ impl SlackApi {
         {
             return failure("token_parameter_denied");
         }
+        let token = self.token.read().expect("Slack token lock").clone();
         if call.method == "chat.postMessage"
             && call.get != Some(true)
             && !call.params.contains_key("channel")
             && !call.params.contains_key("thread_ts")
             && let Ok(turn) = crate::diagnostics::TURN.try_with(|id| *id)
         {
-            match queue_scheduled_post(db, turn, origin, &call.params, false) {
+            match queue_scheduled_post(db, turn, origin, &call.params, false, &token) {
                 Ok(Some(id)) => return wait_for_scheduled_post(db, id).await,
                 Ok(None) => {}
                 Err(_) => return failure("scheduled_slack_post_queue_failed"),
@@ -254,7 +378,7 @@ impl SlackApi {
                 return failure("invalid_upload_destination");
             }
             if let Ok(turn) = crate::diagnostics::TURN.try_with(|id| *id) {
-                match queue_scheduled_post(db, turn, origin, &call.params, true) {
+                match queue_scheduled_post(db, turn, origin, &call.params, true, &token) {
                     Ok(Some(id)) => return wait_for_scheduled_post(db, id).await,
                     Ok(None) => {}
                     Err(_) => return failure("scheduled_slack_upload_queue_failed"),
@@ -413,7 +537,8 @@ impl SlackApi {
             crate::diagnostics::event("slack_api", stage, reason);
             json!({"ok":false,"error":reason})
         };
-        let response = match request.bearer_auth(&self.token).send().await {
+        let token = self.token.read().expect("Slack token lock").clone();
+        let response = match request.bearer_auth(token).send().await {
             Ok(response) => response,
             Err(error) if error.is_builder() => return request_failure("invalid_parameters"),
             Err(error) => return request_failure(crate::diagnostics::http_class(&error)),
@@ -464,6 +589,66 @@ fn failure(reason: &str) -> Value {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn approval_preview_shows_scheduled_run_thread_before_the_root_exists() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        crate::init(&conn).unwrap();
+        conn.execute(
+            "INSERT INTO updates(id,agent_id,channel,thread,request,state)
+            VALUES (1,gateway_agent(),'D1','1.0','fixture','running')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO automation_runs(id,job_id,destination) VALUES(1,1,'C9')",
+            [],
+        )
+        .unwrap();
+        conn.execute("UPDATE updates SET automation_run=1 WHERE id=1", [])
+            .unwrap();
+        let db = std::sync::Arc::new(std::sync::Mutex::new(conn));
+        let preview = crate::diagnostics::TURN
+            .scope(1, async {
+                approval_preview(
+                    &db,
+                    ("D1", "1.0"),
+                    &json!({"method":"chat.postMessage","params":{"text":"status"}}),
+                )
+            })
+            .await;
+        assert_eq!(preview["params"]["channel"], "C9");
+        assert!(
+            preview["delivery_thread"]
+                .as_str()
+                .unwrap()
+                .contains("approval card")
+        );
+    }
+
+    #[test]
+    fn approval_preview_uses_dispatch_destination_defaults() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        crate::init(&conn).unwrap();
+        let db = std::sync::Arc::new(std::sync::Mutex::new(conn));
+        let preview = approval_preview(
+            &db,
+            ("C1", "1.0"),
+            &json!({
+                "method":"chat.postMessage","params":{"thread_ts":"2.0","text":"status"}
+            }),
+        );
+        assert_eq!(
+            preview["params"],
+            json!({"channel":"C1","thread_ts":"2.0","text":"status"})
+        );
+        let history = approval_preview(
+            &db,
+            ("C1", "1.0"),
+            &json!({"method":"conversations.history"}),
+        );
+        assert_eq!(history["params"], json!({"channel":"C1"}));
+    }
+
     #[test]
     fn denylist_blocks_self_join_and_custom_methods() {
         assert!(blocked("conversations.JOIN", &[]));
@@ -502,7 +687,7 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let api = SlackApi {
             endpoint: format!("http://{}/api", listener.local_addr().unwrap()),
-            token: "fixture-bot".into(),
+            token: std::sync::Arc::new(std::sync::RwLock::new("fixture-bot".into())),
             client: reqwest::Client::builder().no_proxy().build().unwrap(),
         };
         let router = axum::Router::new()
@@ -558,6 +743,7 @@ mod tests {
             ("D1", "1.0"),
             &Map::from_iter([("path".into(), json!("report.pdf"))]),
             true,
+            "fixture-bot",
         )
         .unwrap()
         .unwrap();
@@ -570,6 +756,7 @@ mod tests {
                 ("channel_id".into(), json!("C3")),
             ]),
             true,
+            "fixture-bot",
         )
         .unwrap()
         .unwrap();
@@ -582,25 +769,26 @@ mod tests {
                 ("thread_ts".into(), json!("2.0")),
             ]),
             true,
+            "fixture-bot",
         )
         .unwrap()
         .unwrap();
         let mut conn = db.lock().unwrap();
-        let row = crate::claim(&mut conn).unwrap().unwrap();
+        let row = crate::claim(&mut conn, None).unwrap().unwrap();
         assert_eq!((row.0, row.1.as_str(), row.2.as_str()), (upload, "C2", ""));
         assert!(row.9.is_some());
         conn.execute("UPDATE outbox SET state='failed' WHERE id=?1", [upload])
             .unwrap();
-        let row = crate::claim(&mut conn).unwrap().unwrap();
+        let row = crate::claim(&mut conn, None).unwrap().unwrap();
         assert_eq!(
             (row.0, row.1.as_str(), row.2.as_str()),
             (explicit, "C3", "")
         );
-        let row = crate::claim(&mut conn).unwrap().unwrap();
+        let row = crate::claim(&mut conn, None).unwrap().unwrap();
         assert_eq!((row.1.as_str(), row.2.as_str()), ("D1", "2.0"));
         crate::automations::queue_message(&conn, Some(turn), ("D1", "1.0"), "Done", None, None)
             .unwrap();
-        let row = crate::claim(&mut conn).unwrap().unwrap();
+        let row = crate::claim(&mut conn, None).unwrap().unwrap();
         assert_eq!(
             (row.1.as_str(), row.2.as_str(), row.3.as_str()),
             ("C2", "", "Done")

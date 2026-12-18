@@ -213,10 +213,10 @@ def serve():
                 answer = "Scheduled check complete."
             elif prompt == "Set Slack allowed users":
                 result = call("configuration", {"action": "get", "key": "slack_allowed_users"})
-                assert result["value"] is None, result
+                assert result["value"] == ["U2"], result
                 result = call("configuration", {"action": "propose", "key": "slack_allowed_users",
-                                                "value": ["U3", "U4"]})
-                assert result["value"] == ["U3", "U4"] and result["approval_id"], result
+                                                "value": ["U2", "U3", "U4"]})
+                assert result["value"] == ["U2", "U3", "U4"] and result["approval_id"], result
                 answer = "Slack allowed users pending approval."
             elif GET_MODEL in prompt:
                 result = call("configuration", {"action": "get", "key": "model"})

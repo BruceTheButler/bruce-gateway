@@ -190,6 +190,17 @@ impl Web {
             .route("/settings/connections", get(managed::index_page))
             .route("/settings/connections.js", get(managed::index_script))
             .route("/settings/api/connections", get(managed::index))
+            .route("/settings/api/slack/{agent}/manifest", get(slack_manifest))
+            .route(
+                "/settings/api/slack/{agent}",
+                get(slack_status)
+                    .post(slack_connect)
+                    .delete(slack_disconnect),
+            )
+            .route(
+                "/settings/api/slack/{agent}/members",
+                get(slack_members).put(slack_save_members),
+            )
             .route("/settings/identities", get(identity_page))
             .route("/settings/settings.js", get(script))
             .route("/settings/settings.css", get(style))
@@ -219,7 +230,8 @@ impl Web {
 
     fn config(&self) -> ResultWeb<Config> {
         let raw = crate::model::web_settings(&self.app.db.lock().expect("db lock"))
-            .map_err(|_| DATABASE)?;
+            .map_err(|_| DATABASE)?
+            .or_else(|| std::env::var("BRUCE_SETTINGS_BOOTSTRAP").ok());
         config(serde_json::from_str(raw.as_deref().unwrap_or("null")).map_err(|_| DATABASE)?)
             .map_err(|reason| (StatusCode::SERVICE_UNAVAILABLE, reason))?
             .ok_or((StatusCode::NOT_FOUND, "settings_disabled"))
@@ -307,32 +319,73 @@ impl Web {
         Ok((config, claims))
     }
 
+    fn workspace(&self) -> String {
+        crate::slack_connection::load(&self.app.db.lock().expect("db lock"), &crate::agents::id())
+            .ok()
+            .flatten()
+            .map(|binding| binding.workspace)
+            .unwrap_or_else(|| self.app.workspace.clone())
+    }
+
     async fn directory_names(
         &self,
     ) -> ResultWeb<std::collections::BTreeMap<(String, String), String>> {
-        Ok(self
-            .directory()
-            .await?
+        let (workspace, members) = self.directory().await?;
+        Ok(members
             .into_iter()
             .filter_map(|member| {
-                let team = member.team_id?;
                 let name = if member.real_name.is_empty() {
                     member.name
                 } else {
                     member.real_name
                 };
-                (!name.is_empty()).then_some(((team, member.id), name))
+                (!name.is_empty()).then_some(((workspace.clone(), member.id), name))
             })
             .collect())
     }
 
-    async fn directory(&self) -> ResultWeb<Vec<Member>> {
+    async fn directory(&self) -> ResultWeb<(String, Vec<Member>)> {
+        let binding = crate::slack_connection::load(
+            &self.app.db.lock().expect("db lock"),
+            &crate::agents::id(),
+        )
+        .map_err(|_| DATABASE)?;
+        let (workspace, api) = match binding {
+            Some(binding) => (
+                binding.workspace,
+                SlackApi::new(
+                    crate::slack_endpoint().map_err(|_| DIRECTORY)?,
+                    binding.tokens.bot_token,
+                )
+                .map_err(|_| DIRECTORY)?,
+            ),
+            None if !self.app.workspace.is_empty() => {
+                (self.app.workspace.clone(), self.slack.clone())
+            }
+            None => return Err((StatusCode::CONFLICT, "slack_not_connected")),
+        };
+        let members = self.directory_using(&api, &workspace).await?;
+        Ok((workspace, members))
+    }
+
+    fn verify_workspace(&self, db: &Connection, expected: &str) -> ResultWeb<()> {
+        let workspace = crate::slack_connection::load(db, &crate::agents::id())
+            .map_err(|_| DATABASE)?
+            .map(|b| b.workspace)
+            .unwrap_or_else(|| self.app.workspace.clone());
+        if workspace == expected {
+            Ok(())
+        } else {
+            Err((StatusCode::CONFLICT, "slack_connection_changed"))
+        }
+    }
+
+    async fn directory_using(&self, slack: &SlackApi, workspace: &str) -> ResultWeb<Vec<Member>> {
         let mut members = Vec::new();
         let mut cursor = String::new();
         for _ in 0..100 {
-            let result = self
-                .slack
-                .call(
+            let result = slack
+                .call_with_token(
                     &self.app.db,
                     ("", ""),
                     &json!({
@@ -355,7 +408,7 @@ impl Web {
                     && !m.is_bot
                     && !m.is_app_user
                     && slack_id(&m.id)
-                    && m.team_id.as_deref() == Some(&self.app.workspace)
+                    && m.team_id.as_deref().is_none_or(|team| team == workspace)
             }));
             cursor = result["response_metadata"]["next_cursor"]
                 .as_str()
@@ -375,9 +428,10 @@ impl Web {
             ticks.tick().await;
             let Ok(config) = self.config() else { continue };
             let issuer = format!("https://{}", config.team_hostname);
+            let workspace = self.workspace();
             let pending = self.app.db.lock().expect("db lock").query_row(
                 "SELECT EXISTS(SELECT 1 FROM settings_people WHERE issuer=?1 AND slack_team=?2 AND slack_id IS NULL)",
-                params![issuer, self.app.workspace], |row| row.get::<_, bool>(0));
+                params![issuer, workspace], |row| row.get::<_, bool>(0));
             match pending {
                 Ok(false) => continue,
                 Err(_) => {
@@ -386,15 +440,26 @@ impl Web {
                 }
                 Ok(true) => {}
             }
-            let directory = match self.directory().await {
+            let (workspace, directory) = match self.directory().await {
                 Ok(directory) => directory,
                 Err((_, reason)) => {
                     eprintln!("component=settings operation=resolve_slack reason={reason}");
                     continue;
                 }
             };
-            let db = self.app.db.lock().expect("db lock");
-            if reconcile_slack(&db, &issuer, &self.app.workspace, &directory).is_err() {
+            let mut db = self.app.db.lock().expect("db lock");
+            let Ok(tx) = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            else {
+                crate::diagnostics::event("settings", "resolve_slack", "database_busy");
+                continue;
+            };
+            if self.verify_workspace(&tx, &workspace).is_err() {
+                continue;
+            }
+            if reconcile_slack(&tx, &issuer, &workspace, &directory)
+                .and_then(|()| tx.commit())
+                .is_err()
+            {
                 eprintln!("component=settings operation=resolve_slack reason=database_write");
             }
         }
@@ -495,6 +560,223 @@ async fn asset(
     )
 }
 
+fn verify_slack_agent(agent: &str) -> ResultWeb<()> {
+    if crate::agents::configured_ids()
+        .map_err(|_| DATABASE)?
+        .contains(agent)
+    {
+        Ok(())
+    } else {
+        Err((StatusCode::NOT_FOUND, "agent_not_found"))
+    }
+}
+
+async fn slack_status(
+    State(web): State<Web>,
+    headers: HeaderMap,
+    Path(agent): Path<String>,
+) -> Response {
+    reply(
+        async {
+            let (config, claims) = web.authenticate(&headers).await?;
+            managed::authorize(&config, &claims)?;
+            verify_slack_agent(&agent)?;
+            let binding =
+                crate::slack_connection::load(&web.app.db.lock().expect("db lock"), &agent)
+                    .map_err(|_| DATABASE)?;
+            Ok(axum::Json(match binding {
+                Some(binding) => {
+                    json!({"configured":true,"workspace":binding.workspace,"app_id":binding.app_id})
+                }
+                None => json!({"configured":false}),
+            })
+            .into_response())
+        }
+        .await,
+    )
+}
+
+async fn slack_connect(
+    State(web): State<Web>,
+    headers: HeaderMap,
+    Path(agent): Path<String>,
+    payload: Result<
+        axum::Json<crate::slack_connection::Tokens>,
+        axum::extract::rejection::JsonRejection,
+    >,
+) -> Response {
+    reply(async {
+        let (config, claims) = web.authenticate(&headers).await?;
+        managed::authorize(&config, &claims)?;
+        if headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) != Some(&config.origin) {
+            return Err((StatusCode::FORBIDDEN, "invalid_origin"));
+        }
+        verify_slack_agent(&agent)?;
+        let axum::Json(tokens) = payload.map_err(|_| (StatusCode::BAD_REQUEST, "invalid_slack_tokens"))?;
+        let binding = crate::slack_connection::validate(tokens).await.map_err(|reason| {
+            crate::metrics::agent_lifecycle("slack_connect", "failed");
+            crate::diagnostics::event("settings", "validate_slack", reason);
+            (StatusCode::BAD_REQUEST, reason)
+        })?;
+        crate::slack_connection::save(&mut web.app.db.lock().expect("db lock"), &agent, &binding)
+            .map_err(|error| {
+                crate::metrics::agent_lifecycle("slack_connect", "failed");
+                if matches!(&error, rusqlite::Error::SqliteFailure(failure, _) if failure.code == rusqlite::ErrorCode::ConstraintViolation) {
+                    (StatusCode::CONFLICT, "slack_app_already_assigned")
+                } else {
+                    crate::diagnostics::event("settings", "save_slack", "database_failed");
+                    DATABASE
+                }
+            })?;
+        crate::metrics::agent_lifecycle("slack_connect", "ok");
+        Ok(axum::Json(json!({"configured":true,"workspace":binding.workspace,"app_id":binding.app_id})).into_response())
+    }.await)
+}
+
+async fn slack_disconnect(
+    State(web): State<Web>,
+    headers: HeaderMap,
+    Path(agent): Path<String>,
+) -> Response {
+    reply(
+        async {
+            let (config, claims) = web.authenticate(&headers).await?;
+            managed::authorize(&config, &claims)?;
+            if headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) != Some(&config.origin) {
+                return Err((StatusCode::FORBIDDEN, "invalid_origin"));
+            }
+            verify_slack_agent(&agent)?;
+            crate::slack_connection::disconnect(&mut web.app.db.lock().expect("db lock"), &agent)
+                .map_err(|_| {
+                crate::metrics::agent_lifecycle("slack_disconnect", "failed");
+                crate::diagnostics::event("settings", "disconnect_slack", "database_failed");
+                DATABASE
+            })?;
+            crate::metrics::agent_lifecycle("slack_disconnect", "ok");
+            Ok(axum::Json(json!({"configured":false})).into_response())
+        }
+        .await,
+    )
+}
+
+async fn slack_members(
+    State(web): State<Web>,
+    headers: HeaderMap,
+    Path(agent): Path<String>,
+) -> Response {
+    reply(
+        async {
+            let (config, claims) = web.authenticate(&headers).await?;
+            managed::authorize(&config, &claims)?;
+            verify_slack_agent(&agent)?;
+            let (binding, selected) = {
+                let db = web.app.db.lock().expect("db lock");
+                let binding = crate::slack_connection::load(&db, &agent)
+                    .map_err(|_| DATABASE)?
+                    .ok_or((StatusCode::CONFLICT, "slack_not_connected"))?;
+                let selected: Option<String> = db.query_row(
+                "SELECT value FROM agent_settings WHERE agent_id=?1 AND key='slack_allowed_users'",
+                [&agent], |row| row.get(0)
+            ).optional().map_err(|_| DATABASE)?;
+                let selected: Option<Vec<String>> =
+                    serde_json::from_str(selected.as_deref().unwrap_or("null"))
+                        .map_err(|_| DATABASE)?;
+                (binding, selected.unwrap_or_default())
+            };
+            let slack = SlackApi::new(
+                crate::slack_endpoint().map_err(|_| DIRECTORY)?,
+                binding.tokens.bot_token,
+            )
+            .map_err(|_| DIRECTORY)?;
+            let mut members = web.directory_using(&slack, &binding.workspace).await?;
+            members.retain(|member| {
+                !member.deleted && !member.is_bot && !member.is_app_user && slack_id(&member.id)
+            });
+            Ok(axum::Json(
+                json!({"members":members,"selected":selected,"workspace":binding.workspace}),
+            )
+            .into_response())
+        }
+        .await,
+    )
+}
+
+#[derive(Deserialize)]
+struct SlackMembersInput {
+    workspace: String,
+    members: Vec<String>,
+}
+
+async fn slack_save_members(
+    State(web): State<Web>,
+    headers: HeaderMap,
+    Path(agent): Path<String>,
+    payload: Result<axum::Json<SlackMembersInput>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    reply(async {
+        let (config, claims) = web.authenticate(&headers).await?;
+        managed::authorize(&config, &claims)?;
+        if headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) != Some(&config.origin) {
+            return Err((StatusCode::FORBIDDEN, "invalid_origin"));
+        }
+        verify_slack_agent(&agent)?;
+        let axum::Json(input) = payload.map_err(|_| (StatusCode::BAD_REQUEST, "invalid_slack_members"))?;
+        if !input.members.iter().all(|id| slack_id(id)) {
+            return Err((StatusCode::BAD_REQUEST, "invalid_slack_members"));
+        }
+        let failure = |_| {
+            crate::metrics::agent_lifecycle("slack_members", "failed");
+            crate::diagnostics::event("settings", "save_slack_members", "database_failed");
+            DATABASE
+        };
+        let mut db = web.app.db.lock().expect("db lock");
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(failure)?;
+        let binding = crate::slack_connection::load(&tx, &agent).map_err(failure)?
+            .filter(|binding| binding.workspace == input.workspace)
+            .ok_or((StatusCode::CONFLICT, "slack_connection_changed"))?;
+        let ids: std::collections::BTreeSet<_> = input.members.into_iter().collect();
+        tx.execute("INSERT INTO agent_settings(agent_id,key,value) VALUES (?1,'slack_allowed_users',?2)
+            ON CONFLICT(agent_id,key) DO UPDATE SET value=excluded.value",
+            params![agent, json!(ids).to_string()]).map_err(failure)?;
+        tx.commit().map_err(failure)?;
+        crate::metrics::agent_lifecycle("slack_members", "ok");
+        Ok(axum::Json(json!({"workspace":binding.workspace,"selected":ids})).into_response())
+    }.await)
+}
+
+async fn slack_manifest(
+    State(web): State<Web>,
+    headers: HeaderMap,
+    Path(agent): Path<String>,
+) -> Response {
+    reply(
+        async {
+            let (config, claims) = web.authenticate(&headers).await?;
+            if !config.admins.contains(&claims.email) {
+                return Err(DENIED);
+            }
+            let registered = crate::agents::configured_ids().map_err(|_| DATABASE)?;
+            if !registered.contains(&agent) {
+                return Err((StatusCode::NOT_FOUND, "agent_not_found"));
+            }
+            let name =
+                crate::model::agent_display_name(&web.app.db.lock().expect("db lock"), &agent)
+                    .map_err(|_| DATABASE)?;
+            Ok(axum::Json(render_slack_manifest(&name)).into_response())
+        }
+        .await,
+    )
+}
+
+fn render_slack_manifest(name: &str) -> Value {
+    let mut manifest: Value =
+        serde_json::from_str(include_str!("settings/slack-app-manifest.json"))
+            .expect("bundled Slack app manifest is valid JSON");
+    manifest["display_information"]["name"] = json!(name);
+    manifest["features"]["bot_user"]["display_name"] = json!(name);
+    manifest
+}
+
 async fn home_page(State(web): State<Web>, headers: HeaderMap) -> Response {
     asset(
         web,
@@ -579,15 +861,19 @@ async fn list(State(web): State<Web>, headers: HeaderMap) -> Response {
         let (config, claims) = web.authenticate(&headers).await?;
         let admin = config.admins.contains(&claims.email);
         let directory = if admin { Some(web.directory().await) } else { None };
+        let workspace = web.workspace();
         let mut db = web.app.db.lock().expect("db lock");
         record_login(&mut db, &claims).map_err(|_| DATABASE)?;
-        if let Some(Ok(members)) = &directory {
-            reconcile_slack(&db, &claims.iss, &web.app.workspace, members).map_err(|_| DATABASE)?;
+        if let Some(Ok((directory_workspace, members))) = &directory {
+            let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(|_| DATABASE)?;
+            web.verify_workspace(&tx, directory_workspace)?;
+            reconcile_slack(&tx, &claims.iss, directory_workspace, members).map_err(|_| DATABASE)?;
+            tx.commit().map_err(|_| DATABASE)?;
         }
         let mut stmt = db.prepare("SELECT google_email, google_subject IS NOT NULL, slack_username, slack_id
             FROM settings_people WHERE issuer=?1 AND slack_team=?2 AND (?3 OR google_subject=?4)
             ORDER BY google_email").map_err(|_| DATABASE)?;
-        let links = stmt.query_map(params![claims.iss, web.app.workspace, admin, claims.sub], |row| {
+        let links = stmt.query_map(params![claims.iss, workspace, admin, claims.sub], |row| {
             Ok(json!({"google":row.get::<_,String>(0)?, "google_ready":row.get::<_,bool>(1)?,
                 "slack":row.get::<_,String>(2)?, "slack_id":row.get::<_,Option<String>>(3)?}))
         }).and_then(Iterator::collect::<rusqlite::Result<Vec<_>>>).map_err(|_| DATABASE)?;
@@ -598,7 +884,7 @@ async fn list(State(web): State<Web>, headers: HeaderMap) -> Response {
                 .and_then(Iterator::collect::<rusqlite::Result<Vec<_>>>).map_err(|_| DATABASE)?
         } else { Vec::new() };
         let (members, warning) = match directory {
-            Some(Ok(members)) => (members, None),
+            Some(Ok((_, members))) => (members, None),
             Some(Err((_, reason))) => {
                 eprintln!("component=settings operation=list_slack reason={reason}");
                 (Vec::new(), Some(reason))
@@ -635,7 +921,7 @@ async fn save(
         if input.is_empty() || input.len() > 80 || !input.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)) {
             return Err((StatusCode::BAD_REQUEST, "invalid_slack_username"));
         }
-        let members = web.directory().await?;
+        let (workspace, members) = web.directory().await?;
         let member = find_member(&members, input)?;
         if member.is_none() && slack_id(input) {
             return Err((StatusCode::BAD_REQUEST, "unknown_slack_member"));
@@ -644,7 +930,9 @@ async fn save(
         let slack = member.map(|m| &m.id);
         let mut db = web.app.db.lock().expect("db lock");
         record_login(&mut db, &claims).map_err(|_| DATABASE)?;
-        reconcile_slack(&db, &claims.iss, &web.app.workspace, &members).map_err(|_| DATABASE)?;
+        let db = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(|_| DATABASE)?;
+        web.verify_workspace(&db, &workspace)?;
+        reconcile_slack(&db, &claims.iss, &workspace, &members).map_err(|_| DATABASE)?;
         let subjects = {
             let mut stmt = db.prepare("SELECT subject FROM settings_google_accounts WHERE issuer=?1 AND email=?2 LIMIT 2")
                 .map_err(|_| DATABASE)?;
@@ -655,8 +943,9 @@ async fn save(
             return Err((StatusCode::CONFLICT, "ambiguous_google_email"));
         }
         db.execute("INSERT INTO settings_people (issuer,google_email,google_subject,slack_team,slack_username,slack_id)
-            VALUES (?1,?2,?3,?4,?5,?6)", params![claims.iss,google,subjects.first(),web.app.workspace,name,slack])
+            VALUES (?1,?2,?3,?4,?5,?6)", params![claims.iss,google,subjects.first(),workspace,name,slack])
             .map_err(|e| if e.sqlite_error_code() == Some(rusqlite::ErrorCode::ConstraintViolation) { CONFLICT } else { DATABASE })?;
+        db.commit().map_err(|_| DATABASE)?;
         Ok((StatusCode::CREATED, Json(json!({"ok":true}))).into_response())
     }.await)
 }
@@ -703,8 +992,9 @@ const VOICE_ADMISSION_DENIED: Failure = (StatusCode::FORBIDDEN, "voice_agent_adm
 
 async fn voice_access(web: &Web, headers: &HeaderMap) -> ResultWeb<(Claims, Vec<String>)> {
     let (_, claims) = web.authenticate(headers).await?;
-    let accounts = crate::agents::slack_accounts(&web.app.workspace, &web.app.user);
     let mut db = web.app.db.lock().expect("db lock");
+    let accounts = crate::agents::slack_accounts(&db, &web.app.workspace, &web.app.user)
+        .map_err(|_| DATABASE)?;
     record_login(&mut db, &claims).map_err(|_| DATABASE)?;
     let (agents, linked) = admitted_agents(&db, &claims, accounts).map_err(|_| DATABASE)?;
     if agents.is_empty() {
@@ -833,6 +1123,20 @@ async fn voice_call(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn slack_manifest_uses_the_current_agent_display_name() {
+        let manifest = render_slack_manifest("Operations & Support");
+        assert_eq!(
+            manifest["display_information"]["name"],
+            "Operations & Support"
+        );
+        assert_eq!(
+            manifest["features"]["bot_user"]["display_name"],
+            "Operations & Support"
+        );
+        assert_eq!(manifest["settings"]["socket_mode_enabled"], true);
+    }
 
     #[test]
     fn pending_links_bind_once_to_verified_subject_and_workspace_member() {
@@ -1032,6 +1336,7 @@ mod tests {
             user: "U1".into(),
             identity: crate::behavior::SlackIdentity::resolve("http://127.0.0.1:1", "test", "T1")
                 .await,
+            slack_app_id: None,
         });
         let mut web = Web::new(app, slack).unwrap();
         web.client = reqwest::Client::builder()

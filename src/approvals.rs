@@ -11,13 +11,14 @@ pub fn recover(db: &Connection) -> rusqlite::Result<()> {
         [],
     )?;
     db.execute(
-        "UPDATE config_approvals SET status='stale' WHERE setting_key=?1 AND status='pending' AND outbox_id IN (SELECT id FROM outbox WHERE agent_id=gateway_agent())",
-        [MCP_CALL],
+        "UPDATE config_approvals SET status='stale' WHERE setting_key IN (?1,?2) AND status='pending' AND outbox_id IN (SELECT id FROM outbox WHERE agent_id=gateway_agent())",
+        [TOOL_CALL, NATIVE_CALL],
     )?;
     Ok(())
 }
 
-const MCP_CALL: &str = "$mcp_call";
+const TOOL_CALL: &str = "$mcp_call";
+const NATIVE_CALL: &str = "$native_call";
 const GIT_PUSH: &str = "$git_push";
 
 fn connector_proposal_valid(key: &str, raw: &str) -> bool {
@@ -61,7 +62,7 @@ pub fn queue_config(
     previous: &str,
     proposed: &str,
 ) -> rusqlite::Result<Value> {
-    let (channel, thread) = origin;
+    let (channel, _) = origin;
     if previous == proposed {
         return Ok(json!({"key":key,"value":previous,"status":"unchanged"}));
     }
@@ -99,20 +100,43 @@ pub fn queue_config(
         }
         text
     };
-    let outbox = crate::automations::queue_message(
-        tx,
-        crate::diagnostics::TURN.try_with(|id| *id).ok(),
-        origin,
-        &text,
-        None,
-        None,
-    )?;
-    tx.execute("INSERT INTO config_approvals(outbox_id,channel,thread,previous,proposed,setting_key,label) VALUES (?1,?2,?3,?4,?5,?6,?7)",
-        params![outbox,channel,thread,previous,proposed,key,label])?;
-    let id = tx.last_insert_rowid();
+    let id = queue_card(tx, origin, key, label, previous, proposed, &text)?;
     Ok(
         json!({"approval_id":id,"key":key,"proposed":proposed,"proposed_model":proposed,"status":"pending Slack approval; not applied"}),
     )
+}
+
+fn queue_card(
+    tx: &rusqlite::Transaction<'_>,
+    (channel, thread): (&str, &str),
+    key: &str,
+    label: &str,
+    previous: &str,
+    proposed: &str,
+    text: &str,
+) -> rusqlite::Result<i64> {
+    if let Ok(turn) = crate::diagnostics::TURN.try_with(|id| *id)
+        && tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM updates WHERE id=?1 AND agent_id=gateway_agent() AND state='cancelled')",
+            [turn], |row| row.get::<_, bool>(0),
+        )?
+    {
+        return Err(rusqlite::Error::QueryReturnedNoRows);
+    }
+    let outbox = crate::automations::queue_message(
+        tx,
+        crate::diagnostics::TURN.try_with(|id| *id).ok(),
+        (channel, thread),
+        text,
+        None,
+        None,
+    )?;
+    tx.execute(
+        "INSERT INTO config_approvals(outbox_id,channel,thread,previous,proposed,setting_key,label)
+         VALUES (?1,?2,?3,?4,?5,?6,?7)",
+        params![outbox, channel, thread, previous, proposed, key, label],
+    )?;
+    Ok(tx.last_insert_rowid())
 }
 
 fn collection_changes(key: &str, previous: &str, proposed: &str, compact: bool) -> Option<String> {
@@ -284,10 +308,12 @@ pub fn handle(app: &crate::App, payload: Value) -> rusqlite::Result<()> {
         _ => return Ok(()),
     };
     let mut db = app.db.lock().expect("db lock");
-    if !crate::model::slack_sender_allowed(&db, user, &app.user)? {
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    if !app.slack_binding_current(&tx)?
+        || !crate::model::slack_sender_allowed(&tx, user, &app.user)?
+    {
         return Ok(());
     }
-    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let row = tx.query_row(
         "SELECT a.channel,a.thread,a.previous,a.proposed,o.receipt,a.setting_key,a.label,o.channel,o.thread,o.automation_run FROM config_approvals a JOIN outbox o ON o.id=a.outbox_id WHERE o.agent_id=gateway_agent() AND a.id=?1 AND a.status='pending'",
         [id], |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,Option<String>>(4)?,r.get::<_,String>(5)?,r.get::<_,String>(6)?,r.get::<_,String>(7)?,r.get::<_,String>(8)?,r.get::<_,Option<i64>>(9)?))
@@ -338,8 +364,10 @@ pub fn handle(app: &crate::App, payload: Value) -> rusqlite::Result<()> {
             "denied",
             format!("Denied approval {id}. No change was applied."),
         )
-    } else if key == MCP_CALL {
+    } else if key == TOOL_CALL {
         ("approved", format!("Approved MCP call {id}."))
+    } else if key == NATIVE_CALL {
+        ("approved", format!("Approved tool call {id}."))
     } else if key == GIT_PUSH {
         (
             "authorized",
@@ -434,12 +462,12 @@ pub fn resolve(
 
 // The waiting turn owns the arguments and is the only code that can forward
 // this call. Pending cards lose their authority when that turn goes away.
-struct PendingMcpCall<'a> {
+struct PendingToolCall<'a> {
     db: &'a crate::Db,
     id: i64,
 }
 
-impl Drop for PendingMcpCall<'_> {
+impl Drop for PendingToolCall<'_> {
     fn drop(&mut self) {
         let result = (|| {
             let mut db = self.db.lock().expect("db lock");
@@ -450,7 +478,7 @@ impl Drop for PendingMcpCall<'_> {
                 |row| row.get::<_, bool>(0),
             )?;
             if pending {
-                resolve(&tx, self.id, "stale", "This MCP approval request expired.")?;
+                resolve(&tx, self.id, "stale", "This tool approval request expired.")?;
             }
             tx.commit()
         })();
@@ -467,6 +495,142 @@ pub async fn approve_mcp_call(
     tool: &str,
     args: &Value,
 ) -> Result<(), (&'static str, &'static str)> {
+    let text =
+        format!("Approval requested: call MCP tool {server:?} / {tool:?} with arguments\n{args}");
+    if text.chars().count() > 38_000 {
+        return Err((
+            "approval_details_too_large",
+            "MCP call arguments exceed the Slack approval card limit.",
+        ));
+    }
+    await_call_approval(db, (channel, thread), TOOL_CALL, tool, &text)
+        .await
+        .map_err(|(reason, message)| match reason {
+            "approval_denied" => (reason, "The MCP call was denied in Slack."),
+            _ => (reason, message),
+        })
+}
+
+pub(crate) async fn approve_native_call(
+    db: &crate::Db,
+    origin: (&str, &str),
+    tool: &str,
+    args: &Value,
+) -> Result<(), (&'static str, &'static str)> {
+    let preview;
+    let args = if tool == "slack_api" {
+        preview = crate::slack_api::approval_preview(db, origin, args);
+        &preview
+    } else {
+        args
+    };
+    let summary = approval_arguments(tool, args);
+    let details = crate::model::render_approval_value(&summary, false);
+    let text = format!("Approval requested: call {tool:?}\n\n{details}");
+    await_call_approval(db, origin, NATIVE_CALL, tool, &text).await
+}
+
+fn approval_arguments(tool: &str, args: &Value) -> Value {
+    let fields: &[&str] = match tool {
+        "create_agent" => &["id"],
+        "authenticated_http" => &["action", "connection", "method"],
+        "slack_api" => &["method"],
+        "git_repository" => &["action", "repository", "commit"],
+        "integration_credentials" => &["action", "connector", "account"],
+        "read_workspace_file" => &["path", "workdir"],
+        "sandbox_exec" => &["workdir", "timeout_seconds"],
+        "browser_desktop" => &["action", "tab"],
+        "run_subagent" => &["agent", "workdir"],
+        "connect_integration" => &["connector"],
+        "configuration" => &["action", "key"],
+        "automation" => &["action", "id", "name"],
+        _ => &[],
+    };
+    let mut summary = serde_json::Map::new();
+    for field in fields {
+        if let Some(value) = args.get(field).filter(|v| v.is_string() || v.is_number()) {
+            summary.insert((*field).into(), value.clone());
+        }
+    }
+    if tool == "sandbox_exec"
+        && let Some(command) = args["command"].as_str()
+    {
+        summary.insert("command".into(), json!(safe_approval_text(command)));
+    }
+    if tool == "slack_api" {
+        if let Some(route) = args["delivery_thread"].as_str() {
+            summary.insert("delivery_thread".into(), json!(route));
+        }
+        for key in ["channel", "channel_id", "thread_ts", "ts", "text", "path"] {
+            if let Some(value) = args["params"][key].as_str() {
+                summary.insert(key.into(), json!(safe_approval_text(value)));
+            }
+        }
+    }
+    if tool == "authenticated_http"
+        && let Some(path) = args["path"].as_str()
+    {
+        summary.insert("path".into(), json!(safe_approval_text(path)));
+    }
+    Value::Object(summary)
+}
+
+fn safe_approval_text(text: &str) -> String {
+    let lowered = text.to_ascii_lowercase();
+    let sensitive = [
+        "--header",
+        "--user",
+        "--proxy-user",
+        "--oauth2-bearer",
+        "--netrc",
+        "--pass",
+        "authorization",
+        "bearer ",
+        "xox",
+        "xapp-",
+        "ghp_",
+        "github_pat_",
+        "password",
+        "api_key",
+        "secret",
+        "token=",
+        "private key",
+        "cookie",
+    ]
+    .iter()
+    .any(|marker| lowered.contains(marker))
+        || text.split_whitespace().any(|word| {
+            word.starts_with("-u")
+                || word.starts_with("-H")
+                || word.split_once("://").is_some_and(|(_, rest)| {
+                    rest.split('/')
+                        .next()
+                        .is_some_and(|authority| authority.contains('@'))
+                })
+        });
+    if sensitive {
+        let action = text
+            .split_whitespace()
+            .next()
+            .filter(|word| {
+                word.len() <= 40 && word.bytes().all(|b| b.is_ascii_alphabetic() || b == b'-')
+            })
+            .unwrap_or("Content");
+        // Redact the whole argument string so continuation lines and quoted
+        // credential values are covered too.
+        format!("{action} [credential-bearing text redacted]")
+    } else {
+        text.to_owned()
+    }
+}
+
+async fn await_call_approval(
+    db: &crate::Db,
+    (channel, thread): (&str, &str),
+    key: &str,
+    tool: &str,
+    text: &str,
+) -> Result<(), (&'static str, &'static str)> {
     if channel == crate::voice::ORIGIN {
         let available = voice_delivery_available(&db.lock().expect("db lock")).map_err(|_| {
             (
@@ -481,41 +645,26 @@ pub async fn approve_mcp_call(
             ));
         }
     }
-    let text =
-        format!("Approval requested: call MCP tool {server:?} / {tool:?} with arguments\n{args}");
-    if text.chars().count() > 38_000 {
+    if !approval_text_fits(text) {
         return Err((
             "approval_details_too_large",
-            "MCP call arguments exceed the Slack approval card limit.",
+            "The request details exceed Slack's approval card limit.",
         ));
     }
     let queue = || {
         let mut db = db.lock().expect("db lock");
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let outbox = crate::automations::queue_message(
-            &tx,
-            crate::diagnostics::TURN.try_with(|id| *id).ok(),
-            (channel, thread),
-            &text,
-            None,
-            None,
-        )?;
-        tx.execute(
-            "INSERT INTO config_approvals(outbox_id,channel,thread,previous,proposed,setting_key,label)
-             VALUES (?1,?2,?3,'','',?4,?5)",
-            params![outbox, channel, thread, MCP_CALL, tool],
-        )?;
-        let id = tx.last_insert_rowid();
+        let id = queue_card(&tx, (channel, thread), key, tool, "", "", text)?;
         tx.commit()?;
         Ok::<_, rusqlite::Error>(id)
     };
     let db_error = |_| {
         (
             "approval_database_failed",
-            "MCP approval could not be recorded or checked.",
+            "Tool approval could not be recorded or checked.",
         )
     };
-    let pending = PendingMcpCall {
+    let pending = PendingToolCall {
         db,
         id: queue().map_err(db_error)?,
     };
@@ -534,7 +683,7 @@ pub async fn approve_mcp_call(
             match (status.as_str(), delivery.as_str()) {
                 ("approved", _) => return Ok(()),
                 ("denied", _) => {
-                    return Err(("approval_denied", "The MCP call was denied in Slack."));
+                    return Err(("approval_denied", "The tool call was denied in Slack."));
                 }
                 ("pending", "failed" | "unknown") => {
                     return Err((
@@ -543,14 +692,19 @@ pub async fn approve_mcp_call(
                     ));
                 }
                 ("pending", _) => tokio::time::sleep(std::time::Duration::from_millis(250)).await,
-                _ => return Err(("approval_inactive", "The MCP approval is no longer active.")),
+                _ => {
+                    return Err((
+                        "approval_inactive",
+                        "The tool approval is no longer active.",
+                    ));
+                }
             }
         }
     })
     .await;
     decision.unwrap_or(Err((
         "approval_timeout",
-        "The MCP approval request expired after five minutes.",
+        "The tool approval request expired after five minutes.",
     )))
 }
 
@@ -573,17 +727,27 @@ pub async fn run_pushes(db: crate::Db) -> Result<(), Box<dyn std::error::Error +
             row
         };
         if let Some((id, channel, thread, commit, saved_plan, automation_run)) = job {
-            let result = match serde_json::from_str::<crate::repository::Push>(&saved_plan) {
-                Ok(plan) => {
-                    let operation = run_push(&db, &plan, &commit);
-                    match plan.turn {
-                        Some(turn) => crate::diagnostics::TURN.scope(turn, operation).await,
-                        None => operation.await,
+            let policy = crate::tool_policy::resolve(
+                &db,
+                "git_repository",
+                crate::tool_policy::ToolPolicy::Allow,
+            );
+            let result = if matches!(policy, Ok(crate::tool_policy::ToolPolicy::Reject) | Err(_)) {
+                crate::diagnostics::event("git", "execute_approval", "tool_policy_blocks_push");
+                Err("Current tool policy does not permit the push.".into())
+            } else {
+                match serde_json::from_str::<crate::repository::Push>(&saved_plan) {
+                    Ok(plan) => {
+                        let operation = run_push(&db, &plan, &commit);
+                        match plan.turn {
+                            Some(turn) => crate::diagnostics::TURN.scope(turn, operation).await,
+                            None => operation.await,
+                        }
                     }
-                }
-                Err(_) => {
-                    crate::diagnostics::event("git", "approval", "invalid_plan");
-                    Err("Could not read the approved Git push.".into())
+                    Err(_) => {
+                        crate::diagnostics::event("git", "approval", "invalid_plan");
+                        Err("Could not read the approved Git push.".into())
+                    }
                 }
             };
             let (status, text) = match result {
@@ -671,8 +835,17 @@ async fn call_repo(
                 .ok_or("Specify the full 40-character commit SHA.")?;
             let (plan, preview) = repository::prepare(db, repo, commit).await?;
             let registration = &plan.repo.registration;
-            if !registration.require_push_approval {
-                return Ok(json!({"result":run_push(db, &plan, commit).await?}));
+            use crate::tool_policy::{ToolPolicy, resolve};
+            match resolve(db, "git_repository", ToolPolicy::Allow) {
+                Ok(ToolPolicy::Allow) if !registration.require_push_approval => {
+                    return Ok(json!({"result":run_push(db, &plan, commit).await?}));
+                }
+                Ok(ToolPolicy::Allow | ToolPolicy::RequireApproval) => {}
+                Ok(ToolPolicy::Reject) => return Err("Git push rejected by policy.".into()),
+                Err(reason) => {
+                    crate::diagnostics::event("git", "approval", reason);
+                    return Err("Could not read Git tool policy.".into());
+                }
             }
             let label = format!(
                 "{} on {} ({})\nRemote branch at request: {}\n{preview}",
@@ -700,6 +873,41 @@ async fn call_repo(
 mod tests {
     use super::*;
     use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn native_approval_shows_the_operation_without_shell_arguments() {
+        let preview = approval_arguments(
+            "sandbox_exec",
+            &json!({
+                "command":"curl --header secret-value https://internal.example",
+                "workdir":"/workspace"
+            }),
+        );
+        assert_eq!(
+            preview["command"],
+            "curl [credential-bearing text redacted]"
+        );
+        assert_eq!(
+            approval_arguments("sandbox_exec", &json!({"command":"git status --short"}))["command"],
+            "git status --short"
+        );
+        assert_eq!(preview["workdir"], "/workspace");
+        assert!(!preview.to_string().contains("secret-value"));
+        let continued = approval_arguments(
+            "sandbox_exec",
+            &json!({
+                "command": "curl -u \\n'user:example-value' https://internal.example"
+            }),
+        );
+        let card = crate::model::render_approval_value(&continued, false);
+        assert!(card.contains("curl"));
+        assert!(!card.contains("example-value"));
+
+        assert_eq!(
+            approval_arguments("create_agent", &json!({"id":"family"}))["id"],
+            "family"
+        );
+    }
 
     #[test]
     fn structured_configuration_approval_shows_nested_values_and_keeps_raw_proposal() {
@@ -882,6 +1090,7 @@ mod tests {
             secret: "test".into(),
             workspace: "T1".into(),
             user: "U1".into(),
+            slack_app_id: None,
         };
         let proposal = propose_config(
             &mut app.db.lock().unwrap(),
@@ -943,6 +1152,7 @@ mod tests {
             secret: "test".into(),
             workspace: "T1".into(),
             user: "U1".into(),
+            slack_app_id: None,
         };
         let commit = "a123".repeat(10);
         let proposal = propose_config(

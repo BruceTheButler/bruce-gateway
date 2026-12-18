@@ -45,11 +45,13 @@ pub fn stop(
     user: &str,
 ) -> rusqlite::Result<()> {
     let mut conn = app.db.lock().expect("db lock");
-    if !crate::model::slack_sender_allowed(&conn, user, &app.user)? {
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    if !app.slack_binding_current(&tx)?
+        || !crate::model::slack_sender_allowed(&tx, user, &app.user)?
+    {
         crate::log_slack_event("skipped", "unauthorised_stop_sender", Some(id), None);
         return Ok(());
     }
-    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     // Slack authorizes access to the channel. Only accept stops for sessions
     // this gateway is tracking, and process each delivery once.
     let inserted = tx.execute(

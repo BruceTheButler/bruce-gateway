@@ -337,6 +337,8 @@ fn dynamic_tools() -> Value {
             "type":"object","properties":{"command":{"type":"string"},"workdir":{"type":["string","null"]},"timeout_seconds":{"type":"integer","minimum":0,"maximum":4294967295u32,"description":"Command deadline in seconds; default 120. Choose a longer timeout for builds and tests, or 0 for no deadline."}},
             "additionalProperties":false,"required":["command"]
         }},
+        {"type":"function","name":"create_agent","description":"Register a new agent by ID.","inputSchema":{"type":"object","properties":{"id":{"type":"string"}},"required":["id"],"additionalProperties":false}},
+        {"type":"function","name":"list_agents","description":"List registered agents and their display names.","inputSchema":{"type":"object","properties":{},"additionalProperties":false}},
         imagegen::tool(),
         subagent::tool(),
         subagent::read_tool(),
@@ -530,7 +532,7 @@ async fn open_thread(
     tools
         .as_array_mut()
         .expect("tool array")
-        .extend(connectors.iter().flat_map(crate::mcp::Server::specs));
+        .extend(connectors.iter().flat_map(|server| server.specs(db)));
     let mut instructions = INSTRUCTIONS.to_owned();
     if let Some(workspace) = workspace_instructions().await {
         instructions.push_str("\n\n");

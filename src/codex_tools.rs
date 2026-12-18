@@ -34,9 +34,6 @@ impl ToolDispatcher<'_> {
             if !advertises(catalog, tool) {
                 return json!({"ok": false, "error": "tool is outside this agent's permissions"});
             }
-            if tool == "refresh_tools" {
-                return crate::mcp::refresh_tools(self.db).await;
-            }
             if let Some((server, entry)) = self
                 .connectors
                 .iter()
@@ -44,7 +41,48 @@ impl ToolDispatcher<'_> {
             {
                 return server.call(self.db, self.origin, entry, args).await;
             }
+            use crate::tool_policy::{ToolPolicy, resolve};
+            let has_detailed_approval = match tool {
+                "configuration" => !matches!(args["action"].as_str(), Some("list" | "get")),
+                "git_repository" => args["action"] == "push",
+                "integration_credentials" => {
+                    matches!(args["action"].as_str(), Some("update" | "delete"))
+                }
+                _ => false,
+            };
+            let fallback = if tool == "create_agent" {
+                ToolPolicy::RequireApproval
+            } else {
+                ToolPolicy::Allow
+            };
+            match resolve(self.db, tool, fallback) {
+                Ok(ToolPolicy::Allow) => {}
+                Ok(ToolPolicy::Reject) => return json!({"error":"Tool rejected by policy."}),
+                Ok(ToolPolicy::RequireApproval) if has_detailed_approval => {}
+                Ok(ToolPolicy::RequireApproval) => {
+                    if let Err((reason, message)) =
+                        crate::approvals::approve_native_call(self.db, self.origin, tool, args)
+                            .await
+                    {
+                        crate::diagnostics::event("tool_policy", "approve", reason);
+                        return json!({"error":message});
+                    }
+                    if !matches!(
+                        resolve(self.db, tool, fallback),
+                        Ok(ToolPolicy::Allow | ToolPolicy::RequireApproval)
+                    ) {
+                        return json!({"error":"Tool policy changed during approval."});
+                    }
+                }
+                Err(reason) => {
+                    crate::diagnostics::event("tool_policy", "resolve", reason);
+                    return json!({"error":"Could not read tool policy."});
+                }
+            }
             match tool {
+                "create_agent" => crate::agents::create(self.db, args),
+                "list_agents" => crate::agents::list(self.db),
+                "refresh_tools" => crate::mcp::refresh_tools(self.db).await,
                 "integration_credentials" => {
                     crate::settings::credential_call(self.db, self.gateway_turn, self.origin, args)
                         .await

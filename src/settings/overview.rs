@@ -69,9 +69,9 @@ pub(super) async fn get(State(web): State<Web>, headers: HeaderMap, uri: Uri) ->
             eprintln!("component=settings operation=overview reason=agent_roster_read_failed kind={:?}", error.kind());
             (StatusCode::SERVICE_UNAVAILABLE, "agent_roster_unavailable")
         })?;
-        let accounts = crate::agents::slack_accounts(&web.app.workspace, &web.app.user).collect::<Vec<_>>();
         let mut data = (|| {
             let mut db = web.app.db.lock().expect("db lock");
+            let accounts = crate::agents::slack_accounts(&db, &web.app.workspace, &web.app.user)?;
             record_login(&mut db, &claims)?;
             let (admitted, linked) = admitted_agents(&db, &claims, accounts.iter().cloned())?;
             snapshot(&db, &ids, Viewer { admitted: &admitted, admin, linked }, &accounts, &crate::agents::id(), page)

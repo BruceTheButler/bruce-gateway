@@ -354,7 +354,25 @@ const BROWSER_DESKTOP: Setting = Setting {
     encode: crate::browser_desktop::encode,
 };
 
+const TOOL_POLICIES: Setting = Setting {
+    web_view: |value| value,
+    key: crate::tool_policy::KEY,
+    label: "Tool approval policies",
+    description: "Agent-scoped policies keyed by operation. Native tools use their tool name; MCP tools use mcp:<connector>:<tool>. Unlisted operations keep their existing defaults.",
+    value_schema: |_| json!({"type":"object","additionalProperties":{"type":"object","required":["decision"],"additionalProperties":false,"properties":{"decision":{"enum":["allow","require_approval","reject"]}}}}),
+    default_raw: "{}",
+    decode: |raw| serde_json::from_str(&raw),
+    encode: |value, _| {
+        serde_json::from_value::<std::collections::BTreeMap<String, crate::tool_policy::Rule>>(
+            value.clone(),
+        )
+        .map_err(|_| "provide an object mapping tool operations to approval decisions")?;
+        Ok(value.to_string())
+    },
+};
+
 const SETTINGS: &[Setting] = &[
+    TOOL_POLICIES,
     BROWSER_DESKTOP,
     WEB_SETTINGS,
     SLACK_DENIED_METHODS,
@@ -627,7 +645,11 @@ enum ConfigArgs {
 pub(crate) fn entry_map(key: &str) -> bool {
     matches!(
         key,
-        "mcp_servers" | "http_connections" | "git_repositories" | crate::credential_services::KEY
+        "mcp_servers"
+            | "http_connections"
+            | "git_repositories"
+            | crate::credential_services::KEY
+            | crate::tool_policy::KEY
     )
 }
 

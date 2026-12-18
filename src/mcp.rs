@@ -1,4 +1,5 @@
 //! Approved agent settings register stdio and Streamable HTTP MCP servers.
+use crate::tool_policy::ToolPolicy;
 mod http;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -84,15 +85,6 @@ pub struct Tool {
     #[serde(default)]
     description: String,
     input_schema: Value,
-}
-
-#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-enum ToolPolicy {
-    #[default]
-    Allow,
-    RequireApproval,
-    Reject,
 }
 
 #[derive(Deserialize, Default)]
@@ -838,9 +830,6 @@ impl Server {
                 let Some(name) = entry["name"].as_str() else {
                     return fail("invalid_tool_name");
                 };
-                if self.tool_policy(name) == ToolPolicy::Reject {
-                    continue;
-                }
                 let Ok(tool) = serde_json::from_value::<Tool>(entry.clone()) else {
                     return fail("invalid_tool_definition");
                 };
@@ -865,15 +854,31 @@ impl Server {
         fail("page_limit")
     }
 
-    pub fn specs(&self) -> impl Iterator<Item = Value> + '_ {
-        self.tools.values().map(|tool| {
-            let description = if self.tool_policy(&tool.name) == ToolPolicy::RequireApproval {
+    pub fn specs<'a>(&'a self, db: &'a crate::Db) -> impl Iterator<Item = Value> + 'a {
+        let rules = crate::tool_policy::rules(db)
+            .map_err(|reason| {
+                crate::diagnostics::event("tool_policy", "advertise_mcp", reason);
+            })
+            .ok();
+        self.tools.values().filter_map(move |tool| {
+            let operation = format!("mcp:{}:{}", self.name, tool.name);
+            let policy = rules
+                .as_ref()?
+                .get(&operation)
+                .map(|rule| rule.decision)
+                .unwrap_or_else(|| self.tool_policy(&tool.name));
+            if policy == ToolPolicy::Reject {
+                return None;
+            }
+            let description = if policy == ToolPolicy::RequireApproval {
                 format!("{} Each call requires Slack approval.", tool.description)
             } else {
                 tool.description.clone()
             };
-            json!({"type":"function","name":format!("{}__{}", self.name, tool.name),
-                "description":description,"inputSchema":tool.input_schema})
+            Some(
+                json!({"type":"function","name":format!("{}__{}", self.name, tool.name),
+                "description":description,"inputSchema":tool.input_schema}),
+            )
         })
     }
 
@@ -907,7 +912,12 @@ impl Server {
                 "MCP registration changed. Start a new turn.",
             );
         }
-        let policy = self.tool_policy(&tool.name);
+        let operation = format!("mcp:{}:{}", self.name, tool.name);
+        let fallback = self.tool_policy(&tool.name);
+        let policy = match crate::tool_policy::resolve(db, &operation, fallback) {
+            Ok(policy) => policy,
+            Err(reason) => return fail(reason, "Could not read tool policy."),
+        };
         if policy == ToolPolicy::Reject {
             return fail("policy_reject", "MCP tool is rejected by policy.");
         }
@@ -942,6 +952,19 @@ impl Server {
                 reason,
                 "Could not select a single integration credential for this agent.",
             );
+        }
+        match crate::tool_policy::resolve(db, &operation, fallback) {
+            Ok(ToolPolicy::Reject) => {
+                return fail("policy_reject", "MCP tool is rejected by policy.");
+            }
+            Ok(ToolPolicy::RequireApproval) if policy != ToolPolicy::RequireApproval => {
+                return fail(
+                    "policy_changed",
+                    "Tool policy changed. Retry the call for approval.",
+                );
+            }
+            Ok(_) => {}
+            Err(reason) => return fail(reason, "Could not read tool policy."),
         }
         self.call_upstream(db, tool, args, account).await
     }
@@ -1614,6 +1637,7 @@ for line in sys.stdin:
             user: "U1".into(),
             workspace: "T1".into(),
             identity: Default::default(),
+            slack_app_id: None,
         };
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -1660,7 +1684,11 @@ for line in sys.stdin:
         );
         settings["fixture"]["allow_tools"] = json!(["first"]);
         approve(settings.clone(), "3.0");
-        assert!(catalog()[0].find("fixture__new_tool").is_none());
+        assert!(
+            !catalog()[0]
+                .specs(&db)
+                .any(|spec| spec["name"] == "fixture__new_tool")
+        );
 
         settings["fixture"]
             .as_object_mut()
@@ -1672,7 +1700,11 @@ for line in sys.stdin:
         let servers = catalog();
         let server = &servers[0];
         let tool = server.find("fixture__first").unwrap();
-        assert!(server.find("fixture__new_tool").is_none());
+        assert!(
+            !server
+                .specs(&db)
+                .any(|spec| spec["name"] == "fixture__new_tool")
+        );
         let args = json!({"title":"example"});
         rt.block_on(async {
             for (action, expected) in [
@@ -1909,12 +1941,13 @@ for line in sys.stdin:
         let db = std::sync::Arc::new(std::sync::Mutex::new(
             rusqlite::Connection::open_in_memory().unwrap(),
         ));
+        crate::init(&db.lock().unwrap()).unwrap();
         server.tools = rt.block_on(server.discover(&db)).unwrap();
-        assert_eq!(server.specs().count(), 1);
-        assert!(server.find("fixture__create_datasource").is_none());
+        assert_eq!(server.specs(&db).count(), 1);
+        assert!(server.find("fixture__create_datasource").is_some());
         server.default_tool_policy = ToolPolicy::Allow;
         server.tools = rt.block_on(server.discover(&db)).unwrap();
-        assert_eq!(server.specs().count(), 2);
+        assert_eq!(server.specs(&db).count(), 2);
         assert!(server.find("fixture__create_datasource").is_some());
         let tool = server.find("fixture__query_loki_logs").unwrap();
         let reply =

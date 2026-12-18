@@ -635,39 +635,29 @@ with tempfile.TemporaryDirectory() as tmp:
             with sqlite3.connect(db) as conn:
                 assert conn.execute("SELECT state FROM updates WHERE thread=?", (thread,)).fetchone() == ("running",)
                 assert conn.execute("SELECT count(*) FROM outbox WHERE thread=?", (thread,)).fetchone() == (0,)
-    agent_state = state / "secondary-state"
-    agent_state.mkdir()
-    app_file = state / "secondary-app-token"
-    bot_file = state / "secondary-bot-token"
-    app_file.write_text("xapp-secondary\n")
-    bot_file.write_text("secondary-bot\n")
+    agent_state = Path(db).parent / "agents" / "secondary"
     primary_instructions = gateway_cwd / "AGENTS.md"
     primary_instructions.write_text("Primary fixture persona")
     secondary_instructions = gateway_cwd / "data/workspaces/secondary/AGENTS.md"
     secondary_instructions.parent.mkdir(parents=True, exist_ok=True)
     secondary_instructions.write_text("Secondary fixture persona")
-    config = state / "agents.json"
-    agent = {
-        "id": "secondary",
-        "state_dir": str(agent_state),
-        "slack": {
-            "team_id": "T2", "user_id": "U2",
-            "app_token_file": str(app_file), "bot_token_file": str(bot_file),
-        },
-    }
-    config.write_text(json.dumps({"agents": [agent]}))
     env.pop("BRUCE_TEST_CODEX_HOME")
     env.update(CODEX_HOME=str(codex_home), BRUCE_AGENT_ID="bruce",
-               BRUCE_AGENTS_CONFIG=str(config), BRUCE_SANDBOX_IMAGE="fixture-sandbox:deployment")
+               BRUCE_SANDBOX_IMAGE="fixture-sandbox:deployment")
     with sqlite3.connect(db) as conn:
         conn.execute("INSERT INTO settings VALUES (?, ?)",
                      ("additional_instructions", "Shared fixture instructions"))
-    duplicate = subprocess.run([binary], env=dict(env, BRUCE_AGENT_ID="secondary"),
-                               cwd=gateway_cwd, capture_output=True, text=True, timeout=5)
-    assert duplicate.returncode != 0 and "invalid_or_duplicate_agent_id" in duplicate.stderr
     proc = subprocess.Popen([binary], env=env, cwd=gateway_cwd)
     try:
         assert connections.get(timeout=8)
+        with sqlite3.connect(db) as conn:
+            conn.execute("INSERT INTO registered_agents VALUES ('secondary')")
+            conn.execute("""INSERT INTO integration_accounts (service,endpoint,account,secret,all_agents,label)
+                VALUES ('gateway_slack','https://slack.com/api','fixture-secondary',?,0,NULL)""",
+                (json.dumps({"kind": "password", "username": "xapp-secondary", "password": "secondary-bot"}),))
+            conn.execute("INSERT INTO integration_account_grants VALUES ('gateway_slack','https://slack.com/api','fixture-secondary','secondary')")
+            conn.execute("INSERT INTO slack_bindings VALUES ('secondary','T2','A2','fixture-secondary')")
+            conn.execute("INSERT INTO agent_settings VALUES ('secondary','slack_allowed_users',?)", (json.dumps(["U2"]),))
         assert secondary_connections.get(timeout=8)
         send(frame("shared-id", "D1", "im", "20.0", "ping", user="U1"))
         reply = sent.get(timeout=8)
@@ -730,7 +720,7 @@ with tempfile.TemporaryDirectory() as tmp:
         approval = card["blocks"][1]["elements"][0]["value"]
         assert secondary_sent.get(timeout=8)["text"] == "Slack allowed users pending approval."
         with sqlite3.connect(db) as conn:
-            assert conn.execute("SELECT value FROM agent_settings WHERE agent_id='secondary' AND key='slack_allowed_users'").fetchone() is None
+            assert json.loads(conn.execute("SELECT value FROM agent_settings WHERE agent_id='secondary' AND key='slack_allowed_users'").fetchone()[0]) == ["U2"]
         secondary_frames.put({"type": "interactive", "envelope_id": "approve-slack-users", "payload": {
             "type": "block_actions", "team": {"id": "T2"}, "user": {"id": "U2"},
             "channel": {"id": "D2"}, "message": {"thread_ts": "25.0", "ts": "10.1"},
@@ -741,7 +731,7 @@ with tempfile.TemporaryDirectory() as tmp:
         assert (followup["thread_ts"], followup["text"]) == ("25.0", "Received the approval result.")
         with sqlite3.connect(db) as conn:
             raw, = conn.execute("SELECT value FROM agent_settings WHERE agent_id='secondary' AND key='slack_allowed_users'").fetchone()
-            assert json.loads(raw) == ["U3", "U4"]
+            assert json.loads(raw) == ["U2", "U3", "U4"]
         for user, channel, kind in [("U3", "D3", "im"), ("U4", "G2", "group"),
                                     ("U2", "C2", "channel")]:
             send_secondary(frame("allowed-" + user, channel, kind, "23.0", "ping", user=user))
@@ -763,10 +753,6 @@ with tempfile.TemporaryDirectory() as tmp:
         assert proc.wait(timeout=5) == 0
     assert not sent.qsize() and not secondary_sent.qsize()
 
-    bot_file.write_text("fake")
-    rejected = subprocess.run([binary], env=env, cwd=gateway_cwd,
-                              capture_output=True, text=True, timeout=5)
-    assert rejected.returncode != 0 and "agent secondary: agent needs distinct state" in rejected.stderr
     fixture.shutdown()
 
 print("PASS: native Socket Mode ack and reconnect, public/private messages, redelivery, thread isolation, restart, Agent Sessions Stop, Codex turns, allowlisted model configuration and fake Docker exec")

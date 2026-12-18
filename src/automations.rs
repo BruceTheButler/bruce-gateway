@@ -845,7 +845,7 @@ mod tests {
                 )
             })
             .unwrap();
-        let root = crate::claim(&mut c).unwrap().unwrap();
+        let root = crate::claim(&mut c, None).unwrap().unwrap();
         assert_eq!((&root.1[..], &root.2[..]), ("C2", ""));
         c.execute(
             "UPDATE outbox SET state='sent',receipt='12.0' WHERE id=?1",
@@ -869,6 +869,7 @@ mod tests {
             workspace: "T1".into(),
             user: "U1".into(),
             identity: crate::behavior::SlackIdentity::default(),
+            slack_app_id: None,
         };
         crate::approvals::handle(&app,json!({
             "team":{"id":"T1"},"user":{"id":"U1"},"channel":{"id":"C2"},
@@ -901,11 +902,11 @@ mod tests {
             "U1"
         );
 
-        let edit = crate::claim(&mut c).unwrap().unwrap();
+        let edit = crate::claim(&mut c, None).unwrap().unwrap();
         assert_eq!(edit.4.as_deref(), Some("12.0"));
         let result =
             queue_message(&c, Some(continuation), ("D1", "1.0"), "Result", None, None).unwrap();
-        let delivered = crate::claim(&mut c).unwrap().unwrap();
+        let delivered = crate::claim(&mut c, None).unwrap().unwrap();
         assert_eq!(
             (delivered.0, &delivered.1[..], &delivered.2[..]),
             (result, "C2", "12.0")
@@ -929,9 +930,9 @@ mod tests {
         let turn = job(&c, id).unwrap().unwrap().last_turn.unwrap();
         let root = queue_message(&c, Some(turn), ("D1", "1.0"), "Progress", None, None).unwrap();
         let reply = queue_message(&c, Some(turn), ("D1", "1.0"), "Result", None, None).unwrap();
-        assert_eq!(crate::claim(&mut c).unwrap().unwrap().0, root);
+        assert_eq!(crate::claim(&mut c, None).unwrap().unwrap().0, root);
         crate::init(&c).unwrap();
-        assert!(crate::claim(&mut c).unwrap().is_none());
+        assert!(crate::claim(&mut c, None).unwrap().is_none());
         assert_eq!(
             c.query_row("SELECT state FROM outbox WHERE id=?1", [reply], |row| {
                 row.get::<_, String>(0)

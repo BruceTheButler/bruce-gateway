@@ -276,7 +276,10 @@ async fn worker(
                 tx.commit()?;
                 continue;
             }
-            let reply = reply.expect("cancelled turn must be marked cancelling");
+            let Some(reply) = reply else {
+                tx.commit()?;
+                continue;
+            };
             let (state, body) = match &reply {
                 Ok(crate::behavior::TurnReply::Silent) => ("silent", ""),
                 Ok(crate::behavior::TurnReply::Answer(answer)) => ("answered", answer.as_str()),
@@ -291,11 +294,11 @@ async fn worker(
                     )
                 }
             };
-            tx.execute(
+            let completed = tx.execute(
                 "UPDATE updates SET state=?1 WHERE agent_id=gateway_agent() AND id=?2 AND state='running'",
                 params![state, id],
             )?;
-            if state == "silent" {
+            if completed == 0 || state == "silent" {
                 tx.commit()?;
                 continue;
             }

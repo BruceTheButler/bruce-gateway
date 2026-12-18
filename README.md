@@ -270,60 +270,35 @@ The GitHub MCP remains available for GitHub-specific operations. Repository
 hooks and deployment monitoring belong to the deployment. A local skill can
 teach the agent how to verify a deployment after the remote accepts a push.
 
-## Additional Slack agents
+## Register agents and connect Slack
 
-The primary agent reads `BRUCE_AGENT_ID` from the deployment and defaults to `bruce`.
-Set `BRUCE_AGENTS_CONFIG` to an optional JSON file inside the gateway container
-to run additional agents alongside it. The gateway reads the file at startup.
-Restart it after changing the file or rotating a Slack token.
+The default agent uses `BRUCE_AGENT_ID` (default `bruce`). Keep that ID
+and `BRUCE_DB` unchanged when upgrading. Ask an agent to use `create_agent`
+with a unique lowercase ID. The primary supervisor starts a worker with
+isolated state beside the gateway database. `list_agents` shows the registry.
+Use `configuration` to set a display name and grant sandbox mounts as needed.
 
-```json
-{
-  "agents": [
-    {
-      "id": "family",
-      "slack": {
-        "team_id": "T0123456789",
-        "user_id": "U0123456789",
-        "app_token_file": "/run/bruce-agents/family/slack_app",
-        "bot_token_file": "/run/bruce-agents/family/slack_bot"
-      },
-      "state_dir": "/state/agents/family"
-    }
-  ]
-}
-```
+In **Settings → Connections → Slack**, choose an agent and copy its manifest.
+Create and install the Slack app in Slack, then enter its app-level Socket
+Mode token and bot token in Settings. After connecting, pick allowed workspace
+members. This also reconnects an existing Slack app on upgrade. Existing
+`slack_allowed_users` stays in SQLite under the same agent and workspace.
+Move an env-only bootstrap member into that list before retiring the old deployment.
 
-- Create and install a separate Slack app with Socket Mode for each extra
-  agent. Use the same scopes and event subscriptions as the main app. The
-  `user_id` is the initial authorised member. Remove `channel_id` from older Slack configuration
-  and remove `mcp_deployment` from older agent configuration.
-  Each bot also handles messages in channels covered by its Slack subscriptions.
-  If you invite two bots to a channel, both can respond there.
-- Mount the JSON and token files read-only in the gateway. Provision a
-  distinct writable state directory for each agent. Use paths as seen inside
-  the gateway. Agent IDs must be unique and contain 1–63 lowercase letters,
-  digits or hyphens, including the primary agent’s ID.
-- Use the configuration tool to set the agent's sandbox network. If upgrading a config
-  that used `sandbox_container` or `sandbox`, remove those fields. To carry over existing
-  files, configure that agent's existing workspace directory as a
-  `/workspace` bind and preserve UID/GID 1000:1000.
-- All agents share the deployment’s `CODEX_HOME` and its ChatGPT OAuth login.
-  Mount that directory persistently in the gateway. Without `CODEX_HOME`,
-  the subprocess uses `/tmp/.codex`.
-- All agent workers use the primary gateway database at `BRUCE_DB`. The
-  primary migrates its existing records before starting workers. The migration
-  assumes there is no secondary database to merge. Keep the primary agent ID
-  stable so it continues to own its records.
-- Conversation history, queues, approvals and agent settings are scoped to the
-  runtime agent. The optional instructions file appends agent-specific Codex
-  instructions. GitHub sign-in and connector state still use the agent's state
-  directory. See the [gateway data audit](docs/gateway-data.md) for ownership and
-  the outstanding credential design.
-- Each additional agent runs in a worker process with its own Slack
-  connection. Socket Mode reconnects on transient connection failures.
-  An unexpected worker exit makes the gateway exit so the deployment's
-  restart policy can relaunch the workers together.
+The Settings listener and health endpoint start without Slack. For a blank
+database, set `BRUCE_SETTINGS_BOOTSTRAP` to a JSON object with the same
+`team_hostname`, `audience`, `origin` and `admins` fields as `web_settings`.
+Persisted `web_settings` takes precedence when present.
+
+The per-agent `tool_policies` setting accepts a `decision` of `allow`,
+`require_approval` or `reject` for each operation. Use `add_entry` or
+`update_entry` to change one operation. Native tools use the tool name. MCP tools use
+`mcp:<connector>:<upstream-tool>`. The existing approval cards still show
+configuration changes and the exact Git push being proposed.
+
+The primary scrape reports `bruce_gateway_registered_workers`,
+`bruce_gateway_configured_slack_connections`, and bounded
+`bruce_gateway_agent_lifecycle_total` outcomes for worker and Settings actions.
 
 ## Workspace skills
 

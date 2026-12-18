@@ -17,6 +17,21 @@ use rusqlite::Connection;
 
 use crate::{Db, diagnostics};
 
+static AGENT_LIFECYCLE: LazyLock<prometheus::IntCounterVec> = LazyLock::new(|| {
+    register_int_counter_vec!(
+        "bruce_gateway_agent_lifecycle_total",
+        "Agent worker and Slack connection lifecycle results in the primary gateway.",
+        &["operation", "outcome"]
+    )
+    .unwrap()
+});
+
+pub(crate) fn agent_lifecycle(operation: &'static str, outcome: &'static str) {
+    AGENT_LIFECYCLE
+        .with_label_values(&[operation, outcome])
+        .inc();
+}
+
 static BUILD: LazyLock<IntGauge> = LazyLock::new(|| {
     let gauge = IntGauge::with_opts(
         Opts::new("bruce_gateway_build_info", "Gateway build information.")
@@ -485,6 +500,23 @@ pub(crate) async fn scrape(State(db): State<Db>) -> Response {
     let (registry, worker_metrics, queue_up) = match tokio::task::spawn_blocking(move || {
         let db = db.lock().expect("db lock");
         let registry = queue_metrics(&db)?;
+        for (name, help, sql) in [
+            (
+                "bruce_gateway_registered_workers",
+                "Additional agents registered in the gateway.",
+                "SELECT count(*) FROM registered_agents",
+            ),
+            (
+                "bruce_gateway_configured_slack_connections",
+                "Agents with a configured Slack connection.",
+                "SELECT count(*) FROM slack_bindings WHERE account IS NOT NULL",
+            ),
+        ] {
+            let gauge = IntGauge::new(name, help).unwrap();
+            gauge.set(db.query_row(sql, [], |row| row.get(0))?);
+            registry.register(Box::new(gauge)).unwrap();
+        }
+
         subagent_metrics(&db, &registry)?;
         mcp_tool_result_metrics(&db, &registry)?;
         let discovery = mcp_discovery_metrics(&db, &registry)?;

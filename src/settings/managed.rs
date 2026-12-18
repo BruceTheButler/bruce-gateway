@@ -49,10 +49,12 @@ pub(super) async fn index(State(web): State<Web>, headers: HeaderMap) -> Respons
             let (config, claims) = web.authenticate(&headers).await?;
             let db = web.app.db.lock().expect("db lock");
             let mut connections = Vec::new();
+            let mut slack_agents = Vec::new();
             if config.admins.contains(&claims.email) {
                 let mut seen = std::collections::BTreeSet::new();
                 let agents = crate::agents::configured_ids().map_err(|_| CONNECTION_UNAVAILABLE)?;
                 for agent in agents {
+                    slack_agents.push(json!({"id":agent,"name":crate::model::agent_display_name(&db, &agent).map_err(|_| DATABASE)?}));
                     for (name, _) in crate::credential_services::runtime_services(&db, &agent)
                         .map_err(|_| DATABASE)?
                     {
@@ -66,7 +68,7 @@ pub(super) async fn index(State(web): State<Web>, headers: HeaderMap) -> Respons
                     }
                 }
             }
-            Ok(Json(json!({"email":claims.email,"connections":connections})).into_response())
+            Ok(Json(json!({"email":claims.email,"connections":connections,"slack_agents":slack_agents})).into_response())
         }
         .await,
     )
