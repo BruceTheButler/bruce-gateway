@@ -87,7 +87,7 @@ class Fixture(http.server.BaseHTTPRequestHandler):
             self.reply({"ok": True, "team_id": "T1", "user_id": user_id, "user": handle})
             return
         data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-        if self.path == "/api/agents.sessions.setStatus":
+        if self.path == "/api/assistant.threads.setStatus":
             secondary = data["channel_id"] in ("D2", "D3", "G2", "C2")
             expected_bot = "secondary-bot" if secondary else "fake"
             assert self.headers["Authorization"] == f"Bearer {expected_bot}"
@@ -260,10 +260,10 @@ with tempfile.TemporaryDirectory() as tmp:
                 send(f)
                 seen = result("C1", "1.0", "<@U98> Tagged public post")
                 session = {"channel_id": "C1", "thread_ts": "1.0"}
-                assert working_statuses.get(timeout=8) == dict(session, status="processing")
+                assert working_statuses.get(timeout=8) == dict(session, status="is working…")
                 assert working_statuses.empty()
                 finish_first_reply.set()
-                assert working_statuses.get(timeout=8) == dict(session, status="active")
+                assert working_statuses.get(timeout=8) == dict(session, status="")
                 frames.put({"type": "disconnect"})
                 assert connections.get(timeout=8)
                 send(f)
@@ -440,7 +440,7 @@ with tempfile.TemporaryDirectory() as tmp:
 
                 send(frame("wait", "D1", "im", "14.0", "Wait for Slack Stop", user="U1"))
                 session = {"channel_id": "D1", "thread_ts": "14.0"}
-                assert working_statuses.get(timeout=8) == dict(session, status="processing")
+                assert working_statuses.get(timeout=8) == dict(session, status="is working…")
                 deadline = time.monotonic() + 8
                 while "Wait for Slack Stop" not in codex_log.read_text():
                     assert time.monotonic() < deadline, "Codex did not start"
@@ -457,7 +457,7 @@ with tempfile.TemporaryDirectory() as tmp:
                 send(stop)
                 stopped = sent.get(timeout=8)
                 assert (stopped["thread_ts"], stopped["text"]) == ("14.0", "Stopped the requested work.")
-                assert working_statuses.get(timeout=8) == dict(session, status="active")
+                assert working_statuses.get(timeout=8) == dict(session, status="")
                 send(stop)
                 assert sent.empty()
                 with sqlite3.connect(db) as conn:

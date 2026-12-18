@@ -3,7 +3,7 @@ use rusqlite::{Connection, params};
 use serde_json::{Value, json};
 use std::time::Duration;
 
-const METHOD: &str = "agents.sessions.setStatus";
+const METHOD: &str = "assistant.threads.setStatus";
 
 // Existing threads are known at enqueue. New threads become addressable
 // once Slack acknowledges the first message.
@@ -109,7 +109,7 @@ pub async fn run(db: Db, token: String) -> Result<(), Box<dyn std::error::Error 
                     params![channel, thread],
                 )?;
             }
-            let status = if active { "processing" } else { "active" };
+            let status = if active { "is working…" } else { "" };
             let response = client
                 .post(format!("{api}/{METHOD}"))
                 .bearer_auth(&token)
@@ -176,9 +176,6 @@ pub async fn run(db: Db, token: String) -> Result<(), Box<dyn std::error::Error 
                 continue;
             }
 
-            if body["warning"] == "missing_agent_session_stopped_event_subscription" {
-                eprintln!("{context} warning=missing_agent_session_stopped_event_subscription");
-            }
             if already_cleared {
                 eprintln!("{context} result=already_cleared slack_error={error:?}");
             } else {
