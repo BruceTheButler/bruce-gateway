@@ -416,7 +416,24 @@ impl SlackApi {
                 origin
             },
         );
-        self.request(&call).await
+        let result = self.request(&call).await;
+        if call.method == "chat.postMessage"
+            && result["ok"] == true
+            && let (Some(channel), Some(thread)) = (
+                call.params.get("channel").and_then(Value::as_str),
+                call.params.get("thread_ts").and_then(Value::as_str),
+            )
+            && let Err(error) =
+                crate::working::reply_posted(&db.lock().expect("db lock"), channel, thread)
+        {
+            crate::diagnostics::detail(
+                "slack_api",
+                "refresh_working_status",
+                "database_error",
+                format_args!("sqlite_code={:?}", error.sqlite_error_code()),
+            );
+        }
+        result
     }
 
     pub(crate) async fn upload_for_outbox(

@@ -27,7 +27,7 @@ fn changes(conn: &Connection) -> rusqlite::Result<Vec<(String, String, bool)>> {
             UNION SELECT channel,thread FROM config_approvals WHERE outbox_id IN (SELECT id FROM outbox WHERE agent_id=gateway_agent() AND automation_run IS NULL) AND status IN ('authorized','pushing')
         )
         SELECT channel,thread,1 FROM active
-        EXCEPT SELECT channel,thread,1 FROM working_sessions WHERE agent_id=gateway_agent() AND confirmed=1
+        EXCEPT SELECT channel,thread,1 FROM working_sessions WHERE agent_id=gateway_agent() AND confirmed>0
         UNION ALL
         SELECT channel,thread,0 FROM working_sessions WHERE agent_id=gateway_agent()
         EXCEPT SELECT channel,thread,0 FROM active",
@@ -35,6 +35,17 @@ fn changes(conn: &Connection) -> rusqlite::Result<Vec<(String, String, bool)>> {
     statement
         .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
         .collect()
+}
+
+// Slack clears status when a reply is posted. A negative generation marks
+// a status to refresh and prevents an in-flight request confirming an old one.
+pub(crate) fn reply_posted(conn: &Connection, channel: &str, thread: &str) -> rusqlite::Result<()> {
+    conn.execute(
+        "UPDATE working_sessions SET confirmed=-abs(confirmed)-1
+         WHERE agent_id=gateway_agent() AND channel=?1 AND thread=?2",
+        params![channel, thread],
+    )?;
+    Ok(())
 }
 
 pub fn stop(
@@ -102,13 +113,35 @@ pub async fn run(db: Db, token: String) -> Result<(), Box<dyn std::error::Error 
         let pending = changes(&db.lock().expect("db lock"))?;
         let mut delay = Duration::from_millis(200);
         for (channel, thread, active) in pending {
-            if active {
+            let generation = if active {
+                let conn = db.lock().expect("db lock");
                 // Record intent so a restart can clear an ambiguous Slack write.
-                db.lock().expect("db lock").execute(
+                conn.execute(
                     "INSERT OR IGNORE INTO working_sessions(agent_id,channel,thread) VALUES (gateway_agent(),?1,?2)",
                     params![channel, thread],
-                )?;
-            }
+                ).inspect_err(|error| {
+                    crate::diagnostics::detail(
+                        "working",
+                        "record_status_intent",
+                        "database_error",
+                        format_args!("channel={channel} thread_ts={thread} sqlite_code={:?}", error.sqlite_error_code()),
+                    );
+                })?;
+                conn.query_row(
+                    "SELECT confirmed FROM working_sessions WHERE agent_id=gateway_agent() AND channel=?1 AND thread=?2",
+                    params![channel, thread],
+                    |row| row.get::<_, i64>(0),
+                ).inspect_err(|error| {
+                    crate::diagnostics::detail(
+                        "working",
+                        "read_status_generation",
+                        "database_error",
+                        format_args!("channel={channel} thread_ts={thread} sqlite_code={:?}", error.sqlite_error_code()),
+                    );
+                })?
+            } else {
+                0
+            };
             let status = if active { "is working…" } else { "" };
             let response = client
                 .post(format!("{api}/{METHOD}"))
@@ -181,14 +214,30 @@ pub async fn run(db: Db, token: String) -> Result<(), Box<dyn std::error::Error 
             } else {
                 eprintln!("{context} result=accepted");
             }
-            let sql = if active {
-                "UPDATE working_sessions SET confirmed=1 WHERE agent_id=gateway_agent() AND channel=?1 AND thread=?2"
+            let conn = db.lock().expect("db lock");
+            if active {
+                conn.execute(
+                    "UPDATE working_sessions SET confirmed=abs(confirmed)+1
+                     WHERE agent_id=gateway_agent() AND channel=?1 AND thread=?2 AND confirmed=?3",
+                    params![channel, thread, generation],
+                )
+                .inspect_err(|error| {
+                    crate::diagnostics::detail(
+                        "working",
+                        "confirm_status_generation",
+                        "database_error",
+                        format_args!(
+                            "channel={channel} thread_ts={thread} sqlite_code={:?}",
+                            error.sqlite_error_code()
+                        ),
+                    );
+                })?;
             } else {
-                "DELETE FROM working_sessions WHERE agent_id=gateway_agent() AND channel=?1 AND thread=?2"
-            };
-            db.lock()
-                .expect("db lock")
-                .execute(sql, params![channel, thread])?;
+                conn.execute(
+                    "DELETE FROM working_sessions WHERE agent_id=gateway_agent() AND channel=?1 AND thread=?2",
+                    params![channel, thread],
+                )?;
+            }
         }
         tokio::time::sleep(delay).await;
     }
@@ -239,6 +288,12 @@ mod tests {
         )
         .unwrap();
         assert_eq!(changes(&db).unwrap(), vec![channel.clone()]);
+
+        reply_posted(&db, "D1", "1.0").unwrap();
+        assert_eq!(
+            changes(&db).unwrap(),
+            vec![channel.clone(), ("D1".into(), "1.0".into(), true)]
+        );
 
         db.execute("UPDATE outbox SET state='sent'", []).unwrap();
         assert_eq!(

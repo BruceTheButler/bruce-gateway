@@ -28,6 +28,8 @@ from docker_fixture import install_fake_docker
 
 sent = queue.Queue()
 working_statuses = queue.Queue()
+progress_statuses = queue.Queue()
+progress_status_started = threading.Event()
 finish_first_reply = threading.Event()
 frames = queue.Queue()
 acks = queue.Queue()
@@ -93,6 +95,9 @@ class Fixture(http.server.BaseHTTPRequestHandler):
             assert self.headers["Authorization"] == f"Bearer {expected_bot}"
             if (data["channel_id"], data["thread_ts"]) in (("C1", "1.0"), ("D1", "14.0")):
                 working_statuses.put(data)
+            if (data["channel_id"], data["thread_ts"]) == ("C1", "31.0"):
+                progress_statuses.put(data["status"])
+                progress_status_started.set()
             self.reply({"ok": True})
             return
         assert self.path in ("/api/chat.postMessage", "/api/chat.update"), self.path
@@ -104,6 +109,7 @@ class Fixture(http.server.BaseHTTPRequestHandler):
         if data["text"] == "echo: <@U98> Tagged public post":
             assert finish_first_reply.wait(timeout=8), "test did not release reply"
         if self.path == "/api/chat.postMessage" and data.get("thread_ts") == "31.0":
+            assert progress_status_started.wait(timeout=8)
             self.server.progress_posts = getattr(self.server, "progress_posts", 0) + 1
             self.reply({"ok": True, "ts": f"31.{self.server.progress_posts}"})
         else:
@@ -262,8 +268,25 @@ with tempfile.TemporaryDirectory() as tmp:
                 session = {"channel_id": "C1", "thread_ts": "1.0"}
                 assert working_statuses.get(timeout=8) == dict(session, status="is working…")
                 assert working_statuses.empty()
+                with sqlite3.connect(db) as conn:
+                    conn.execute("""
+                        CREATE TRIGGER reject_status_refresh BEFORE UPDATE OF confirmed ON working_sessions
+                        WHEN NEW.confirmed < 0 BEGIN SELECT RAISE(ABORT, 'fixture private error'); END
+                    """)
                 finish_first_reply.set()
                 assert working_statuses.get(timeout=8) == dict(session, status="")
+                with sqlite3.connect(db) as conn:
+                    conn.execute("DROP TRIGGER reject_status_refresh")
+                    assert conn.execute(
+                        "SELECT state, receipt FROM outbox WHERE channel='C1' AND thread='1.0'"
+                    ).fetchall() == [("sent", "10.1")]
+                logs = gateway_log.read_text()
+                refresh_error = next(line for line in logs.splitlines()
+                                     if "stage=refresh_working_status outcome=database_error" in line)
+                assert refresh_error.count(" turn=") == 1
+                assert " turn=- id=" in refresh_error
+                assert "sqlite_code=Some(ConstraintViolation)" in logs
+                assert "fixture private error" not in logs
                 frames.put({"type": "disconnect"})
                 assert connections.get(timeout=8)
                 send(f)
@@ -300,6 +323,9 @@ with tempfile.TemporaryDirectory() as tmp:
                     assert (post["channel"], post["thread_ts"], post["text"]) == (
                         "C1", "31.0", first), post
                     assert "ts" not in post, post
+                    if segment == 1:
+                        assert progress_statuses.get(timeout=8) == "is working…"
+                    assert progress_statuses.get(timeout=8) == "is working…"
                     codex_log.with_suffix(f".progress-{index}").touch()
                     edit = sent.get(timeout=8)
                     assert (edit["channel"], edit["ts"], edit["text"]) == (
@@ -307,6 +333,7 @@ with tempfile.TemporaryDirectory() as tmp:
                     assert "thread_ts" not in edit, edit
                     codex_log.with_suffix(f".progress-{index + 1}").touch()
                 seen = result("C1", "31.0", "<@U98> Exercise live progress")
+                assert progress_statuses.get(timeout=8) == ""
                 upload = frame("EvUpload", "D1", "im", "32.1", "Check the screenshot",
                                user="U1", subtype="file_share", thread_ts="32.0",
                                files=[{"id": "F1", "url_private": "https://files.slack.com/private-fixture"}])
