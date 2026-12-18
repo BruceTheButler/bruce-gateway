@@ -4,6 +4,10 @@
     "description": "An agent connected through Bruce Gateway"
   },
   "features": {
+    "agent_view": {
+      "agent_description": "An AI assistant connected through Bruce Gateway.",
+      "suggested_prompts": []
+    },
     "app_home": {
       "home_tab_enabled": false,
       "messages_tab_enabled": true,
