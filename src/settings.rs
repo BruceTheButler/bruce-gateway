@@ -188,6 +188,7 @@ impl Web {
             .route("/voice/agents", get(voice_agents))
             .route("/voice/call", get(voice_call))
             .route("/settings/connections", get(managed::index_page))
+            .route("/settings/connections/slack", get(managed::slack_page))
             .route("/settings/connections.js", get(managed::index_script))
             .route("/settings/api/connections", get(managed::index))
             .route("/settings/api/slack/{agent}/manifest", get(slack_manifest))

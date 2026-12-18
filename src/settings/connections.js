@@ -12,7 +12,22 @@ async function load() {
   if (!response.ok) throw new Error('Could not load integration credentials. Reload the page to try again.');
   const data = await response.json();
   document.getElementById('account').textContent = data.email;
-  if (data.slack_agents?.length) showSlackSetup(data.slack_agents);
+  const slackSettings = document.getElementById('slack-settings');
+  if (slackSettings) {
+    const agents = data.slack_agents ?? [];
+    notice.hidden = agents.length > 0;
+    notice.textContent = 'Slack settings are unavailable for this account.';
+    if (agents.length) showSlackSetup(agents, slackSettings);
+    return;
+  }
+  if (data.slack_agents?.length) {
+    const card = document.createElement('section');
+    card.className = 'card';
+    const heading = document.createElement('h2');
+    heading.append(link('Slack', '/settings/connections/slack'));
+    card.append(heading);
+    document.getElementById('connections').append(card);
+  }
   data.connections.sort((a, b) => a.name.localeCompare(b.name));
   for (const connection of data.connections) {
     const card = document.createElement('section');
@@ -61,11 +76,10 @@ async function slackRequest(path, method = 'GET', body) {
   return value;
 }
 
-function showSlackSetup(agents) {
+function showSlackSetup(agents, container) {
   const card = document.createElement('section');
   card.className = 'card';
   card.innerHTML = `
-    <h2>Slack</h2>
     <label>Agent <select class="slack-agent"></select></label>
     <button type="button" class="slack-manifest">Copy manifest</button>
     <form class="slack-connect">
@@ -76,11 +90,15 @@ function showSlackSetup(agents) {
     <button type="button" class="slack-disconnect" hidden>Disconnect Slack</button>
     <p class="slack-status" role="status"></p>
     <form class="slack-members" hidden>
-      <label>Find Slack members <input type="search"></label>
-      <div class="slack-member-list"></div>
+      <h2>Allowed members</h2>
+      <p class="slack-empty">No members on this list.</p>
+      <ul class="slack-member-list"></ul>
+      <label>Add a Slack member <input type="search" autocomplete="off"></label>
+      <p class="slack-search-status" role="status"></p>
+      <ul class="slack-search-results"></ul>
       <button>Save allowed members</button>
     </form>`;
-  document.getElementById('connections').append(card);
+  container.append(card);
   const agent = card.querySelector('.slack-agent');
   const connect = card.querySelector('.slack-connect');
   const disconnect = card.querySelector('.slack-disconnect');
@@ -95,20 +113,52 @@ function showSlackSetup(agents) {
   let selected = new Set();
   let version = 0;
 
-  function renderMembers() {
+  const empty = memberForm.querySelector('.slack-empty');
+  const results = memberForm.querySelector('.slack-search-results');
+  const searchStatus = memberForm.querySelector('.slack-search-status');
+  const memberName = member => member.real_name || member.name || member.id;
+
+  function memberRow(name, action, activate) {
+    const row = document.createElement('li');
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.textContent = action;
+    button.setAttribute('aria-label', action + ' ' + name);
+    button.addEventListener('click', activate);
+    row.append(document.createTextNode(name + ' '), button);
+    return row;
+  }
+
+  function renderAllowed() {
     list.replaceChildren();
+    empty.hidden = selected.size > 0;
+    for (const id of selected) {
+      const member = current.members.find(member => member.id === id);
+      list.append(memberRow(member ? memberName(member) : id, 'Remove', () => {
+        selected.delete(id);
+        renderAllowed();
+        renderSearch();
+        search.focus();
+      }));
+    }
+  }
+
+  function renderSearch() {
+    results.replaceChildren();
     const query = search.value.trim().toLowerCase();
-    for (const member of current.members) {
-      const name = member.real_name || member.name || member.id;
-      if (!name.toLowerCase().includes(query)) continue;
-      const row = document.createElement('label');
-      const checkbox = document.createElement('input');
-      checkbox.type = 'checkbox';
-      checkbox.checked = selected.has(member.id);
-      checkbox.addEventListener('change', () => checkbox.checked
-        ? selected.add(member.id) : selected.delete(member.id));
-      row.append(checkbox, document.createTextNode(' ' + name));
-      list.append(row);
+    searchStatus.textContent = '';
+    if (!query) return;
+    const matches = current.members.filter(member =>
+      !selected.has(member.id) && memberName(member).toLowerCase().includes(query));
+    if (!matches.length) searchStatus.textContent = 'No matching members to add.';
+    for (const member of matches) {
+      results.append(memberRow(memberName(member), 'Add', () => {
+        selected.add(member.id);
+        search.value = '';
+        renderAllowed();
+        renderSearch();
+        search.focus();
+      }));
     }
   }
 
@@ -128,7 +178,8 @@ function showSlackSetup(agents) {
       current = members;
       selected = new Set(current.selected);
       search.value = '';
-      renderMembers();
+      renderAllowed();
+      renderSearch();
       memberForm.hidden = false;
     }
   }
@@ -137,7 +188,10 @@ function showSlackSetup(agents) {
     connect.reset();
     refresh().catch(report);
   });
-  search.addEventListener('input', renderMembers);
+  search.addEventListener('input', renderSearch);
+  search.addEventListener('keydown', event => {
+    if (event.key === 'Enter') event.preventDefault();
+  });
   card.querySelector('.slack-manifest').addEventListener('click', async () => {
     try {
       const manifest = await slackRequest(path() + '/manifest');

@@ -33,6 +33,16 @@ pub(super) async fn index_page(State(web): State<Web>, headers: HeaderMap) -> Re
     .await
 }
 
+pub(super) async fn slack_page(State(web): State<Web>, headers: HeaderMap) -> Response {
+    asset(
+        web,
+        headers,
+        "text/html; charset=utf-8",
+        include_str!("slack.html"),
+    )
+    .await
+}
+
 pub(super) async fn index_script(State(web): State<Web>, headers: HeaderMap) -> Response {
     asset(
         web,
