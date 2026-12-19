@@ -160,6 +160,7 @@ dependencies = [
  "ring",
  "rquickjs",
  "rusqlite",
+ "rustls",
  "serde",
  "serde_json",
  "sha2",

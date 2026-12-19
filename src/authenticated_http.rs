@@ -1,3 +1,4 @@
+mod certificate;
 mod websocket;
 
 use crate::auth::AccountSecret;
@@ -23,6 +24,8 @@ struct Connection {
     credential_header: Option<String>,
     credential_query_parameter: Option<String>,
     timeout_seconds: Option<u64>,
+    #[serde(default)]
+    tls_certificate_enrollment: bool,
     session_check: Option<SessionCheck>,
     websocket: Option<websocket::Config>,
 }
@@ -173,6 +176,11 @@ fn parse(value: Value) -> Result<Connections, &'static str> {
         {
             return Err("Use a separate credential service for each distinct HTTP origin.");
         }
+        if connection.tls_certificate_enrollment
+            && (!connection.origin.starts_with("https://") || connection.websocket.is_some())
+        {
+            return Err("Certificate enrollment requires an HTTPS connection without WebSocket");
+        }
         if let Some(websocket) = &connection.websocket {
             if !connection.origin.starts_with("https://") {
                 return Err("WebSocket connections require an HTTPS origin");
@@ -230,6 +238,7 @@ pub fn schema(_: &[String]) -> Value {
             "credential_service":{"type":"string","description":"Named credential service"},
             "websocket":websocket::config_schema(),
             "timeout_seconds":{"type":"integer","minimum":1,"maximum":600,"description":"HTTP request deadline in seconds, default 20"},
+            "tls_certificate_enrollment":{"type":"boolean","description":"Opt in to certificate enrollment during the request TLS handshake. Defaults to normal HTTPS trust validation."},
             "credential_header":{"type":"string","description":"Header name for a custom header credential"},
             "credential_query_parameter":{"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$","description":"Inject a managed header credential as this query parameter on an HTTPS HTTP connection"},
             "session_check":{
@@ -436,7 +445,13 @@ async fn execute(
     if !query.is_empty() {
         url.query_pairs_mut().extend_pairs(query);
     }
-    let client = client()?;
+    let enrollment_client;
+    let client = if connection.tls_certificate_enrollment {
+        enrollment_client = certificate::client(db, &connection.origin)?;
+        &enrollment_client
+    } else {
+        client()?
+    };
     let method =
         Method::from_bytes(method.as_bytes()).map_err(|_| ("arguments", "invalid_method"))?;
     let service = selected_service()?;
@@ -574,17 +589,17 @@ fn endpoint(connection: &Connection, path: &str) -> Url {
 fn client() -> Result<&'static Client, Failure> {
     static CLIENT: OnceLock<Option<Client>> = OnceLock::new();
     CLIENT
-        .get_or_init(|| {
-            Client::builder()
-                .no_proxy()
-                .redirect(reqwest::redirect::Policy::none())
-                .retry(reqwest::retry::never())
-                .user_agent("Mozilla/5.0")
-                .build()
-                .ok()
-        })
+        .get_or_init(|| client_builder().build().ok())
         .as_ref()
         .ok_or(("client", "client_initialization_failed"))
+}
+
+fn client_builder() -> reqwest::ClientBuilder {
+    Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
+        .user_agent("Mozilla/5.0")
 }
 
 fn load_cookies(seed: &str, origin: &Url) -> Result<CookieStore, Failure> {

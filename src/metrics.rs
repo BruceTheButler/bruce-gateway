@@ -533,6 +533,7 @@ fn credential_request_metrics(db: &Connection, registry: &Registry) -> rusqlite:
     for transport in [
         "http",
         "https_git",
+        "http_certificate_enrollment",
         "create_workspace_token",
         "import_workspace_token",
     ] {
