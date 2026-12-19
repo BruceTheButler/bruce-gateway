@@ -13,7 +13,9 @@ import threading
 import time
 
 ROOT = Path.home() / ".bruce-remote" / "jobs"
-OUTPUT_LIMIT = 64 * 1024
+OUTPUT_LIMIT = 12_000
+OUTPUT_LOCK = threading.Lock()
+OUTPUT_CLOSED = False
 
 
 def save(path, value):
@@ -37,27 +39,45 @@ def inspect(job):
         except FileNotFoundError:
             pass
         return {"state": "unknown"}
-    for stream in ("stdout", "stderr"):
-        data = (job / stream).read_bytes()
-        result[stream] = base64.b64encode(data).decode("ascii")
     return result
 
 
-def capture(source, destination, truncated, name):
+def send(frame, terminal=False):
+    global OUTPUT_CLOSED
+    with OUTPUT_LOCK:
+        if OUTPUT_CLOSED:
+            return False
+        if terminal:
+            OUTPUT_CLOSED = True
+        try:
+            print(json.dumps(frame), flush=True)
+        except OSError:
+            OUTPUT_CLOSED = True
+            # Keep draining the command after the SSH channel closes.
+            return False
+    return True
+
+
+def capture(source, truncated, name):
     remaining = OUTPUT_LIMIT
-    with destination.open("wb") as output:
-        while chunk := source.read(8192):
-            output.write(chunk[:remaining])
-            truncated[name] |= len(chunk) > remaining
-            remaining = max(0, remaining - len(chunk))
+    connected = True
+    while chunk := source.read1(4096):
+        if connected and remaining:
+            encoded = base64.b64encode(chunk[:remaining]).decode("ascii")
+            connected = send({"stream": name, "data": encoded})
+        truncated[name] |= len(chunk) > remaining
+        remaining = max(0, remaining - len(chunk))
+
+
+def finish(job, status, truncated=False):
+    save(job / "result", status)
+    send(dict(status, truncated=truncated), terminal=True)
 
 
 def supervise(job):
-    request = json.loads((job / "request").read_text())
-    for stream in ("stdout", "stderr"):
-        (job / stream).touch()
+    request = json.load(sys.stdin)
     if job.with_suffix(".cancel").exists():
-        save(job / "result", {"state": "cancelled"})
+        finish(job, {"state": "cancelled"})
         return
     try:
         child = subprocess.Popen(
@@ -69,14 +89,14 @@ def supervise(job):
             start_new_session=True,
         )
     except OSError as error:
-        save(job / "result", {"state": "spawn_failed", "errno": error.errno})
+        finish(job, {"state": "spawn_failed", "errno": error.errno})
         return
 
     truncated = {"stdout": False, "stderr": False}
     readers = [
         threading.Thread(
             target=capture,
-            args=(getattr(child, stream), job / stream, truncated, stream),
+            args=(getattr(child, stream), truncated, stream),
             daemon=True,
         )
         for stream in truncated
@@ -101,11 +121,8 @@ def supervise(job):
     child.wait()
     for reader in readers:
         reader.join(timeout=1)
-    save(job / "result", {
-        "state": state,
-        "exit_code": child.returncode,
-        "truncated": truncated,
-    })
+    finish(job, {"state": state, "exit_code": child.returncode},
+           any(truncated.values()) or any(reader.is_alive() for reader in readers))
 
 
 def dispatch(request):
@@ -129,20 +146,25 @@ def dispatch(request):
             return inspect(job)
         with (job / "running").open("wb") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
-            save(job / "request", request)
             try:
-                subprocess.Popen(
+                supervisor = subprocess.Popen(
                     [sys.executable, str(Path(__file__).resolve()), job_id],
-                    stdin=subprocess.DEVNULL,
-                    stdout=subprocess.DEVNULL,
+                    stdin=subprocess.PIPE,
                     stderr=subprocess.DEVNULL,
                     start_new_session=True,
                     pass_fds=(lock.fileno(),),
                 )
             except OSError as error:
-                for stream in ("stdout", "stderr"):
-                    (job / stream).touch()
-                save(job / "result", {"state": "spawn_failed", "errno": error.errno})
+                status = {"state": "spawn_failed", "errno": error.errno}
+                save(job / "result", status)
+                return status
+            with supervisor.stdin:
+                try:
+                    supervisor.stdin.write(json.dumps(request).encode("utf-8"))
+                except BrokenPipeError:
+                    pass
+            # The detached supervisor owns the output channel and sends status.
+            return None
     elif operation != "inspect":
         raise ValueError("invalid operation")
     return inspect(job)
@@ -153,4 +175,6 @@ if __name__ == "__main__":
     if len(sys.argv) == 2:
         supervise(ROOT / sys.argv[1])
     else:
-        print(json.dumps(dispatch(json.load(sys.stdin))))
+        response = dispatch(json.load(sys.stdin))
+        if response is not None:
+            send(response)

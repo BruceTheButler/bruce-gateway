@@ -34,8 +34,11 @@ using the original job ID and reports an unknown outcome when it cannot
 recover the job record. It never retries a command with a new ID.
 
 Use `sandbox_job` to list unresolved jobs or inspect or request cancellation
-by job ID. Each stream is captured up to 64 KiB and explicitly marked when
-truncated. Diagnostic logs carry status and safe error metadata. If a cancelled job is unreachable, the gateway persists the
+by job ID. While SSH stays connected, command output travels back to the
+gateway as it is produced. The tool returns up to 12,000 bytes per stream at
+completion, with a truncation flag. The helper stores job status and exit
+code, and does not save command input or output to job files. Reconnect
+recovers status only. Diagnostic logs carry status and safe error metadata. If a cancelled job is unreachable, the gateway persists the
 cancellation request and resends it during a live run's reconnect or the next
 job inspection. A job can signal processes in its command's process group.
 Processes that detach into another group are outside this contract.

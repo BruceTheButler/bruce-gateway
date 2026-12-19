@@ -7,7 +7,7 @@ use tokio::{
 };
 
 type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
-const OUTPUT_LIMIT: usize = 12_000;
+pub(crate) const OUTPUT_LIMIT: usize = 12_000;
 const UPLOAD_LIMIT: usize = 20 * 1024 * 1024;
 
 fn working_directory(workdir: Option<&str>) -> Result<String> {

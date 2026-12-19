@@ -5,6 +5,9 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 pub const TARGETS: &str = "remote_sandbox_targets";
 pub const GRANTS: &str = "remote_sandbox_grants";
+// Allow one JSON/base64 frame per captured byte in the worst case, plus terminal status.
+const STREAM_WIRE_LIMIT: usize = 2 * crate::executor::OUTPUT_LIMIT * 48 + 4096;
+const CONTROL_WIRE_LIMIT: usize = 200_000;
 const HELPER: &[u8] = include_bytes!("remote_sandbox_helper.py");
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -191,9 +194,10 @@ async fn ssh(
     identity: &Identity,
     remote: &str,
     input: &[u8],
+    streaming: bool,
 ) -> Result<Vec<u8>, &'static str> {
     let start = std::time::Instant::now();
-    let result = ssh_process(target, identity, remote, input).await;
+    let result = ssh_process(target, identity, remote, input, streaming).await;
     crate::metrics::remote_sandbox_ssh(db, result.is_ok(), start.elapsed().as_secs_f64());
     result
 }
@@ -203,6 +207,7 @@ async fn ssh_process(
     identity: &Identity,
     remote: &str,
     input: &[u8],
+    streaming: bool,
 ) -> Result<Vec<u8>, &'static str> {
     let mut child = tokio::process::Command::new("ssh")
         .args([
@@ -240,10 +245,15 @@ async fn ssh_process(
         .spawn()
         .map_err(|_| "ssh_spawn_failed")?;
     let mut stdin = child.stdin.take().unwrap();
-    let mut stdout = child.stdout.take().unwrap().take(200_001);
+    let limit = if streaming {
+        STREAM_WIRE_LIMIT
+    } else {
+        CONTROL_WIRE_LIMIT
+    };
+    let mut stdout = child.stdout.take().unwrap().take((limit + 1) as u64);
     let mut stderr = child.stderr.take().unwrap().take(8193);
     let (mut output, mut errors) = (Vec::new(), Vec::new());
-    let status = tokio::time::timeout(Duration::from_secs(25), async {
+    let collect = async {
         let (_, _, _) = tokio::try_join!(
             async {
                 if let Err(error) = stdin.write_all(input).await
@@ -257,15 +267,20 @@ async fn ssh_process(
             stdout.read_to_end(&mut output),
             stderr.read_to_end(&mut errors),
         )?;
-        if output.len() > 200_000 || errors.len() > 8192 {
+        if output.len() > limit || errors.len() > 8192 {
             child.kill().await?;
         }
         child.wait().await
-    })
-    .await
-    .map_err(|_| "ssh_operation_timeout")?
+    };
+    let status = if streaming {
+        collect.await
+    } else {
+        tokio::time::timeout(Duration::from_secs(25), collect)
+            .await
+            .map_err(|_| "ssh_operation_timeout")?
+    }
     .map_err(|_| "ssh_io_failed")?;
-    if output.len() > 200_000 || errors.len() > 8192 {
+    if output.len() > limit || errors.len() > 8192 {
         return Err("remote_response_too_large");
     }
     match status.code() {
@@ -298,7 +313,7 @@ async fn install(db: &crate::Db, target: &Target, identity: &Identity) -> Result
     let command = format!(
         "test \"$(uname -s)\" = Darwin || exit 71; {python} -c 'import sys; sys.exit(sys.version_info < (3, 8))' || exit 72; {python} -c \"{code}\" || exit 73"
     );
-    ssh(db, target, identity, &command, HELPER)
+    ssh(db, target, identity, &command, HELPER, false)
         .await
         .map(|_| ())
 }
@@ -318,24 +333,67 @@ async fn request(
         identity,
         &command,
         payload.to_string().as_bytes(),
+        payload["operation"] == "start",
     )
     .await?;
-    let mut result: Value =
-        serde_json::from_slice(&output).map_err(|_| "invalid_helper_response")?;
+    let mut result = if payload["operation"] == "start" {
+        decode_stream(&output)?
+    } else {
+        serde_json::from_slice(&output).map_err(|_| "invalid_helper_response")?
+    };
     if !matches!(
         result["state"].as_str(),
         Some("pending" | "unknown" | "finished" | "cancelled" | "timed_out" | "spawn_failed")
     ) {
         return Err("invalid_helper_response");
     }
-    for stream in ["stdout", "stderr"] {
-        if let Some(encoded) = result[stream].as_str() {
-            use base64::Engine;
-            let bytes = base64::engine::general_purpose::STANDARD
-                .decode(encoded)
-                .map_err(|_| "invalid_helper_output")?;
-            result[stream] = json!(String::from_utf8_lossy(&bytes));
+    if payload["operation"] != "start" {
+        // Older helper versions may return retained output. Recovery exposes status only.
+        for field in ["stdout", "stderr", "truncated"] {
+            result
+                .as_object_mut()
+                .expect("validated status object")
+                .remove(field);
         }
+    }
+    Ok(result)
+}
+
+fn decode_stream(output: &[u8]) -> Result<Value, &'static str> {
+    use base64::Engine;
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let mut result = None;
+    for line in output
+        .split(|byte| *byte == b'\n')
+        .filter(|line| !line.is_empty())
+    {
+        let frame: Value = serde_json::from_slice(line).map_err(|_| "invalid_helper_response")?;
+        let stream = match frame["stream"].as_str() {
+            Some("stdout") => &mut stdout,
+            Some("stderr") => &mut stderr,
+            None if result.is_none() => {
+                result = Some(frame);
+                continue;
+            }
+            _ => return Err("invalid_helper_response"),
+        };
+        let encoded = frame["data"].as_str().ok_or("invalid_helper_output")?;
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(encoded)
+            .map_err(|_| "invalid_helper_output")?;
+        if stream.len() + bytes.len() > crate::executor::OUTPUT_LIMIT {
+            return Err("remote_response_too_large");
+        }
+        stream.extend(bytes);
+    }
+    let mut result = result.ok_or("ssh_transport_failed")?;
+    if !result.is_object() {
+        return Err("invalid_helper_response");
+    }
+    if result["state"] == "finished" || !stdout.is_empty() || !stderr.is_empty() {
+        result["stdout"] = json!(String::from_utf8_lossy(&stdout));
+        result["stderr"] = json!(String::from_utf8_lossy(&stderr));
     }
     Ok(result)
 }
@@ -441,9 +499,13 @@ pub async fn execute(
     let start = json!({"operation":"start","job_id":job,"command":args.command,"workdir":workdir,"timeout_seconds":args.timeout_seconds});
     let mut response = request(db, &target, &identity, &digest, &start).await;
     let mut reconnect_delay = 1;
+    let mut recovering = false;
     loop {
         match response {
-            Ok(value) if value["state"] != "pending" => {
+            Ok(mut value) if value["state"] != "pending" => {
+                if recovering {
+                    value["output_available"] = json!(false);
+                }
                 let value = result(db, turn, &job, value);
                 metric(
                     db,
@@ -460,6 +522,7 @@ pub async fn execute(
             }
             Err(reason) => return report(db, turn, "execute", reason, Some(&job)),
         }
+        recovering = true;
         tokio::time::sleep(Duration::from_secs(1)).await;
         let current = match current_connection(db, id, &target) {
             Ok(current) => current,
@@ -598,5 +661,44 @@ pub async fn job(db: &crate::Db, turn: i64, args: &Value) -> Value {
             }
             response
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wire_limit_covers_one_byte_per_frame_for_both_streams() {
+        let stdout = b"{\"stream\": \"stdout\", \"data\": \"YQ==\"}\n";
+        let stderr = b"{\"stream\": \"stderr\", \"data\": \"YQ==\"}\n";
+        let terminal = b"{\"state\": \"finished\", \"exit_code\": 0, \"truncated\": false}\n";
+        let mut frames = stdout.repeat(crate::executor::OUTPUT_LIMIT);
+        frames.extend(stderr.repeat(crate::executor::OUTPUT_LIMIT));
+        frames.extend(terminal);
+        assert!(frames.len() <= STREAM_WIRE_LIMIT);
+        let result = decode_stream(&frames).unwrap();
+        assert_eq!(
+            result["stdout"].as_str().unwrap().len(),
+            crate::executor::OUTPUT_LIMIT
+        );
+        assert_eq!(
+            result["stderr"].as_str().unwrap().len(),
+            crate::executor::OUTPUT_LIMIT
+        );
+    }
+
+    #[test]
+    fn stream_assembles_bytes_before_decoding_and_requires_terminal_status() {
+        let frames = br#"{"stream":"stdout","data":"ww=="}
+{"stream":"stdout","data":"qQ=="}
+"#;
+        assert_eq!(decode_stream(frames), Err("ssh_transport_failed"));
+        let terminal = br#"{"state":"finished","exit_code":0}
+"#;
+        let output = [frames.as_slice(), terminal.as_slice()].concat();
+        let result = decode_stream(&output).unwrap();
+        assert_eq!(result["stdout"], "é");
+        assert_eq!(result["exit_code"], 0);
     }
 }
