@@ -4,6 +4,10 @@ A Rust Slack Socket Mode gateway for Codex App Server with a separate Docker
 workspace sandbox. This repository builds the gateway image. Deployments
 supply a compatible workspace image and can provide Docker networks.
 
+OAuth client-secret saves are tracked by the HTTP request counter and duration histogram
+for `PUT /settings/api/accounts/{connector}/oauth`. The route and HTTP status identify
+the operation and outcome without exposing service names or credentials.
+
 ## Test and release
 
 Run `cargo fetch --locked` and `make test` on Linux with Rust 1.100.1, rustfmt,

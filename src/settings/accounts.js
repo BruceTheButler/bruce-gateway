@@ -29,6 +29,7 @@ function selectAccount() {
   node('http-account-id').hidden = !account;
   node('http-account-id').textContent = account ? 'Account ID: ' + account.account : '';
   node('credential-fields').hidden = Boolean(account);
+  node('change-credential').hidden = false;
   node('change-credential').textContent = 'Change credential';
   node('delete-account').hidden = !account;
   node('all').checked = account?.all_agents ?? false;
@@ -45,9 +46,9 @@ function selectAccount() {
   node('connect-oauth').hidden = !oauth;
   node('connect-oauth').textContent = account ? 'Reconnect' : 'Authorise account';
   if (oauth) {
-    node('credential-fields').hidden = Boolean(account);
+    node('credential-fields').hidden = true;
     node('credential-saved').textContent = 'OAuth grant saved';
-    node('change-credential').textContent = 'Change OAuth client secret';
+    node('change-credential').hidden = true;
   }
   node('username').required = !account && model.kind === 'password';
   const selected = account?.agents ?? (oauth ? [model.agent] : []);
@@ -71,6 +72,7 @@ async function request(options) {
 }
 async function load(selection) {
   model = await request();
+  node('oauth-client-form').hidden = model.kind !== 'oauth';
   node('operator').textContent = model.email;
   saved.replaceChildren(new Option('New account',''), ...model.accounts.map(item => new Option(item.label ?? item.account,item.account)));
   saved.value = selection ?? model.accounts[0]?.account ?? '';
@@ -95,14 +97,13 @@ async function connectOAuth() {
   try {
     const response = await fetch(oauthUrl, {
       method:'POST',headers:{'Content-Type':'application/json'},
-      body:JSON.stringify({access:access(),client_secret:node('secret').value.trim()})
+      body:JSON.stringify({access:access()})
     });
     const result = await response.json();
     if (!response.ok) {
       if (result.error === 'oauth_client_secret_required') {
-        node('credential-fields').hidden = false;
-        node('secret').focus();
-        throw new Error('Enter the OAuth client secret to authorise this account.');
+        node('oauth-client-secret').focus();
+        throw new Error('Save the shared OAuth client secret before authorising an account.');
       }
       throw new Error('Could not start sign-in. Check the account settings and try again.');
     }
@@ -111,6 +112,22 @@ async function connectOAuth() {
   } catch(error) { notice.textContent = error.message; }
   finally { button.disabled = false; }
 }
+node('oauth-client-form').addEventListener('submit', async event => {
+  event.preventDefault();
+  const input = node('oauth-client-secret');
+  const button = event.currentTarget.querySelector('button');
+  button.disabled = true;
+  try {
+    const response = await fetch(oauthUrl, {
+      method:'PUT', headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({client_secret:input.value.trim()})
+    });
+    if (!response.ok) throw new Error('Could not save the shared OAuth client secret.');
+    input.value = '';
+    notice.textContent = 'Shared OAuth client secret saved.';
+  } catch (error) { notice.textContent = error.message; }
+  finally { button.disabled = false; }
+});
 node('connect-oauth').addEventListener('click', connectOAuth);
 form.addEventListener('submit', async event => {
   event.preventDefault();

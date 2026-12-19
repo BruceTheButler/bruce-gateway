@@ -210,7 +210,7 @@ impl Web {
             .route("/settings/accounts.js", get(managed::script))
             .route(
                 "/settings/api/accounts/{connector}/oauth",
-                axum::routing::post(oauth::start),
+                axum::routing::post(oauth::start).put(oauth::save_client_secret),
             )
             .route(oauth::CALLBACK, get(oauth::callback))
             .route(
@@ -1275,6 +1275,43 @@ mod tests {
             "UPDATE settings SET value=json_set(value, '$.admins', json_array('owner@example.com')) WHERE key='web_settings'",
             [],
         ).unwrap();
+        web.app
+            .db
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO settings VALUES ('credential_services', ?1)",
+                [json!({"fixture_oauth":{"kind":"oauth","oauth":{
+                    "authorization_url":"https://login.example/authorize",
+                    "token_url":"https://login.example/token",
+                    "client_id":"fixture-client","scopes":["email"]
+                }}})
+                .to_string()],
+            )
+            .unwrap();
+        let oauth_url = format!("http://{address}/settings/api/accounts/fixture_oauth/oauth");
+        for (origin, expected) in [
+            ("https://settings.example.com", StatusCode::OK),
+            ("https://other.example.com", StatusCode::FORBIDDEN),
+        ] {
+            let response = web
+                .client
+                .put(&oauth_url)
+                .header("cf-access-jwt-assertion", assertion)
+                .header(header::ORIGIN, origin)
+                .json(&json!({"client_secret":"fixture-client-secret"}))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), expected);
+            assert!(
+                !response
+                    .text()
+                    .await
+                    .unwrap()
+                    .contains("fixture-client-secret")
+            );
+        }
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let metrics_address = listener.local_addr().unwrap();
         let router = Router::new()
@@ -1304,6 +1341,18 @@ mod tests {
                 "missing overview metric for {code}"
             );
         }
+        let oauth_metric = |line: &str| {
+            line.contains("method=\"PUT\"")
+                && line.contains("route=\"/settings/api/accounts/{connector}/oauth\"")
+        };
+        for status in ["200", "403"] {
+            assert!(metrics.lines().any(|line| oauth_metric(line)
+                && line.starts_with("bruce_gateway_http_requests_total{")
+                && line.contains(&format!("status=\"{status}\""))));
+        }
+        assert!(metrics.lines().any(|line| oauth_metric(line)
+            && line.starts_with("bruce_gateway_http_request_duration_seconds_count{")));
+        assert!(!metrics.contains("fixture-client-secret"));
         metrics_server.abort();
 
         let connect = || async {

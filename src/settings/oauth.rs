@@ -29,7 +29,6 @@ pub(super) struct Flow {
 #[serde(deny_unknown_fields)]
 pub(super) struct Start {
     access: AccountAccess,
-    client_secret: String,
 }
 
 fn nonce() -> ResultWeb<String> {
@@ -75,21 +74,14 @@ pub(super) async fn start(
                 let (endpoint, profile) =
                     oauth_connection(&db, &connector, &agent)?.ok_or(CONNECTION_UNAVAILABLE)?;
                 check_account(&db, &connector, &endpoint, &input.access.account)?;
-                let secret = if input.client_secret.is_empty() {
-                    auth::oauth_client_secret(
-                        &db,
-                        &connector,
-                        &endpoint,
-                        &input.access.account,
-                        &profile,
-                    )
-                    .map_err(|_| DATABASE)?
-                    .ok_or((StatusCode::BAD_REQUEST, "oauth_client_secret_required"))?
-                } else if crate::oauth::credential(&input.client_secret) {
-                    input.client_secret
-                } else {
-                    return Err(INVALID);
-                };
+                let secret = auth::oauth_client_secret(&db, &connector, &profile)
+                    .map_err(|_| {
+                        (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            "oauth_client_secret_lookup_failed",
+                        )
+                    })?
+                    .ok_or((StatusCode::BAD_REQUEST, "oauth_client_secret_required"))?;
                 (endpoint, profile, secret)
             };
             let state = nonce()?;
@@ -118,6 +110,58 @@ pub(super) async fn start(
                 },
             );
             Ok(Json(json!({"authorization_url":url.as_str()})).into_response())
+        }
+        .await,
+    )
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ClientSecret {
+    client_secret: String,
+}
+
+pub(super) async fn save_client_secret(
+    State(web): State<Web>,
+    Path(connector): Path<String>,
+    Query(context): Query<managed::Context>,
+    headers: HeaderMap,
+    input: Result<Json<ClientSecret>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    reply_for(
+        "oauth_client_secret_save",
+        async {
+            let (config, claims) = web.authenticate(&headers).await?;
+            managed::authorize(&config, &claims)?;
+            if headers
+                .get(header::ORIGIN)
+                .and_then(|value| value.to_str().ok())
+                != Some(&config.origin)
+            {
+                return Err((StatusCode::FORBIDDEN, "invalid_origin"));
+            }
+            let Json(input) = input.map_err(|_| INVALID)?;
+            if !crate::oauth::credential(&input.client_secret) {
+                return Err(INVALID);
+            }
+            let agent = context.agent.unwrap_or_else(crate::agents::id);
+            let db = web.app.db.lock().expect("db lock");
+            let (_, profile) = oauth_connection(&db, &connector, &agent)
+                .map_err(|_| {
+                    (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "oauth_client_profile_lookup_failed",
+                    )
+                })?
+                .ok_or(CONNECTION_UNAVAILABLE)?;
+            auth::save_oauth_client_secret(&db, &connector, &profile, &input.client_secret)
+                .map_err(|_| {
+                    (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "oauth_client_secret_write_failed",
+                    )
+                })?;
+            Ok(Json(json!({"saved": true})).into_response())
         }
         .await,
     )
@@ -191,7 +235,7 @@ pub(super) async fn callback(
             let secret = match crate::oauth::redeem(
                 &client,
                 flow.profile.clone(),
-                std::mem::take(&mut flow.client_secret),
+                &flow.client_secret,
                 &flow.callback,
                 code,
                 &flow.verifier,

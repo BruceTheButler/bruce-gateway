@@ -20,6 +20,13 @@ user's goal. For example, an admitted user can ask the agent to stop a script
 automation by job ID before its Slack output thread exists. Treat Slack Stop
 routing for that interval as optional unless the user explicitly needs it.
 
+Review migrations on the expected path and against known deployed data.
+Do not search for hypothetical migration corner cases unless recovery would
+be impossible. If an administrator can recover through ordinary Settings or
+another supported operation, do not require a fallback, staging, or a repair
+workflow for a hypothetical edge case. Report concrete failures on the
+expected path and cases that would cause irreversible loss.
+
 When the user explicitly removes a feature, review the deletion and the
 behavior of remaining callers. Do not require compatibility code, migrations,
 special diagnostics, or tests for the deleted feature without evidence of a

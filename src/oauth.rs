@@ -112,19 +112,9 @@ struct TokenResponse {
 #[serde(deny_unknown_fields)]
 pub struct Grant {
     profile: Profile,
-    client_secret: String,
     access_token: String,
     refresh_token: Option<String>,
     expires_at: Option<u64>,
-}
-
-impl Grant {
-    pub fn client_secret_for(self, profile: &Profile) -> Option<String> {
-        (self.profile.client_id == profile.client_id
-            && self.profile.token_url == profile.token_url
-            && self.profile.authorization_url == profile.authorization_url)
-            .then_some(self.client_secret)
-    }
 }
 
 fn now() -> u64 {
@@ -240,7 +230,7 @@ fn token_rejection(error: Option<&str>) -> (&'static str, &'static str) {
 pub async fn redeem(
     client: &Client,
     profile: Profile,
-    client_secret: String,
+    client_secret: &str,
     callback: &str,
     code: &str,
     verifier: &str,
@@ -248,7 +238,7 @@ pub async fn redeem(
     let reply = exchange(
         client,
         &profile,
-        &client_secret,
+        client_secret,
         &[
             ("grant_type", "authorization_code"),
             ("redirect_uri", callback),
@@ -259,7 +249,6 @@ pub async fn redeem(
     .await?;
     Ok(AccountSecret::OAuth(Grant {
         profile,
-        client_secret,
         access_token: reply.access_token,
         refresh_token: reply.refresh_token,
         expires_at: reply
@@ -319,17 +308,19 @@ pub async fn access_token(
         .refresh_token
         .as_deref()
         .ok_or("oauth_reconnect_required")?;
+    let client_secret = auth::oauth_client_secret(&db.lock().expect("db lock"), connector, profile)
+        .map_err(|_| "oauth_client_secret_lookup_failed")?
+        .ok_or("oauth_client_secret_required")?;
     let reply = exchange(
         client,
         profile,
-        &grant.client_secret,
+        &client_secret,
         &[("grant_type", "refresh_token"), ("refresh_token", refresh)],
     )
     .await?;
     let token = reply.access_token.clone();
     let replacement = Grant {
         profile: grant.profile.clone(),
-        client_secret: grant.client_secret.clone(),
         access_token: reply.access_token,
         refresh_token: reply.refresh_token.or_else(|| grant.refresh_token.clone()),
         expires_at: reply
@@ -391,32 +382,6 @@ mod tests {
     use axum::{Json, Router, body::Bytes, routing::post};
 
     #[test]
-    fn reconnect_reuses_client_secret_after_scope_change() {
-        let profile = Profile {
-            authorization_url: "https://login.example/authorize".into(),
-            token_url: "https://login.example/token".into(),
-            client_id: "fixture-client".into(),
-            scopes: vec!["repo".into()],
-            authorization_params: BTreeMap::new(),
-        };
-        let saved_grant = || Grant {
-            profile: profile.clone(),
-            client_secret: "fixture-secret".into(),
-            access_token: "fixture-token".into(),
-            refresh_token: None,
-            expires_at: None,
-        };
-        let mut updated = profile.clone();
-        updated.scopes.push("read:packages".into());
-        assert_eq!(
-            saved_grant().client_secret_for(&updated).as_deref(),
-            Some("fixture-secret")
-        );
-        updated.token_url = "https://other.example/token".into();
-        assert!(saved_grant().client_secret_for(&updated).is_none());
-    }
-
-    #[test]
     fn code_exchange_and_refresh_preserve_the_account() {
         tokio::runtime::Runtime::new().unwrap().block_on(async {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -446,13 +411,14 @@ mod tests {
                 authorization_params: BTreeMap::new(),
             };
             let client = Client::builder().no_proxy().build().unwrap();
-            let secret = redeem(&client, profile.clone(), "fixture-secret".into(),
+            let secret = redeem(&client, profile.clone(), "fixture-secret",
                 "https://settings.example/settings/oauth/callback", "fixture-code", "fixture-verifier").await.unwrap();
             let db = std::sync::Arc::new(std::sync::Mutex::new(rusqlite::Connection::open_in_memory().unwrap()));
             let endpoint = "https://reports.example/mcp";
             {
                 let mut db = db.lock().unwrap();
                 crate::init(&db).unwrap();
+                auth::save_oauth_client_secret(&db, "reports", &profile, "fixture-secret").unwrap();
                 save_account(&mut db, "reports", endpoint, &AccountAccess {
                     account: "fixture".into(), label: Some("Fixture".into()), all_agents: false,
                     agents: vec![crate::agents::id()],

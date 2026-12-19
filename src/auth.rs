@@ -335,22 +335,29 @@ pub fn replace_account_secret(
 
 pub fn oauth_client_secret(
     db: &rusqlite::Connection,
-    connector: &str,
-    endpoint: &str,
-    account: &str,
+    service: &str,
     profile: &crate::oauth::Profile,
 ) -> rusqlite::Result<Option<String>> {
     use rusqlite::OptionalExtension;
-    let stored: Option<String> = db.query_row(
-        "SELECT secret FROM integration_accounts WHERE service=?1 AND endpoint=?2 AND account=?3",
-        [connector, endpoint, account], |row| row.get(0),
-    ).optional()?;
-    Ok(
-        stored.and_then(|secret| match serde_json::from_str(&secret).ok()? {
-            AccountSecret::OAuth(grant) => grant.client_secret_for(profile),
-            _ => None,
-        }),
-    )
+    db.query_row(
+        "SELECT secret FROM oauth_client_secrets WHERE service=?1 AND client_id=?2 AND authorization_url=?3 AND token_url=?4",
+        rusqlite::params![service, profile.client_id, profile.authorization_url, profile.token_url],
+        |row| row.get(0),
+    ).optional()
+}
+
+pub fn save_oauth_client_secret(
+    db: &rusqlite::Connection,
+    service: &str,
+    profile: &crate::oauth::Profile,
+    secret: &str,
+) -> rusqlite::Result<()> {
+    db.execute(
+        "INSERT INTO oauth_client_secrets VALUES (?1,?2,?3,?4,?5)
+         ON CONFLICT(service, client_id, authorization_url, token_url) DO UPDATE SET secret=excluded.secret",
+        rusqlite::params![service, profile.client_id, profile.authorization_url, profile.token_url, secret],
+    )?;
+    Ok(())
 }
 
 #[cfg(test)]

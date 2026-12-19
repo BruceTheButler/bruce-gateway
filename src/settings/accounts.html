@@ -21,6 +21,13 @@
   <h1 id="heading">Integration accounts</h1>
 <p id="notice" role="status" aria-live="polite">Checking access…</p>
 <section class="card" id="accounts" hidden>
+<form id="oauth-client-form" hidden>
+  <fieldset>
+    <legend>Shared OAuth client</legend>
+    <label>Client secret <input id="oauth-client-secret" type="password" required maxlength="8192" autocomplete="off"></label>
+    <button type="submit">Save client secret</button>
+  </fieldset>
+</form>
 <form id="account-form" autocomplete="off">
 <label>Saved account <select id="saved"></select></label>
 <label>Account label <input id="label" required maxlength="80" placeholder="Household"></label>

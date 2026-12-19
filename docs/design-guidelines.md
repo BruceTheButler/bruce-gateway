@@ -106,3 +106,22 @@ diagnostics. For connector stderr, forward the connector's messages with the
 connector and turn identifiers. The connector is responsible for sanitising
 its stderr. Exercise a representative failure and inspect the resulting logs
 before shipping.
+
+### Recoverable admin configuration
+
+Prefer a direct save for an OAuth client secret entered by a Settings administrator.
+Check the input format and show provider errors during ordinary sign-in or refresh.
+The administrator can replace an incorrect value in the same form. Avoid pending
+secret storage, a separate provider validation flow, and automatic rollback for
+this recoverable configuration edit.
+
+When consolidating identical-purpose settings, use a deterministic winner for
+legacy duplicates if duplicates are absent in the known deployment and an
+administrator can restore the correct value in Settings. OAuth client-secret
+migration uses the last inserted account when a profile has multiple saved
+values. Preserve the account grants and their tokens. Avoid keeping per-account
+fallback secrets or adding a conflict-resolution workflow for this case.
+
+Review these explicit trade-offs as accepted. Raise new evidence that invalidates
+the assumptions or shows a separate failure, such as losing an account grant or
+exposing its credentials.

@@ -54,6 +54,7 @@ pub(super) const ALL: &[super::Migration] = &[
         END;",
         )
     },
+    |db| db.execute_batch(include_str!("027-oauth-client-secrets.sql")),
 ];
 
 fn version_021(db: &Connection) -> rusqlite::Result<()> {
