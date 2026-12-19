@@ -12,13 +12,14 @@ network permissions of its Mac login account.
 1. Enable Remote Login for a dedicated non-admin account. Install Python 3.8
    or newer if needed. Ensure the account can invoke it over non-interactive
    SSH. The same bundled helper runs on Intel and Apple Silicon.
-2. Enrol the gateway's public key in that account's authorised keys with
-   OpenSSH's `restrict` option. Use a dedicated key and verify the host public
-   key independently.
-3. In the gateway configuration, add a `credential_services` entry of kind
-   `ssh_key`. In Settings, save the matching OpenSSH private key as a managed
-   account and grant it to the agent. Use an unencrypted key for unattended
-   execution. The gateway passes it only to its own SSH client.
+2. Add a gateway `credential_services` entry of kind `ssh_key`. In Settings,
+   create a managed account for the service and grant it to the agent. Leave the
+   private key field blank to generate a dedicated Ed25519 key on the gateway,
+   or import an existing unencrypted OpenSSH private key. The gateway passes
+   the private key only to its own SSH client.
+3. For a generated key, copy the line shown after saving into the Mac account's
+   `~/.ssh/authorized_keys`. For an imported key, add its public counterpart
+   prefixed with `restrict`. Verify the Mac's host public key independently.
 4. Add a `remote_sandbox_targets` entry with the display `name`, SSH `host`,
    `port`, `user`, pinned `host_key` (key type and base64 only), absolute
    `workspace`, credential `service` and managed `account` ID. Supply an

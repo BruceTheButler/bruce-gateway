@@ -40,7 +40,8 @@ function selectAccount() {
   node('secret').parentElement.hidden = separate;
   node('secret').required = !account && !separate;
   node('ssh-key').value = '';
-  node('ssh-key').required = !account && model.kind === 'ssh_key';
+  node('authorized-key-label').hidden = true;
+  node('authorized-key').value = '';
   node('cookies').value = '';
   node('cookies').required = !account && model.kind === 'cookies';
   const oauth = model.kind === 'oauth';
@@ -153,6 +154,10 @@ form.addEventListener('submit', async event => {
     node('secret').value = '';
     node('cookies').value = '';
     await load(result.account);
+    if (result.authorized_key) {
+      node('authorized-key').value = result.authorized_key;
+      node('authorized-key-label').hidden = false;
+    }
     notice.textContent = 'Account saved.';
   } catch(error) { notice.textContent = error.message; }
   finally { button.disabled = false; }

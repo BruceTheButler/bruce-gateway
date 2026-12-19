@@ -39,9 +39,10 @@
 <div id="credential-fields" class="credential-fields">
 <label id="username-label" hidden>Username <input id="username" type="text" maxlength="254" autocomplete="off"></label>
 <label><span id="secret-label">Access token</span> <input id="secret" type="password" required maxlength="2048" autocomplete="off"></label>
-<label id="ssh-key-label" hidden>OpenSSH private key <textarea id="ssh-key" rows="6" maxlength="16384" autocomplete="off" spellcheck="false"></textarea></label>
+<label id="ssh-key-label" hidden>OpenSSH private key (leave blank to generate a key for a new account) <textarea id="ssh-key" rows="6" maxlength="16384" autocomplete="off" spellcheck="false"></textarea></label>
 <label id="cookie-label" hidden>Session cookies (JSON array) <textarea id="cookies" rows="5" maxlength="32768" autocomplete="off"></textarea></label>
 </div>
+<label id="authorized-key-label" hidden>Line for the Mac’s authorized_keys file <input id="authorized-key" type="text" readonly></label>
 <fieldset><legend>Agent access</legend>
 <label class="account-choice"><input id="all" type="checkbox"> All agents with a connection using this service</label>
 <div id="grants"></div>

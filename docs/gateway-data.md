@@ -150,6 +150,9 @@ default to `Authorization`. Cookie credentials use per-request cookie matching
 and can use a `session_check` to renew the session. Existing settings can still
 supply the header name and session check under their old `authentication` field.
 
+The credential request counter also records Settings SSH key generation under
+`transport="generate_ssh_key"`.
+
 `bruce_gateway_credential_requests_total` counts managed HTTP and HTTPS Git
 request outcomes across workers. The labels are `transport` and `outcome`.
 The `http_certificate_enrollment` transport records the leaf certificate

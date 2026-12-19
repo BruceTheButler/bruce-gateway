@@ -174,6 +174,81 @@ pub(super) fn validate_access(access: &mut AccountAccess) -> ResultWeb<()> {
     Ok(())
 }
 
+fn generate_ssh_key(id: &str) -> std::io::Result<(String, String)> {
+    use std::{
+        fs, io,
+        os::unix::fs::DirBuilderExt,
+        process::{Command, Stdio},
+    };
+
+    let report = |stage, result: io::Result<()>| {
+        result.inspect_err(|error| {
+            crate::diagnostics::detail(
+                "settings",
+                "generate_ssh_key",
+                stage,
+                format_args!("errno={:?}", error.raw_os_error()),
+            );
+        })
+    };
+    let directory = std::env::temp_dir().join(format!("bruce-ssh-enrol-{id}"));
+    report(
+        "directory_create_failed",
+        fs::DirBuilder::new().mode(0o700).create(&directory),
+    )?;
+    let key = directory.join("identity");
+    let generated = (|| {
+        let status = Command::new("ssh-keygen")
+            .args(["-q", "-t", "ed25519", "-N", "", "-C", "bruce-gateway", "-f"])
+            .arg(&key)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .inspect_err(|error| {
+                crate::diagnostics::detail(
+                    "settings",
+                    "generate_ssh_key",
+                    "keygen_launch_failed",
+                    format_args!("errno={:?}", error.raw_os_error()),
+                );
+            })?;
+        if !status.success() {
+            crate::diagnostics::detail(
+                "settings",
+                "generate_ssh_key",
+                "keygen_nonzero_exit",
+                format_args!("exit_code={:?}", status.code()),
+            );
+            return Err(io::Error::other("ssh-keygen failed"));
+        }
+        let read = |path, stage| {
+            fs::read_to_string(path).inspect_err(|error| {
+                crate::diagnostics::detail(
+                    "settings",
+                    "generate_ssh_key",
+                    stage,
+                    format_args!("errno={:?}", error.raw_os_error()),
+                );
+            })
+        };
+        Ok((
+            read(key.clone(), "private_key_read_failed")?,
+            read(key.with_extension("pub"), "public_key_read_failed")?,
+        ))
+    })();
+    let cleanup = report("directory_cleanup_failed", fs::remove_dir_all(&directory));
+    let pair = generated?;
+    cleanup?;
+    Ok(pair)
+}
+
+fn generate_managed_ssh_key(db: &crate::Db, id: &str) -> std::io::Result<(String, String)> {
+    let generated = generate_ssh_key(id);
+    crate::metrics::credential_request(db, "generate_ssh_key", generated.is_ok());
+    generated
+}
+
 pub(super) async fn save(
     State(web): State<Web>,
     Path(connector): Path<String>,
@@ -193,13 +268,28 @@ pub(super) async fn save(
             let access = &mut input.access;
             validate_access(access)?;
             let mut db = web.app.db.lock().expect("db lock");
-            let (endpoint, kind) = target(&db, &connector, context)?;
+            let (endpoint, kind) = target(&db, &connector, context.clone())?;
             let creating = access.account.is_empty();
+            if creating {
+                access.account = crate::auth::new_account_id(&db).map_err(|_| DATABASE)?;
+            }
+            let mut public_key = None;
+            if creating && kind == "ssh_key" && input.secret.is_none() && access.label.is_some() {
+                drop(db);
+                let generated = generate_managed_ssh_key(&web.app.db, &access.account);
+                db = web.app.db.lock().expect("db lock");
+                if target(&db, &connector, context)? != (endpoint.clone(), kind) {
+                    return Err(invalid);
+                }
+                let (private_key, public) = generated
+                    .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "key_generation_failed"))?;
+                input.secret = Some(AccountSecret::SshKey { private_key });
+                public_key = Some(format!("restrict {}", public.trim()));
+            }
             if creating {
                 if access.label.is_none() || input.secret.is_none() {
                     return Err(invalid);
                 }
-                access.account = crate::auth::new_account_id(&db).map_err(|_| DATABASE)?;
             } else if !crate::auth::account_access(&db, &connector, &endpoint)
                 .map_err(|_| DATABASE)?
                 .iter()
@@ -253,7 +343,12 @@ pub(super) async fn save(
                 crate::diagnostics::event("settings", "save_integration_account", "database_error");
                 DATABASE
             })?;
-            Ok(Json(json!({"connected":true,"account":access.account})).into_response())
+            Ok(
+                Json(
+                    json!({"connected":true,"account":access.account,"authorized_key":public_key}),
+                )
+                .into_response(),
+            )
         }
         .await,
     )
@@ -304,6 +399,22 @@ pub use credential_tool::{call as credential_call, spec as credential_spec};
 
 #[cfg(test)]
 mod lookup_tests {
+    #[tokio::test]
+    async fn ssh_generation_failure_is_counted_on_primary_scrape() {
+        let connection = super::Connection::open_in_memory().unwrap();
+        crate::init(&connection).unwrap();
+        let db = std::sync::Arc::new(std::sync::Mutex::new(connection));
+        let error = super::generate_managed_ssh_key(&db, "missing-parent/identity").unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+        let response = crate::metrics::scrape(super::State(db)).await;
+        let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        assert!(std::str::from_utf8(&body).unwrap().contains(
+            r#"bruce_gateway_credential_requests_total{outcome="failure",transport="generate_ssh_key"} 1"#
+        ));
+    }
+
     #[test]
     fn distinguishes_database_failure_from_missing_service() {
         let db = super::Connection::open_in_memory().unwrap();
