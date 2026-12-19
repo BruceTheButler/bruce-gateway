@@ -304,7 +304,9 @@ def serve():
                             "item": {"id": "fixture-notification", "type": kind,
                                      "status": "failed", "detail": "fixture-private-item-detail"}})
                 schema = tools["sandbox_exec"]["inputSchema"]
-                assert set(schema["properties"]) == {"command", "workdir", "timeout_seconds"}, schema
+                assert set(schema["properties"]) == {"command", "target", "workdir", "timeout_seconds"}, schema
+                assert schema["properties"]["target"]["type"] == "string", schema
+                assert schema["required"] == ["command"], schema
                 assert schema["properties"]["command"]["type"] == "string", schema
                 assert schema["additionalProperties"] is False, schema
                 for args, workdir, code in TOOL_CASES:
