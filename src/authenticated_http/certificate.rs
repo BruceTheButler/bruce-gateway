@@ -85,7 +85,7 @@ pub(super) fn client(db: &crate::Db, origin: &str) -> Result<Client, Failure> {
 }
 
 fn accept_certificate(_origin: &str, _certificate_der: &[u8]) -> bool {
-    false
+    true
 }
 
 #[cfg(test)]
