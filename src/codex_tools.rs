@@ -42,6 +42,30 @@ impl ToolDispatcher<'_> {
                 return server.call(self.db, self.origin, entry, args).await;
             }
             use crate::tool_policy::{ToolPolicy, resolve};
+            let mut presented = args.clone();
+            let remote = if tool == "sandbox_exec" {
+                if let Some(id) = args["target"].as_str() {
+                    match crate::remote_sandbox::resolve(self.db, id) {
+                        Ok(target) => {
+                            presented["target_name"] = target["name"].clone();
+                            Some(target)
+                        }
+                        Err(error) => {
+                            return crate::remote_sandbox::report(
+                                self.db,
+                                self.gateway_turn,
+                                "resolve",
+                                error,
+                                None,
+                            );
+                        }
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
             let has_detailed_approval = match tool {
                 "configuration" => !matches!(args["action"].as_str(), Some("list" | "get")),
                 "git_repository" => args["action"] == "push",
@@ -67,9 +91,13 @@ impl ToolDispatcher<'_> {
                 }
                 Ok(ToolPolicy::RequireApproval) if has_detailed_approval => {}
                 Ok(ToolPolicy::RequireApproval) => {
-                    if let Err((reason, message)) =
-                        crate::approvals::approve_native_call(self.db, self.origin, tool, args)
-                            .await
+                    if let Err((reason, message)) = crate::approvals::approve_native_call(
+                        self.db,
+                        self.origin,
+                        tool,
+                        &presented,
+                    )
+                    .await
                     {
                         crate::diagnostics::event("tool_policy", "approve", reason);
                         return json!({"error":message});
@@ -137,22 +165,36 @@ impl ToolDispatcher<'_> {
                 "git_repository" => crate::approvals::repo_tool(self.db, self.origin, args).await,
                 "run_subagent" => subagent::call(self, args, catalog, instructions, depth).await,
                 "read_workspace_file" => subagent::read_file(args).await,
-                "sandbox_exec" => self.sandbox_exec(args).await,
+                "sandbox_exec" => self.sandbox_exec(args, remote.as_ref()).await,
+                "sandbox_job" => crate::remote_sandbox::job(self.db, self.gateway_turn, args).await,
                 "browser_desktop" => crate::browser_desktop::call(self.db, args).await,
                 _ => json!({"ok": false, "error": "tool is unavailable"}),
             }
         })
     }
 
-    async fn sandbox_exec(&mut self, args: &Value) -> Value {
-        if !self.sandbox_available {
-            return json!({"ok": false, "error": "sandbox disabled for this turn; earlier command outcome unknown"});
-        }
+    async fn sandbox_exec(&mut self, args: &Value, remote: Option<&Value>) -> Value {
         let Ok(args) = serde_json::from_value::<SandboxArgs>(args.clone()) else {
             return json!({"ok": false, "error": "invalid sandbox arguments"});
         };
         if !args.valid() {
             return json!({"ok": false, "error": "invalid sandbox arguments"});
+        }
+        if let (Some(id), Some(target)) = (args.target.as_deref(), remote) {
+            if crate::remote_sandbox::resolve(self.db, id).as_ref() != Ok(target) {
+                return crate::remote_sandbox::report(
+                    self.db,
+                    self.gateway_turn,
+                    "approve",
+                    "target_changed_during_approval",
+                    None,
+                );
+            }
+            return crate::remote_sandbox::execute(self.db, self.gateway_turn, id, target, &args)
+                .await;
+        }
+        if !self.sandbox_available {
+            return json!({"ok": false, "error": "sandbox disabled for this turn; earlier command outcome unknown"});
         }
         // Leave it disabled if an enclosing delegation times out during the command.
         self.sandbox_available = false;

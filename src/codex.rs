@@ -334,9 +334,10 @@ impl Server {
 fn dynamic_tools() -> Value {
     json!([
         {"type":"function","name":"sandbox_exec","description":"Run a command in the separate Docker sandbox, including authorised file creation and edits under /workspace. Codex native filesystem restrictions do not apply to this tool. Returns bounded output and exit status.","inputSchema":{
-            "type":"object","properties":{"command":{"type":"string"},"workdir":{"type":["string","null"]},"timeout_seconds":{"type":"integer","minimum":0,"maximum":4294967295u32,"description":"Command deadline in seconds; default 120. Choose a longer timeout for builds and tests, or 0 for no deadline."}},
+            "type":"object","properties":{"command":{"type":"string"},"target":{"type":"string","description":"Remote sandbox ID. Omit for the local Docker sandbox."},"workdir":{"type":["string","null"]},"timeout_seconds":{"type":"integer","minimum":0,"maximum":4294967295u32,"description":"Command deadline in seconds. Docker defaults to 120; a remote target has no implicit deadline. Use 0 for no deadline."}},
             "additionalProperties":false,"required":["command"]
         }},
+        {"type":"function","name":"sandbox_job","description":"List unresolved remote sandbox jobs (pass next_cursor as cursor for the next page), or inspect or cancel an agent-owned job by ID. Use the returned next_offset values in stdout_offset and stderr_offset to read more output.","inputSchema":{"type":"object","properties":{"operation":{"enum":["list","inspect","cancel"]},"job_id":{"type":"string"},"cursor":{"type":"integer","minimum":1},"stdout_offset":{"type":"integer","minimum":0},"stderr_offset":{"type":"integer","minimum":0}},"required":["operation"],"additionalProperties":false}},
         {"type":"function","name":"create_agent","description":"Register a new agent by ID.","inputSchema":{"type":"object","properties":{"id":{"type":"string"}},"required":["id"],"additionalProperties":false}},
         {"type":"function","name":"list_agents","description":"List registered agents and their display names.","inputSchema":{"type":"object","properties":{},"additionalProperties":false}},
         imagegen::tool(),
@@ -355,10 +356,11 @@ fn dynamic_tools() -> Value {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct SandboxArgs {
-    command: String,
-    workdir: Option<String>,
-    timeout_seconds: Option<u32>,
+pub(crate) struct SandboxArgs {
+    pub(crate) command: String,
+    target: Option<String>,
+    pub(crate) workdir: Option<String>,
+    pub(crate) timeout_seconds: Option<u32>,
 }
 
 impl SandboxArgs {
@@ -485,6 +487,12 @@ fn gateway_catalog(
     connectors: &[crate::mcp::Server],
 ) -> Result<Value> {
     let mut tools = dynamic_tools();
+    let sandbox = &mut tools[0]["description"];
+    *sandbox = json!(format!(
+        "{}{}",
+        sandbox.as_str().unwrap(),
+        crate::remote_sandbox::advertise(db)
+    ));
     use crate::tool_policy::{ToolPolicy, configuration_fallback, resolve};
     let policy = resolve(db, "configuration", configuration_fallback());
     let outcome = match policy {

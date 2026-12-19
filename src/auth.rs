@@ -12,6 +12,9 @@ pub enum AccountSecret {
     Header {
         value: String,
     },
+    SshKey {
+        private_key: String,
+    },
     Cookies {
         value: String,
     },
@@ -28,6 +31,7 @@ impl AccountSecret {
                 | (Kind::Password, Self::Password { .. })
                 | (Kind::Header, Self::Header { .. })
                 | (Kind::Cookies, Self::Cookies { .. })
+                | (Kind::SshKey, Self::SshKey { .. })
                 | (Kind::OAuth, Self::OAuth(_))
         )
     }

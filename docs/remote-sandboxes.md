@@ -1,0 +1,55 @@
+# Remote sandbox execution
+
+An agent can select an authorised macOS target with the optional
+`sandbox_exec.target` argument. An omitted target selects the existing Docker
+sandbox. The tool description advertises the targets available to the agent.
+The optional remote working directory is relative to the configured remote
+workspace unless given as an absolute path. A remote command has the OS and
+network permissions of its Mac login account.
+
+## Configure a Mac
+
+1. Enable Remote Login for a dedicated non-admin account. Install Python 3.8
+   or newer if needed. Ensure the account can invoke it over non-interactive
+   SSH. The same bundled helper runs on Intel and Apple Silicon.
+2. Enrol the gateway's public key in that account's authorised keys with
+   OpenSSH's `restrict` option. Use a dedicated key and verify the host public
+   key independently.
+3. In the gateway configuration, add a `credential_services` entry of kind
+   `ssh_key`. In Settings, save the matching OpenSSH private key as a managed
+   account and grant it to the agent. Use an unencrypted key for unattended
+   execution. The gateway passes it only to its own SSH client.
+4. Add a `remote_sandbox_targets` entry with the display `name`, SSH `host`,
+   `port`, `user`, pinned `host_key` (key type and base64 only), absolute
+   `workspace`, credential `service` and managed `account` ID. Supply an
+   absolute `python` path if the SSH environment cannot find `python3`.
+5. Add that target ID to the agent's `remote_sandbox_grants`. The normal
+   configuration approval flow applies to registry changes and grants.
+
+## Jobs and operational visibility
+
+The gateway installs the bundled helper by content digest. Existing jobs
+retain their helper version across gateway upgrades. The gateway reconnects
+using the original job ID and reports an unknown outcome when it cannot
+recover the job record. It never retries a command with a new ID.
+
+Use `sandbox_job` to list unresolved jobs or inspect or request cancellation
+by job ID. Output is retained on the Mac and returned in bounded pages. Use the
+returned byte offsets to retrieve additional stdout or stderr. If a page is
+not valid UTF-8, its stdout_base64 or stderr_base64 field preserves the original bytes. If a cancelled job is unreachable, the gateway persists the
+cancellation request and resends it during a live run's reconnect or the next
+job inspection. A job can signal processes in its command's process group.
+Processes that detach into another group are outside this contract.
+
+The helper and its job records share the execution account. The gateway
+keeps job ownership, grants and approvals in its own database. Use separate
+Mac accounts wherever agents need to be isolated from one another. Keep each
+account's home, tools and workspace private to that agent.
+
+The primary gateway exposes these shared worker metrics on `/metrics`:
+
+- `bruce_gateway_remote_sandbox_operations_total` counts operations and failures.
+- `bruce_gateway_remote_sandbox_ssh_total` counts SSH calls by outcome.
+- `bruce_gateway_remote_sandbox_ssh_duration_seconds` measures SSH call latency.
+- `bruce_gateway_remote_sandbox_unresolved_jobs` counts recorded jobs awaiting
+  a confirmed terminal result.

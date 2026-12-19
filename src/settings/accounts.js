@@ -35,9 +35,12 @@ function selectAccount() {
   node('all').checked = account?.all_agents ?? false;
   node('username').value = '';
   node('secret').value = '';
-  node('secret').disabled = model.kind === 'cookies';
-  node('secret').parentElement.hidden = model.kind === 'cookies';
-  node('secret').required = !account && model.kind !== 'cookies';
+  const separate = ['cookies', 'ssh_key'].includes(model.kind);
+  node('secret').disabled = separate;
+  node('secret').parentElement.hidden = separate;
+  node('secret').required = !account && !separate;
+  node('ssh-key').value = '';
+  node('ssh-key').required = !account && model.kind === 'ssh_key';
   node('cookies').value = '';
   node('cookies').required = !account && model.kind === 'cookies';
   const oauth = model.kind === 'oauth';
@@ -83,6 +86,7 @@ async function load(selection) {
   node('secret-label').textContent = {password: 'Password', oauth: 'OAuth client secret', header: 'Complete header value'}[model.kind] ?? 'Access token';
   node('secret').maxLength = ['header', 'oauth'].includes(model.kind) ? 8192 : 2048;
   node('cookie-label').hidden = model.kind !== 'cookies';
+  node('ssh-key-label').hidden = model.kind !== 'ssh_key';
   selectAccount();
   node('accounts').hidden = false;
 }
@@ -134,10 +138,11 @@ form.addEventListener('submit', async event => {
   if (model.kind === 'oauth' && !saved.value) return connectOAuth();
   const button = node('save-account');
   button.disabled = true;
-  const value = node(model.kind === 'cookies' ? 'cookies' : 'secret').value;
+  const value = node({cookies:'cookies',ssh_key:'ssh-key'}[model.kind] ?? 'secret').value;
   const secret = value && model.kind !== 'oauth' ? {
     password: {kind:'password',username:node('username').value,password:value},
     bearer: {kind:'bearer',token:value.trim()},
+    ssh_key: {kind:'ssh_key',private_key:value.trim()},
     header: {kind:'header',value:value.trim()},
     cookies: {kind:'cookies',value},
   }[model.kind] : null;
@@ -160,7 +165,7 @@ node('change-credential').addEventListener('click', () => {
     node('username').value = '';
     node('cookies').value = '';
   } else {
-    node({password:'username',cookies:'cookies'}[model.kind] ?? 'secret').focus();
+    node({password:'username',cookies:'cookies',ssh_key:'ssh-key'}[model.kind] ?? 'secret').focus();
   }
 });
 node('delete-account').addEventListener('click', async () => {

@@ -14,6 +14,7 @@ pub enum Kind {
     Password,
     Header,
     Cookies,
+    SshKey,
     #[serde(rename = "oauth")]
     OAuth,
 }
@@ -25,6 +26,7 @@ impl Kind {
             Self::Password => "password",
             Self::Header => "header",
             Self::Cookies => "cookies",
+            Self::SshKey => "ssh_key",
             Self::OAuth => "oauth",
         }
     }
@@ -49,7 +51,7 @@ pub fn valid_name(name: &str) -> bool {
 pub fn schema(_: &[String]) -> Value {
     json!({"type":"object","propertyNames":{"pattern":"^[A-Za-z0-9_-]{1,64}$"},"additionalProperties":{
         "type":"object","additionalProperties":false,"required":["kind"],"properties":{
-            "kind":{"enum":["bearer","password","header","cookies","oauth"]},
+            "kind":{"enum":["bearer","password","header","cookies","ssh_key","oauth"]},
             "oauth":crate::oauth::schema()
         }
     }})

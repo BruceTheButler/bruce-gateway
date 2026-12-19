@@ -1320,7 +1320,8 @@ impl Connection {
             }
             Some(
                 crate::auth::AccountSecret::Header { .. }
-                | crate::auth::AccountSecret::Cookies { .. },
+                | crate::auth::AccountSecret::Cookies { .. }
+                | crate::auth::AccountSecret::SshKey { .. },
             ) => {
                 return Err(std::io::Error::other("Invalid MCP credential type"));
             }

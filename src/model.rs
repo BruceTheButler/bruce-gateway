@@ -410,7 +410,38 @@ const AGENT_CONTACTS: Setting = Setting {
     },
 };
 
+const REMOTE_SANDBOX_TARGETS: Setting = Setting {
+    key: crate::remote_sandbox::TARGETS,
+    label: "Remote sandbox targets",
+    description: "Named macOS targets. Each entry takes name, host, port, user, host_key, workspace, service, account and optional absolute python path.",
+    web_view: |value| named_web_entries(value, |entry| json!({"name":entry["name"]})),
+    value_schema: |_| {
+        json!({"type":"object","additionalProperties":{"type":"object",
+        "required":["name","host","port","user","host_key","workspace","service","account"],
+        "additionalProperties":false,"properties":{"name":{"type":"string"},"host":{"type":"string"},
+        "port":{"type":"integer","minimum":1,"maximum":65535},"user":{"type":"string"},
+        "host_key":{"type":"string"},"workspace":{"type":"string"},"service":{"type":"string"},
+        "account":{"type":"string"},"python":{"type":["string","null"]}}}})
+    },
+    default_raw: "{}",
+    decode: |raw| serde_json::from_str(&raw),
+    encode: crate::remote_sandbox::encode_targets,
+};
+
+const REMOTE_SANDBOX_GRANTS: Setting = Setting {
+    key: crate::remote_sandbox::GRANTS,
+    label: "Remote sandbox grants",
+    description: "Remote target IDs this agent can execute on.",
+    web_view: |value| value,
+    value_schema: |_| json!({"type":"array","items":{"type":"string"}}),
+    default_raw: "[]",
+    decode: |raw| serde_json::from_str(&raw),
+    encode: crate::remote_sandbox::encode_grants,
+};
+
 const SETTINGS: &[Setting] = &[
+    REMOTE_SANDBOX_TARGETS,
+    REMOTE_SANDBOX_GRANTS,
     TOOL_POLICIES,
     AGENT_CONTACTS,
     BROWSER_DESKTOP,
@@ -461,7 +492,10 @@ pub fn mcp_options(db: &Connection) -> Result<Value, &'static str> {
 // Global settings are administered by the primary gateway. The model has a
 // global default, with an optional override owned by a secondary agent.
 pub(crate) fn connector_registry(key: &str) -> bool {
-    matches!(key, "mcp_servers" | "http_connections")
+    matches!(
+        key,
+        "mcp_servers" | "http_connections" | crate::remote_sandbox::TARGETS
+    )
 }
 
 fn global_setting(key: &str) -> bool {
@@ -703,6 +737,7 @@ pub(crate) fn entry_map(key: &str) -> bool {
         "mcp_servers"
             | "http_connections"
             | "git_repositories"
+            | crate::remote_sandbox::TARGETS
             | crate::credential_services::KEY
             | crate::tool_policy::KEY
     )
@@ -746,7 +781,10 @@ fn edit_entry(
 }
 
 pub(crate) fn membership_list(key: &str) -> bool {
-    matches!(key, "slack_allowed_users" | "slack_denied_methods")
+    matches!(
+        key,
+        "slack_allowed_users" | "slack_denied_methods" | crate::remote_sandbox::GRANTS
+    )
 }
 
 pub(crate) fn same_member(key: &str, left: &str, right: &str) -> bool {

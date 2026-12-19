@@ -673,6 +673,21 @@ pub(crate) async fn scrape(State(db): State<Db>) -> Response {
             ["success", "failure"],
         )?;
         browser_devtools_metrics(&db, &registry)?;
+        remote_sandbox_metrics(&db, &registry)?;
+        let remote_ssh = operation_histogram(
+            &db,
+            &registry,
+            "SELECT bucket, count, seconds FROM remote_sandbox_ssh_metrics WHERE outcome=?1",
+            (
+                "bruce_gateway_remote_sandbox_ssh_total",
+                "Remote sandbox SSH calls across gateway workers.",
+            ),
+            (
+                "bruce_gateway_remote_sandbox_ssh_duration_seconds",
+                "Remote sandbox SSH call latency in seconds.",
+            ),
+            ["success", "failure"],
+        )?;
         configuration_access_metrics(&db, &registry)?;
         connector_proposal_metrics(&db, &registry)?;
         automation_metrics(&db, &registry)?;
@@ -685,7 +700,7 @@ pub(crate) async fn scrape(State(db): State<Db>) -> Response {
             );
         }
         let mut worker_metrics = websocket::gather(&db)?;
-        worker_metrics.extend([discovery, slack_images]);
+        worker_metrics.extend([discovery, slack_images, remote_ssh]);
         Ok::<_, rusqlite::Error>((registry, worker_metrics))
     })
     .await
@@ -724,6 +739,62 @@ pub(crate) async fn scrape(State(db): State<Db>) -> Response {
             StatusCode::INTERNAL_SERVER_ERROR.into_response()
         }
     }
+}
+
+pub fn remote_sandbox_ssh(db: &crate::Db, success: bool, seconds: f64) {
+    let bucket = OPERATION_LATENCY_BOUNDS.partition_point(|bound| *bound < seconds);
+    let outcome = if success { "success" } else { "failure" };
+    if db
+        .lock()
+        .expect("db lock")
+        .execute(
+            "INSERT INTO remote_sandbox_ssh_metrics VALUES (?1,?2,1,?3)
+         ON CONFLICT(outcome,bucket) DO UPDATE SET count=count+1, seconds=seconds+excluded.seconds",
+            rusqlite::params![outcome, bucket as i64, seconds],
+        )
+        .is_err()
+    {
+        diagnostics::event("remote_sandbox", "ssh_metrics", "sqlite_error");
+    }
+}
+
+fn remote_sandbox_metrics(db: &Connection, registry: &Registry) -> rusqlite::Result<()> {
+    let counter = prometheus::IntCounterVec::new(
+        Opts::new(
+            "bruce_gateway_remote_sandbox_operations_total",
+            "Remote sandbox operations across gateway workers.",
+        ),
+        &["operation", "outcome"],
+    )
+    .unwrap();
+    let mut rows = db.prepare("SELECT operation, outcome, count FROM remote_sandbox_metrics")?;
+    rows.query_map([], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, i64>(2)?,
+        ))
+    })?
+    .try_for_each(|row| -> rusqlite::Result<()> {
+        let (operation, outcome, count) = row?;
+        counter
+            .with_label_values(&[&operation, &outcome])
+            .inc_by(count as u64);
+        Ok(())
+    })?;
+    registry.register(Box::new(counter)).unwrap();
+    let pending = prometheus::IntGauge::new(
+        "bruce_gateway_remote_sandbox_unresolved_jobs",
+        "Remote sandbox jobs without a recorded terminal result.",
+    )
+    .unwrap();
+    pending.set(db.query_row(
+        "SELECT count(*) FROM remote_sandbox_jobs WHERE active=1",
+        [],
+        |row| row.get(0),
+    )?);
+    registry.register(Box::new(pending)).unwrap();
+    Ok(())
 }
 
 fn agent_contact_metrics(db: &Connection, registry: &Registry) -> rusqlite::Result<()> {

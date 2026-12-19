@@ -229,6 +229,13 @@ pub(super) async fn save(
                 (Some(AccountSecret::Cookies { value }), "cookies") => {
                     crate::authenticated_http::valid_cookie_seed(value)
                 }
+                (Some(AccountSecret::SshKey { private_key }), "ssh_key") => {
+                    let key = private_key.trim();
+                    key.len() <= 16384
+                        && !key.contains(char::MIN)
+                        && key.starts_with("-----BEGIN OPENSSH PRIVATE KEY-----\n")
+                        && key.ends_with("-----END OPENSSH PRIVATE KEY-----")
+                }
                 (None, _) => true,
                 _ => false,
             };

@@ -55,6 +55,16 @@ pub(super) const ALL: &[super::Migration] = &[
         )
     },
     |db| db.execute_batch(include_str!("027-oauth-client-secrets.sql")),
+    |db| {
+        db.execute_batch(
+        "CREATE TABLE remote_sandbox_jobs (id TEXT PRIMARY KEY, agent TEXT NOT NULL,
+         target TEXT NOT NULL, configuration TEXT NOT NULL, helper TEXT NOT NULL, active INTEGER NOT NULL, cancel_requested INTEGER NOT NULL DEFAULT 0);
+         CREATE TABLE remote_sandbox_metrics (operation TEXT NOT NULL, outcome TEXT NOT NULL,
+         count INTEGER NOT NULL, PRIMARY KEY(operation,outcome));
+         CREATE TABLE remote_sandbox_ssh_metrics (outcome TEXT NOT NULL, bucket INTEGER NOT NULL,
+         count INTEGER NOT NULL, seconds REAL NOT NULL, PRIMARY KEY(outcome,bucket));"
+    )
+    },
 ];
 
 fn version_021(db: &Connection) -> rusqlite::Result<()> {

@@ -34,6 +34,7 @@ mod mcp;
 mod metrics;
 mod model;
 mod oauth;
+mod remote_sandbox;
 mod repository;
 mod sandbox;
 mod settings;
