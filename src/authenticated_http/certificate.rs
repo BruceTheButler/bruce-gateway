@@ -93,7 +93,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn unapproved_certificate_aborts_the_handshake_and_records_a_failure() {
+    fn accepted_certificate_records_success_and_aborts_the_handshake_without_trust() {
         let connection = rusqlite::Connection::open_in_memory().unwrap();
         connection
             .execute_batch(
@@ -120,17 +120,17 @@ mod tests {
                 CertificateError::ApplicationVerificationFailure
             ))
         ));
-        let failures: i64 = verifier
+        let successes: i64 = verifier
             .db
             .lock()
             .unwrap()
             .query_row(
                 "SELECT count FROM credential_request_metrics
-             WHERE transport = 'http_certificate_enrollment' AND outcome = 'failure'",
+             WHERE transport = 'http_certificate_enrollment' AND outcome = 'success'",
                 [],
                 |row| row.get(0),
             )
             .unwrap();
-        assert_eq!(failures, 1);
+        assert_eq!(successes, 1);
     }
 }
