@@ -22,8 +22,7 @@ def save(path, value):
     temporary.replace(path)
 
 
-def inspect(job, offsets=None):
-    offsets = offsets or {}
+def inspect(job):
     try:
         result = json.loads((job / "result").read_text())
     except FileNotFoundError:
@@ -32,30 +31,25 @@ def inspect(job, offsets=None):
                 fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
                 # The supervisor might have finished between the two reads.
                 if (job / "result").exists():
-                    return inspect(job, offsets)
+                    return inspect(job)
         except BlockingIOError:
             return {"state": "pending"}
         except FileNotFoundError:
             pass
         return {"state": "unknown"}
-    result["truncated"] = {}
-    result["next_offset"] = {}
     for stream in ("stdout", "stderr"):
-        offset = offsets.get(stream + "_offset", 0)
-        with (job / stream).open("rb") as output:
-            output.seek(offset)
-            data = output.read(OUTPUT_LIMIT + 1)
-        result[stream] = base64.b64encode(data[:OUTPUT_LIMIT]).decode("ascii")
-        result["truncated"][stream] = len(data) > OUTPUT_LIMIT
-        if len(data) > OUTPUT_LIMIT:
-            result["next_offset"][stream] = offset + OUTPUT_LIMIT
+        data = (job / stream).read_bytes()
+        result[stream] = base64.b64encode(data).decode("ascii")
     return result
 
 
-def capture(source, destination):
-    with destination.open("wb", buffering=0) as output:
-        while chunk := source.read1(8192):
-            output.write(chunk)
+def capture(source, destination, truncated, name):
+    remaining = OUTPUT_LIMIT
+    with destination.open("wb") as output:
+        while chunk := source.read(8192):
+            output.write(chunk[:remaining])
+            truncated[name] |= len(chunk) > remaining
+            remaining = max(0, remaining - len(chunk))
 
 
 def supervise(job):
@@ -78,13 +72,14 @@ def supervise(job):
         save(job / "result", {"state": "spawn_failed", "errno": error.errno})
         return
 
+    truncated = {"stdout": False, "stderr": False}
     readers = [
         threading.Thread(
             target=capture,
-            args=(getattr(child, stream), job / stream),
+            args=(getattr(child, stream), job / stream, truncated, stream),
             daemon=True,
         )
-        for stream in ("stdout", "stderr")
+        for stream in truncated
     ]
     for reader in readers:
         reader.start()
@@ -109,6 +104,7 @@ def supervise(job):
     save(job / "result", {
         "state": state,
         "exit_code": child.returncode,
+        "truncated": truncated,
     })
 
 
@@ -124,7 +120,7 @@ def dispatch(request):
         # A start that arrives later observes this marker before launching.
         if not job.is_dir():
             return {"state": "cancelled"}
-        return inspect(job, request)
+        return inspect(job)
     if operation == "start":
         ROOT.mkdir(mode=0o700, parents=True, exist_ok=True)
         try:
@@ -149,7 +145,7 @@ def dispatch(request):
                 save(job / "result", {"state": "spawn_failed", "errno": error.errno})
     elif operation != "inspect":
         raise ValueError("invalid operation")
-    return inspect(job, request)
+    return inspect(job)
 
 
 if __name__ == "__main__":

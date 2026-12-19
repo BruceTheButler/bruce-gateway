@@ -328,28 +328,16 @@ async fn request(
     ) {
         return Err("invalid_helper_response");
     }
-    decode_output(&mut result)?;
-    Ok(result)
-}
-
-fn decode_output(result: &mut Value) -> Result<(), &'static str> {
     for stream in ["stdout", "stderr"] {
         if let Some(encoded) = result[stream].as_str() {
             use base64::Engine;
             let bytes = base64::engine::general_purpose::STANDARD
                 .decode(encoded)
                 .map_err(|_| "invalid_helper_output")?;
-            let text = match String::from_utf8(bytes) {
-                Ok(text) => text,
-                Err(error) => {
-                    result[format!("{stream}_base64")] = result[stream].clone();
-                    String::from_utf8_lossy(error.as_bytes()).into_owned()
-                }
-            };
-            result[stream] = json!(text);
+            result[stream] = json!(String::from_utf8_lossy(&bytes));
         }
     }
-    Ok(())
+    Ok(result)
 }
 
 pub fn report(
@@ -593,14 +581,6 @@ pub async fn job(db: &crate::Db, turn: i64, args: &Value) -> Value {
         return fail("job_cancel_record_failed");
     }
     let mut payload = json!({"job_id":id});
-    for field in ["stdout_offset", "stderr_offset"] {
-        if let Some(offset) = args.get(field) {
-            let Some(offset) = offset.as_u64().filter(|offset| *offset <= i64::MAX as u64) else {
-                return fail("invalid_output_offset");
-            };
-            payload[field] = json!(offset);
-        }
-    }
     let operation = match pending_operation(db, id) {
         Ok(operation) => operation,
         Err(reason) => return fail(reason),
@@ -618,28 +598,5 @@ pub async fn job(db: &crate::Db, turn: i64, args: &Value) -> Value {
             }
             response
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use base64::{Engine, engine::general_purpose::STANDARD};
-
-    #[test]
-    fn output_pages_preserve_bytes_when_utf8_is_split() {
-        let mut original = vec![b'a'; 65_535];
-        original.extend_from_slice("é".as_bytes());
-        let mut reconstructed = Vec::new();
-        for page in original.chunks(65_536) {
-            let mut result = json!({"stdout":STANDARD.encode(page)});
-            decode_output(&mut result).unwrap();
-            reconstructed.extend(
-                STANDARD
-                    .decode(result["stdout_base64"].as_str().unwrap())
-                    .unwrap(),
-            );
-        }
-        assert_eq!(reconstructed, original);
     }
 }

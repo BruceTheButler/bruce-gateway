@@ -34,9 +34,8 @@ using the original job ID and reports an unknown outcome when it cannot
 recover the job record. It never retries a command with a new ID.
 
 Use `sandbox_job` to list unresolved jobs or inspect or request cancellation
-by job ID. Output is retained on the Mac and returned in bounded pages. Use the
-returned byte offsets to retrieve additional stdout or stderr. If a page is
-not valid UTF-8, its stdout_base64 or stderr_base64 field preserves the original bytes. If a cancelled job is unreachable, the gateway persists the
+by job ID. Each stream is captured up to 64 KiB and explicitly marked when
+truncated. Diagnostic logs carry status and safe error metadata. If a cancelled job is unreachable, the gateway persists the
 cancellation request and resends it during a live run's reconnect or the next
 job inspection. A job can signal processes in its command's process group.
 Processes that detach into another group are outside this contract.

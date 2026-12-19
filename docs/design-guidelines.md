@@ -46,6 +46,9 @@ Keep cancellation available for the overall work.
 
 Do not impose arbitrary response size limits or silently truncate valid
 payloads. Use streaming or pagination where the protocol supports it.
+Sandbox command stdout and stderr are an exception. Return a bounded preview
+with explicit truncation status. Keep command input and output out of
+diagnostic logs and avoid retaining a full output archive.
 
 ## Keep identity and runtime permissions with the agent
 
