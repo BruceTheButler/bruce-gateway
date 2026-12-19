@@ -42,6 +42,11 @@ the execution environment. Use timeouts on individual operations, such as HTTP
 requests, where they bound a specific failure and allow recovery or reporting.
 Keep cancellation available for the overall work.
 
+## Preserve complete responses
+
+Do not impose arbitrary response size limits or silently truncate valid
+payloads. Use streaming or pagination where the protocol supports it.
+
 ## Keep identity and runtime permissions with the agent
 
 The agent is the execution identity. Resolve tools, sandbox access,

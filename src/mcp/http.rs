@@ -41,17 +41,7 @@ impl Session {
             .send()
             .await
             .inspect_err(|error| {
-                crate::diagnostics::event(
-                    server,
-                    method,
-                    if error.is_timeout() {
-                        "http_timeout"
-                    } else if error.is_connect() {
-                        "http_connect_failed"
-                    } else {
-                        "http_request_failed"
-                    },
-                );
+                crate::diagnostics::event(server, method, request_failure(error));
             })
             .ok()?;
         if !response.status().is_success() {
@@ -79,6 +69,54 @@ impl Session {
             return None;
         }
         Some(())
+    }
+
+    pub(super) async fn resource_events(&self, server: &str) -> Result<Frames, &'static str> {
+        let mut request = self
+            .client
+            .get(self.url.clone())
+            .header(header::ACCEPT, "text/event-stream")
+            .header("mcp-protocol-version", &self.protocol);
+        if let Some(token) = &self.token {
+            request = request.bearer_auth(token);
+        }
+        if let Some(id) = &self.id {
+            request = request.header("mcp-session-id", id);
+        }
+        let response = request.send().await.map_err(|error| {
+            let reason = request_failure(&error);
+            crate::diagnostics::event(server, "resources/subscribe", reason);
+            reason
+        })?;
+        if !response.status().is_success() {
+            crate::diagnostics::detail(
+                server,
+                "resources/subscribe",
+                "http_status",
+                format_args!("status={}", response.status()),
+            );
+            return Err("subscription_http_status");
+        }
+        if !response
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|value| value.split(';').next() == Some("text/event-stream"))
+        {
+            crate::diagnostics::event(
+                server,
+                "resources/subscribe",
+                "unexpected_http_content_type",
+            );
+            return Err("unexpected_http_content_type");
+        }
+        Ok(Frames {
+            response,
+            events: true,
+            buffer: Vec::new(),
+            event_data: Vec::new(),
+            finished: false,
+        })
     }
 
     pub(super) async fn request(
@@ -109,6 +147,7 @@ impl Session {
             response,
             events,
             buffer: Vec::new(),
+            event_data: Vec::new(),
             finished: false,
         })
     }
@@ -140,18 +179,12 @@ pub(super) struct Frames {
     response: Response,
     events: bool,
     buffer: Vec<u8>,
+    event_data: Vec<u8>,
     finished: bool,
 }
 
 impl Frames {
-    pub(super) async fn next(
-        &mut self,
-        server: &str,
-        method: &str,
-        limit: u64,
-    ) -> Result<Value, &'static str> {
-        let mut data = Vec::new();
-        let mut consumed = 0;
+    pub(super) async fn next(&mut self, server: &str, method: &str) -> Result<Value, &'static str> {
         let mut scanned = 0;
         loop {
             if self.events {
@@ -160,22 +193,19 @@ impl Frames {
                     .position(|byte| *byte == b'\n')
                 {
                     let end = scanned + newline;
-                    consumed += end as u64 + 1;
-                    if consumed > limit {
-                        break;
-                    }
                     let line = self.buffer[..end]
                         .strip_suffix(b"\r")
                         .unwrap_or(&self.buffer[..end]);
-                    if line.is_empty() && !data.is_empty() {
+                    if line.is_empty() && !self.event_data.is_empty() {
                         self.buffer.drain(..=end);
-                        return parse(server, method, &data);
+                        return parse(server, method, &std::mem::take(&mut self.event_data));
                     }
                     if let Some(value) = line.strip_prefix(b"data:") {
-                        if !data.is_empty() {
-                            data.push(b'\n');
+                        if !self.event_data.is_empty() {
+                            self.event_data.push(b'\n');
                         }
-                        data.extend_from_slice(value.strip_prefix(b" ").unwrap_or(value));
+                        self.event_data
+                            .extend_from_slice(value.strip_prefix(b" ").unwrap_or(value));
                     }
                     self.buffer.drain(..=end);
                     scanned = 0;
@@ -183,18 +213,12 @@ impl Frames {
                 }
                 scanned = self.buffer.len();
             }
-            if consumed + self.buffer.len() as u64 > limit {
-                break;
-            }
             if self.finished {
                 crate::diagnostics::event(server, method, "http_response_ended");
                 return Err("upstream_failure");
             }
             match self.response.chunk().await {
-                Ok(Some(bytes)) if bytes.len() as u64 <= limit => {
-                    self.buffer.extend_from_slice(&bytes)
-                }
-                Ok(Some(_)) => break,
+                Ok(Some(bytes)) => self.buffer.extend_from_slice(&bytes),
                 Ok(None) if !self.events => {
                     self.finished = true;
                     return parse(server, method, &self.buffer);
@@ -206,13 +230,16 @@ impl Frames {
                 }
             }
         }
-        crate::diagnostics::detail(
-            server,
-            method,
-            "frame_limit",
-            format_args!("limit_bytes={limit}"),
-        );
-        Err("upstream_failure")
+    }
+}
+
+fn request_failure(error: &reqwest::Error) -> &'static str {
+    if error.is_timeout() {
+        "http_timeout"
+    } else if error.is_connect() {
+        "http_connect_failed"
+    } else {
+        "http_request_failed"
     }
 }
 
@@ -251,7 +278,18 @@ mod tests {
                     "event: message\r\ndata: {\"jsonrpc\":\"2.0\",\r\ndata: \"id\":2,\"result\":{\"tools\":[]}}\r\n\r\n",
                 ).into_response()
             },
-        ));
+        ).get(|headers: header::HeaderMap| async move {
+            assert_eq!(headers["authorization"], "Bearer fixture-token");
+            assert_eq!(headers["mcp-session-id"], "fixture-session");
+            assert_eq!(headers["mcp-protocol-version"], "2025-06-18");
+            (
+                [(header::CONTENT_TYPE, "text/event-stream")],
+                format!("data: {}\n\n", json!({
+                    "jsonrpc":"2.0", "method":"notifications/resources/updated",
+                    "params":{"uri":format!("fixture://{}", "x".repeat(600_000))}
+                })),
+            )
+        }));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = Url::parse(&format!("http://{}/mcp", listener.local_addr().unwrap())).unwrap();
         let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -261,10 +299,7 @@ mod tests {
             .request("fixture", "initialize", json!({"method":"initialize"}))
             .await
             .unwrap();
-        assert_eq!(
-            init.next("fixture", "initialize", 1024).await.unwrap()["id"],
-            1
-        );
+        assert_eq!(init.next("fixture", "initialize").await.unwrap()["id"], 1);
         session.protocol = "2025-06-18".into();
         session
             .notify("fixture", json!({"method":"notifications/initialized"}))
@@ -275,9 +310,22 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(
-            tools.next("fixture", "tools/list", 1024).await.unwrap()["result"]["tools"],
+            tools.next("fixture", "tools/list").await.unwrap()["result"]["tools"],
             json!([])
         );
+        let mut events = session.resource_events("fixture").await.unwrap();
+        let update = events.next("fixture", "resources/subscribe").await.unwrap();
+        assert_eq!(update["params"]["uri"].as_str().unwrap().len(), 600_010);
         task.abort();
+        let _ = task.await;
+        drop(events);
+        drop(tools);
+        drop(init);
+        let client = Client::builder().no_proxy().build().unwrap();
+        session.client = client;
+        let failed = crate::diagnostics::TURN
+            .scope(733, session.resource_events("fixture"))
+            .await;
+        assert_eq!(failed.err(), Some("http_connect_failed"));
     }
 }

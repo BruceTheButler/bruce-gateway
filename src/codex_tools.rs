@@ -89,6 +89,15 @@ impl ToolDispatcher<'_> {
             match tool {
                 "create_agent" => crate::agents::create(self.db, args),
                 "list_agents" => crate::agents::list(self.db),
+                "list_mcp_resources"
+                | "list_mcp_resource_templates"
+                | "read_mcp_resource"
+                | "subscribe_mcp_resource"
+                | "unsubscribe_mcp_resource"
+                | "wait_mcp_resource_update" => {
+                    crate::mcp::resource_call(self.db, self.origin, self.connectors, tool, args)
+                        .await
+                }
                 "refresh_tools" => crate::mcp::refresh_tools(self.db).await,
                 "integration_credentials" => {
                     crate::settings::credential_call(self.db, self.gateway_turn, self.origin, args)

@@ -1,6 +1,7 @@
 //! Approved agent settings register stdio and Streamable HTTP MCP servers.
 use crate::tool_policy::ToolPolicy;
 mod http;
+mod subscriptions;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
@@ -13,10 +14,6 @@ use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     process::{Child, ChildStderr, ChildStdin, ChildStdout, Command},
 };
-
-const MAX_FRAME: u64 = 512 * 1024;
-// Some MCP servers return several megabytes of tool schemas in one response.
-const MAX_TOOLS_LIST_FRAME: u64 = 8 * 1024 * 1024;
 
 const CONNECTOR_DIR: &str = "/opt/bruce-mcp";
 #[derive(Default)]
@@ -470,6 +467,117 @@ pub async fn catalog(db: &crate::Db) -> Vec<Server> {
     refresh_catalog(db, false, false).await.0
 }
 
+pub async fn resource_call(
+    db: &crate::Db,
+    origin: (&str, &str),
+    connectors: &[Server],
+    tool: &str,
+    args: &Value,
+) -> Value {
+    let (method, parameter) = match tool {
+        "list_mcp_resources" => ("resources/list", "cursor"),
+        "list_mcp_resource_templates" => ("resources/templates/list", "cursor"),
+        "read_mcp_resource" => ("resources/read", "uri"),
+        "subscribe_mcp_resource" => ("resources/subscribe", "uri"),
+        "unsubscribe_mcp_resource" => ("resources/unsubscribe", "uri"),
+        "wait_mcp_resource_update" => ("resources/subscribe", "uri"),
+        _ => return json!({"error":"Unknown MCP resource operation"}),
+    };
+    let Some(server) = connectors
+        .iter()
+        .find(|server| args["server"] == server.name)
+    else {
+        crate::diagnostics::event("mcp", method, "connector_unavailable");
+        return json!({"error":"MCP connector unavailable for this agent"});
+    };
+    let params = match args.get(parameter) {
+        Some(Value::String(value)) if !value.is_empty() => json!({parameter:value}),
+        None if parameter == "cursor" => json!({}),
+        _ => {
+            crate::diagnostics::event(&server.name, method, "invalid_resource_arguments");
+            return json!({"error":"Invalid MCP resource URI or cursor"});
+        }
+    };
+    let outcome = async {
+        if !server.registration_is_current(db) {
+            return Err("registration_changed");
+        }
+        server.check_selected_account(db)?;
+        let operation = format!("mcp:{}:{method}", server.name);
+        let fallback = server.tool_policy(method);
+        let policy = crate::tool_policy::resolve(db, &operation, fallback)?;
+        match policy {
+            ToolPolicy::Reject => return Err("policy_reject"),
+            ToolPolicy::RequireApproval => {
+                let approval_name = server.account.as_ref().map_or_else(
+                    || server.name.clone(),
+                    |account| format!("{} ({account})", server.name),
+                );
+                crate::approvals::approve_mcp_call(db, origin, &approval_name, method, &params)
+                    .await
+                    .map_err(|(reason, _)| reason)?;
+            }
+            ToolPolicy::Allow => {}
+        }
+        if !server.registration_is_current(db) {
+            return Err("registration_changed");
+        }
+        server.check_selected_account(db)?;
+        match crate::tool_policy::resolve(db, &operation, fallback)? {
+            ToolPolicy::Reject => return Err("policy_reject"),
+            ToolPolicy::RequireApproval if policy != ToolPolicy::RequireApproval => {
+                return Err("policy_changed");
+            }
+            _ => {}
+        }
+        if matches!(method, "resources/subscribe" | "resources/unsubscribe") {
+            return subscriptions::call(db, server, tool, params, policy).await;
+        }
+        tokio::time::timeout(
+            Duration::from_secs(server.timeout_seconds.unwrap_or(60)),
+            async {
+                let mut connection =
+                    Connection::initialize(server, db, server.account.as_deref()).await?;
+                if !connection.capabilities["resources"].is_object() {
+                    return Err("resources_unsupported");
+                }
+                if !server.registration_is_current(db) {
+                    return Err("registration_changed");
+                }
+                server.check_selected_account(db)?;
+                match crate::tool_policy::resolve(db, &operation, fallback)? {
+                    ToolPolicy::Reject => return Err("policy_reject"),
+                    ToolPolicy::RequireApproval if policy != ToolPolicy::RequireApproval => {
+                        return Err("policy_changed");
+                    }
+                    _ => {}
+                }
+                let id = connection.next_call_id;
+                connection.request(id, method, params).await
+            },
+        )
+        .await
+        .map_err(|_| "timeout_outcome_unknown")?
+    }
+    .await;
+    match outcome {
+        Ok(result) => {
+            crate::metrics::record_mcp_tool_result(db, "completed");
+            json!({"untrusted_mcp_resource_result":result})
+        }
+        Err(reason) => {
+            crate::diagnostics::event(&server.name, method, reason);
+            let outcome = match reason {
+                "invalid_response" | "unexpected_subscription_frame" => "invalid_response",
+                "timeout_outcome_unknown" => "timeout_outcome_unknown",
+                _ => "upstream_failure",
+            };
+            crate::metrics::record_mcp_tool_result(db, outcome);
+            json!({"error":reason})
+        }
+    }
+}
+
 pub async fn refresh_tools(db: &crate::Db) -> Value {
     let (servers, unavailable) = refresh_catalog(db, true, true).await;
     json!({
@@ -487,6 +595,8 @@ pub async fn refresh_periodically(db: &crate::Db) {
     loop {
         interval.tick().await;
         refresh_catalog(db, false, true).await;
+        let (_, configured, _) = catalog_inputs(db);
+        subscriptions::prune(db, &configured).await;
     }
 }
 
@@ -827,6 +937,9 @@ impl Server {
             .await
             .ok()?;
         let mut tools = BTreeMap::new();
+        if !conn.capabilities["tools"].is_object() {
+            return Some(tools);
+        }
         let mut params = json!({});
         let mut seen = BTreeSet::new();
         let fail = |reason| {
@@ -1069,6 +1182,8 @@ struct Connection {
     server: String,
     transport: Transport,
     next_call_id: u64,
+    capabilities: Value,
+    updated_resources: BTreeSet<String>,
 }
 
 enum Transport {
@@ -1080,6 +1195,7 @@ struct StdioSession {
     child: Child,
     input: ChildStdin,
     output: BufReader<ChildStdout>,
+    partial_line: Vec<u8>,
 }
 
 impl Connection {
@@ -1137,6 +1253,8 @@ impl Connection {
             server: server.name.clone(),
             transport,
             next_call_id: 2,
+            capabilities: Value::Null,
+            updated_resources: BTreeSet::new(),
         };
         let init = conn
             .request(
@@ -1149,7 +1267,8 @@ impl Connection {
         if !matches!(
             init["protocolVersion"].as_str(),
             Some("2024-11-05" | "2025-03-26" | "2025-06-18" | "2025-11-25")
-        ) || !init["capabilities"]["tools"].is_object()
+        ) || !(init["capabilities"]["tools"].is_object()
+            || init["capabilities"]["resources"].is_object())
         {
             crate::diagnostics::event(
                 &server.name,
@@ -1164,6 +1283,7 @@ impl Connection {
                 .expect("validated protocol version")
                 .to_owned();
         }
+        conn.capabilities = init["capabilities"].clone();
         conn.notify(json!({"jsonrpc":"2.0","method":"notifications/initialized"}))
             .await
             .ok_or("upstream_failure")?;
@@ -1224,6 +1344,7 @@ impl Connection {
         Ok(Transport::Stdio(Box::new(StdioSession {
             input: child.stdin.take().expect("piped stdin"),
             output: BufReader::new(child.stdout.take().expect("piped stdout")),
+            partial_line: Vec::new(),
             child,
         })))
     }
@@ -1243,6 +1364,14 @@ impl Connection {
         self.request(id, "tools/call", params).await
     }
 
+    fn record_resource_update(&mut self, frame: &Value) {
+        if frame["method"] == "notifications/resources/updated"
+            && let Some(uri) = frame["params"]["uri"].as_str()
+        {
+            self.updated_resources.insert(uri.to_owned());
+        }
+    }
+
     async fn request(
         &mut self,
         id: u64,
@@ -1250,11 +1379,6 @@ impl Connection {
         params: Value,
     ) -> Result<Value, &'static str> {
         let request = json!({"jsonrpc":"2.0","id":id,"method":method,"params":params});
-        let frame_limit = if method == "tools/list" {
-            MAX_TOOLS_LIST_FRAME
-        } else {
-            MAX_FRAME
-        };
         let mut http_response = match &mut self.transport {
             Transport::Stdio(session) => {
                 write_frame(&mut session.input, &self.server, &request)
@@ -1269,23 +1393,14 @@ impl Connection {
                     .ok_or("upstream_failure")?,
             ),
         };
-        for _ in 0..32 {
+        loop {
             let frame: Value = match &mut self.transport {
-                Transport::Stdio(session) => {
-                    read_stdio(
-                        &mut session.child,
-                        &mut session.output,
-                        &self.server,
-                        method,
-                        frame_limit,
-                    )
-                    .await?
-                }
+                Transport::Stdio(session) => read_stdio(session, &self.server, method).await?,
                 Transport::Http(_) => {
                     http_response
                         .as_mut()
                         .expect("HTTP response stream")
-                        .next(&self.server, method, frame_limit)
+                        .next(&self.server, method)
                         .await?
                 }
             };
@@ -1294,6 +1409,9 @@ impl Connection {
                 return Err("invalid_response");
             }
             if frame.get("id").is_none() && frame["method"].is_string() {
+                if matches!(method, "resources/subscribe" | "resources/unsubscribe") {
+                    self.record_resource_update(&frame);
+                }
                 continue;
             }
             if frame.get("method").is_some() || frame["id"] != id {
@@ -1316,7 +1434,11 @@ impl Connection {
                         "rpc_error",
                         format_args!("rpc_code={code}"),
                     );
-                    return Err("upstream_failure");
+                    return Err(if method == "resources/unsubscribe" {
+                        "upstream_rpc_error"
+                    } else {
+                        "upstream_failure"
+                    });
                 }
                 crate::diagnostics::event(&self.server, method, "invalid_rpc_error");
                 return Err("invalid_response");
@@ -1327,8 +1449,6 @@ impl Connection {
             crate::diagnostics::event(&self.server, method, "missing_result");
             return Err("invalid_response");
         }
-        crate::diagnostics::event(&self.server, method, "response_frame_limit");
-        Err("upstream_failure")
     }
 }
 
@@ -1410,36 +1530,25 @@ async fn write_frame(input: &mut ChildStdin, server: &str, frame: &Value) -> Opt
 }
 
 async fn read_stdio(
-    child: &mut Child,
-    output: &mut BufReader<ChildStdout>,
+    session: &mut StdioSession,
     server: &str,
     method: &str,
-    frame_limit: u64,
 ) -> Result<Value, &'static str> {
-    let mut line = Vec::new();
-    let bytes = output
-        .take(frame_limit)
-        .read_until(b'\n', &mut line)
+    let bytes = session
+        .output
+        .read_until(b'\n', &mut session.partial_line)
         .await
         .inspect_err(|error| crate::diagnostics::io_error(server, method, error))
         .map_err(|_| "upstream_failure")?;
+    let line = std::mem::take(&mut session.partial_line);
     if line.last() != Some(&b'\n') {
-        if bytes as u64 == frame_limit {
-            crate::diagnostics::detail(
-                server,
-                method,
-                "frame_limit",
-                format_args!("limit_bytes={frame_limit}"),
-            );
-        } else {
-            let status = child.try_wait().ok().flatten();
-            crate::diagnostics::detail(
-                server,
-                method,
-                "stdout_closed",
-                format_args!("partial_frame_bytes={bytes} exit_status={status:?}"),
-            );
-        }
+        let status = session.child.try_wait().ok().flatten();
+        crate::diagnostics::detail(
+            server,
+            method,
+            "stdout_closed",
+            format_args!("partial_frame_bytes={bytes} exit_status={status:?}"),
+        );
         return Err("upstream_failure");
     }
     serde_json::from_slice(&line)
@@ -1606,17 +1715,35 @@ mod tests {
         let executable = directory.join("fixture");
         let tools_file = directory.join("tools");
         std::fs::write(&executable, r#"#!/usr/bin/python3
-import json, os, sys
+import json, os, sys, time
 for line in sys.stdin:
     request = json.loads(line)
     if "id" not in request:
         continue
     match request["method"]:
         case "initialize":
-            result = {"protocolVersion": "2025-06-18", "capabilities": {"tools": {}}}
+            result = {"protocolVersion": "2025-06-18", "capabilities": {"tools": {}, "resources": {"subscribe": True}}}
         case "tools/list":
             with open(sys.argv[1]) as source:
                 result = {"tools": [{"name": name, "description": "x" * 600_000 if name == "large_schema" else "fixture", "inputSchema": {"type": "object"}} for name in source.read().split()]}
+        case "resources/list":
+            result = {"resources": [{"uri": "fixture://text", "name": "Text"}], "nextCursor": "more"}
+        case "resources/templates/list":
+            result = {"resourceTemplates": [{"uriTemplate": "fixture://{id}", "name": "Fixture"}]}
+        case "resources/read":
+            assert request["params"]["uri"] == "fixture://text"
+            result = {"contents": [{"uri": "fixture://text", "text": "x" * 600_000}, {"uri": "fixture://blob", "blob": "AA=="}]}
+        case "resources/subscribe":
+            subscribed = request["params"]["uri"]
+            update = json.dumps({"jsonrpc": "2.0", "method": "notifications/resources/updated", "params": {"uri": subscribed}})
+            if subscribed not in ("fixture://split", "fixture://policy"):
+                print(update, flush=True)
+            result = {}
+        case "resources/unsubscribe":
+            assert request["params"]["uri"] == subscribed
+            if subscribed == "fixture://split":
+                print(update[16:], flush=True)
+            result = {}
         case "tools/call":
             arguments = request["params"]["arguments"]
             assert "_bruce_account" not in arguments
@@ -1636,6 +1763,11 @@ for line in sys.stdin:
             reply.pop("result")
             reply["error"] = {"code": -32603, "message": "fixture upstream error"}
     print(json.dumps(reply), flush=True)
+    if request["method"] == "resources/subscribe" and subscribed == "fixture://split":
+        print(update[:16], end="", flush=True)
+    if request["method"] == "resources/subscribe" and subscribed == "fixture://policy":
+        time.sleep(0.35)
+        print(update, flush=True)
 "#).unwrap();
         std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
         std::fs::write(&tools_file, "first").unwrap();
@@ -1844,11 +1976,108 @@ for line in sys.stdin:
             server.call(&db, ("D1", "1.0"), tool, &json!({"malformed":"json"})),
         ));
         assert!(invalid_json.get("error").is_some());
-        let exhausted = rt.block_on(crate::diagnostics::TURN.scope(
+        let after_notifications = rt.block_on(crate::diagnostics::TURN.scope(
             731,
             server.call(&db, ("D1", "1.0"), tool, &json!({"notifications":true})),
         ));
-        assert!(exhausted.get("error").is_some());
+        assert!(after_notifications.get("error").is_none());
+        let mut servers = rt.block_on(catalog_in(&db, directory.to_str().unwrap()));
+        servers[0].timeout_seconds = Some(1);
+        let call =
+            |tool, args| rt.block_on(resource_call(&db, ("D1", "1.0"), &servers, tool, &args));
+        let listed = call("list_mcp_resources", json!({"server":"fixture"}));
+        assert_eq!(
+            listed["untrusted_mcp_resource_result"]["nextCursor"],
+            "more"
+        );
+        let templates = call("list_mcp_resource_templates", json!({"server":"fixture"}));
+        assert_eq!(
+            templates["untrusted_mcp_resource_result"]["resourceTemplates"][0]["uriTemplate"],
+            "fixture://{id}"
+        );
+        let read = call(
+            "read_mcp_resource",
+            json!({"server":"fixture","uri":"fixture://text"}),
+        );
+        let contents = &read["untrusted_mcp_resource_result"]["contents"];
+        assert_eq!(contents[0]["text"].as_str().unwrap().len(), 600_000);
+        assert_eq!(contents[1]["blob"], "AA==");
+        let args = json!({"server":"fixture","uri":"fixture://text"});
+        assert!(
+            call("subscribe_mcp_resource", args.clone())
+                .get("error")
+                .is_none()
+        );
+        assert_eq!(
+            call("wait_mcp_resource_update", args.clone())["untrusted_mcp_resource_result"]["updated"],
+            true
+        );
+        assert!(
+            call("unsubscribe_mcp_resource", args.clone())
+                .get("error")
+                .is_none()
+        );
+        assert_eq!(
+            call("wait_mcp_resource_update", args)["error"],
+            "subscription_missing"
+        );
+        assert_eq!(
+            call("list_mcp_resources", json!({"server":"ungranted"}))["error"],
+            "MCP connector unavailable for this agent"
+        );
+        let split = json!({"server":"fixture","uri":"fixture://split"});
+        assert!(
+            call("subscribe_mcp_resource", split.clone())
+                .get("error")
+                .is_none()
+        );
+        assert_eq!(
+            call("wait_mcp_resource_update", split.clone())["untrusted_mcp_resource_result"]["updated"],
+            false
+        );
+        assert!(
+            call("unsubscribe_mcp_resource", split)
+                .get("error")
+                .is_none()
+        );
+        let invalid = rt.block_on(crate::diagnostics::TURN.scope(
+            732,
+            resource_call(
+                &db,
+                ("D1", "1.0"),
+                &servers,
+                "read_mcp_resource",
+                &json!({"server":"fixture","uri":{"private":"fixture-payload-do-not-log"}}),
+            ),
+        ));
+        assert_eq!(invalid["error"], "Invalid MCP resource URI or cursor");
+        let policy_args = json!({"server":"fixture","uri":"fixture://policy"});
+        assert!(
+            call("subscribe_mcp_resource", policy_args.clone())
+                .get("error")
+                .is_none()
+        );
+        let raced = rt.block_on(async {
+            let (outcome, ()) =
+                tokio::join!(
+                    resource_call(
+                        &db,
+                        ("D1", "1.0"),
+                        &servers,
+                        "wait_mcp_resource_update",
+                        &policy_args
+                    ),
+                    async {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        crate::model::write_setting(
+                        &db.lock().unwrap(), crate::tool_policy::KEY,
+                        r#"{"mcp:fixture:resources/subscribe":{"decision":"require_approval"}}"#,
+                    ).unwrap();
+                    },
+                );
+            outcome
+        });
+        assert_eq!(raced["error"], "subscription_access_changed");
         let metrics = rt.block_on(async {
             let response = crate::metrics::scrape(axum::extract::State(db.clone())).await;
             let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
@@ -1862,7 +2091,7 @@ for line in sys.stdin:
         );
         assert!(
             metrics
-                .contains(r#"bruce_gateway_mcp_tool_results_total{outcome="upstream_failure"} 3"#)
+                .contains(r#"bruce_gateway_mcp_tool_results_total{outcome="upstream_failure"} 4"#)
         );
         std::fs::remove_dir_all(directory).unwrap();
     }
