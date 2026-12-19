@@ -3,12 +3,13 @@ use reqwest::Client;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{CertificateError, ClientConfig, DigitallySignedStruct, Error, SignatureScheme};
+use sha2::{Digest, Sha256};
 use std::sync::Arc;
 
 #[derive(Debug)]
 struct EnrollmentVerifier {
     db: crate::Db,
-    origin: String,
+    fingerprint: Option<[u8; 32]>,
 }
 
 impl ServerCertVerifier for EnrollmentVerifier {
@@ -20,15 +21,23 @@ impl ServerCertVerifier for EnrollmentVerifier {
         _: &[u8],
         _: UnixTime,
     ) -> Result<ServerCertVerified, Error> {
-        let accepted = accept_certificate(&self.origin, certificate.as_ref());
+        let presented: [u8; 32] = Sha256::digest(certificate.as_ref()).into();
+        let accepted = self.fingerprint == Some(presented);
         crate::metrics::credential_request(&self.db, "http_certificate_enrollment", accepted);
-        let reason = if accepted {
+        if accepted {
+            return Ok(ServerCertVerified::assertion());
+        }
+        let reason = if self.fingerprint.is_none() {
             "certificate_trust_not_configured"
         } else {
             "server_certificate_rejected"
         };
-        super::log_failure("certificate_enrollment", reason);
-        // Approval storage and certificate trust are deliberately unimplemented.
+        crate::diagnostics::detail(
+            "authenticated_http",
+            "certificate_enrollment",
+            reason,
+            format_args!("presented_certificate_sha256={}", hex::encode(presented)),
+        );
         Err(Error::InvalidCertificate(
             CertificateError::ApplicationVerificationFailure,
         ))
@@ -36,24 +45,36 @@ impl ServerCertVerifier for EnrollmentVerifier {
 
     fn verify_tls12_signature(
         &self,
-        _: &[u8],
-        _: &CertificateDer<'_>,
-        _: &DigitallySignedStruct,
+        message: &[u8],
+        certificate: &CertificateDer<'_>,
+        signature: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, Error> {
-        Err(Error::InvalidCertificate(
-            CertificateError::ApplicationVerificationFailure,
-        ))
+        rustls::crypto::verify_tls12_signature(
+            message,
+            certificate,
+            signature,
+            &rustls::crypto::aws_lc_rs::default_provider().signature_verification_algorithms,
+        )
+        .inspect_err(|_| {
+            super::log_failure("certificate_enrollment", "handshake_signature_rejected");
+        })
     }
 
     fn verify_tls13_signature(
         &self,
-        _: &[u8],
-        _: &CertificateDer<'_>,
-        _: &DigitallySignedStruct,
+        message: &[u8],
+        certificate: &CertificateDer<'_>,
+        signature: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, Error> {
-        Err(Error::InvalidCertificate(
-            CertificateError::ApplicationVerificationFailure,
-        ))
+        rustls::crypto::verify_tls13_signature(
+            message,
+            certificate,
+            signature,
+            &rustls::crypto::aws_lc_rs::default_provider().signature_verification_algorithms,
+        )
+        .inspect_err(|_| {
+            super::log_failure("certificate_enrollment", "handshake_signature_rejected");
+        })
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
@@ -63,10 +84,10 @@ impl ServerCertVerifier for EnrollmentVerifier {
     }
 }
 
-pub(super) fn client(db: &crate::Db, origin: &str) -> Result<Client, Failure> {
+pub(super) fn client(db: &crate::Db, fingerprint: Option<&str>) -> Result<Client, Failure> {
     let verifier = EnrollmentVerifier {
         db: db.clone(),
-        origin: origin.to_owned(),
+        fingerprint: fingerprint.and_then(parse_fingerprint),
     };
     let mut tls = ClientConfig::builder_with_provider(Arc::new(
         rustls::crypto::aws_lc_rs::default_provider(),
@@ -84,8 +105,10 @@ pub(super) fn client(db: &crate::Db, origin: &str) -> Result<Client, Failure> {
         .map_err(|_| ("certificate_enrollment", "client_initialization_failed"))
 }
 
-fn accept_certificate(_origin: &str, _certificate_der: &[u8]) -> bool {
-    true
+pub(super) fn parse_fingerprint(value: &str) -> Option<[u8; 32]> {
+    let mut fingerprint = [0; 32];
+    hex::decode_to_slice(value, &mut fingerprint).ok()?;
+    Some(fingerprint)
 }
 
 #[cfg(test)]
@@ -93,7 +116,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn accepted_certificate_records_success_and_aborts_the_handshake_without_trust() {
+    fn certificate_decision_requires_an_exact_fingerprint() {
         let connection = rusqlite::Connection::open_in_memory().unwrap();
         connection
             .execute_batch(
@@ -103,23 +126,38 @@ mod tests {
             );",
             )
             .unwrap();
-        let verifier = EnrollmentVerifier {
+        let mut verifier = EnrollmentVerifier {
             db: Arc::new(std::sync::Mutex::new(connection)),
-            origin: "https://backup.example".into(),
+            fingerprint: None,
         };
-        let result = verifier.verify_server_cert(
-            &CertificateDer::from(&[1, 2, 3][..]),
-            &[],
-            &ServerName::try_from("backup.example").unwrap(),
-            &[],
-            UnixTime::now(),
-        );
-        assert!(matches!(
-            result,
-            Err(Error::InvalidCertificate(
-                CertificateError::ApplicationVerificationFailure
-            ))
-        ));
+        let verify = |verifier: &EnrollmentVerifier, certificate: &[u8]| {
+            verifier.verify_server_cert(
+                &CertificateDer::from(certificate),
+                &[],
+                &ServerName::try_from("backup.example").unwrap(),
+                &[],
+                UnixTime::now(),
+            )
+        };
+        assert!(verify(&verifier, &[1, 2, 3]).is_err());
+        verifier.fingerprint = Some(Sha256::digest([1, 2, 3]).into());
+        assert!(verify(&verifier, &[1, 2, 4]).is_err());
+        assert!(verify(&verifier, &[1, 2, 3]).is_ok());
+        use rustls::internal::msgs::codec::{Codec, Reader};
+        let signature =
+            DigitallySignedStruct::read(&mut Reader::init(&[0x08, 0x04, 0x00, 0x01, 0x00]))
+                .unwrap();
+        crate::diagnostics::TURN.sync_scope(42, || {
+            assert!(
+                verifier
+                    .verify_tls13_signature(
+                        b"handshake",
+                        &CertificateDer::from(&[1, 2, 3][..]),
+                        &signature
+                    )
+                    .is_err()
+            );
+        });
         let successes: i64 = verifier
             .db
             .lock()

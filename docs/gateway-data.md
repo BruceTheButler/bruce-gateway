@@ -152,8 +152,13 @@ supply the header name and session check under their old `authentication` field.
 
 `bruce_gateway_credential_requests_total` counts managed HTTP and HTTPS Git
 request outcomes across workers. The labels are `transport` and `outcome`.
-Opt-in HTTPS certificate decisions use the `http_certificate_enrollment` transport
-label.
+The `http_certificate_enrollment` transport records the leaf certificate
+fingerprint decision. A match records success. A missing fingerprint logs
+`certificate_trust_not_configured`, and a mismatch logs
+`server_certificate_rejected`. Both record failure and log the presented
+leaf certificate fingerprint as `presented_certificate_sha256`. The separate `http`
+transport records the overall HTTP request outcome, including handshake
+signature failures after a fingerprint match.
 
 Slack image reads report outcomes in `bruce_gateway_slack_image_reads_total`
 and latency in the `bruce_gateway_slack_image_read_duration_seconds` histogram.

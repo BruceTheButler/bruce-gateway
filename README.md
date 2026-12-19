@@ -421,11 +421,15 @@ metric.
 HTTP requests support explicitly configured HTTP and HTTPS origins. Use HTTP
 for endpoints on trusted private networks.
 
-Set `tls_certificate_enrollment: true` on an HTTPS HTTP connection to opt
-into certificate enrolment. The gateway checks the leaf certificate during the
-request's TLS handshake. This initial implementation rejects every certificate,
-so the handshake ends before an HTTP request or managed credential is sent.
-Omitting the setting preserves normal trusted-root and hostname validation.
+For an HTTPS connection with a self-signed certificate, set
+`tls_certificate_enrollment: true` and set `tls_certificate_sha256` to the
+independently verified SHA-256 fingerprint of the server's leaf certificate
+(64 hexadecimal digits, with no colons). The fingerprint identifies the
+exact certificate for this connection. TLS still verifies the server's
+handshake signature before sending the HTTP request or its credentials.
+An absent or mismatched fingerprint aborts the handshake. Update the
+fingerprint after independently verifying any replacement certificate.
+Omitting both settings preserves normal trusted-root and hostname validation.
 
 ### WebSocket sessions
 
