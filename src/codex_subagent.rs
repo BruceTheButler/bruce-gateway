@@ -316,9 +316,16 @@ async fn run(
                             answer = item["text"].as_str().unwrap_or_default().to_owned();
                         }
                     }
+                    Some("mcpToolCall") => {
+                        super::log_blocked_native_mcp(
+                            item,
+                            frame["method"].as_str().unwrap_or_default(),
+                        );
+                        return Err(("turn", "blocked_native_activity"));
+                    }
                     Some(
-                        "commandExecution" | "fileChange" | "mcpToolCall" | "functionCallOutput"
-                        | "webSearch" | "hookPrompt" | "imageView" | "imageGeneration",
+                        "commandExecution" | "fileChange" | "functionCallOutput" | "webSearch"
+                        | "hookPrompt" | "imageView" | "imageGeneration",
                     ) => {
                         return Err(("turn", "blocked_native_activity"));
                     }

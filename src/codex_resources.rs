@@ -28,6 +28,21 @@ impl Drop for Bridge {
 }
 
 impl Bridge {
+    // These notifications describe operations whose requests are independently
+    // authenticated and authorized by serve_request. The bridge exports no tools.
+    pub(super) fn recognizes_resource_call(&self, item: &Value) -> bool {
+        let Some(server) = item["server"].as_str() else {
+            return false;
+        };
+        match item["tool"].as_str() {
+            Some("read_mcp_resource") => self.servers.get(server).is_some(),
+            Some("list_mcp_resources" | "list_mcp_resource_templates") => {
+                server == "codex" || self.servers.get(server).is_some()
+            }
+            _ => false,
+        }
+    }
+
     pub(super) async fn start(
         db: &crate::Db,
         origin: (&str, &str),
@@ -253,6 +268,18 @@ mod tests {
             .scope(752, Bridge::start(&db, ("", ""), &connectors))
             .await
             .unwrap();
+        assert!(
+            bridge
+                .recognizes_resource_call(&json!({"server":"fixture","tool":"read_mcp_resource"}))
+        );
+        assert!(
+            bridge.recognizes_resource_call(&json!({"server":"codex","tool":"list_mcp_resources"}))
+        );
+        assert!(
+            !bridge
+                .recognizes_resource_call(&json!({"server":"unknown","tool":"read_mcp_resource"}))
+        );
+        assert!(!bridge.recognizes_resource_call(&json!({"server":"fixture","tool":"other_tool"})));
         let url = bridge.servers["fixture"]["url"].as_str().unwrap();
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
         let response = client

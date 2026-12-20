@@ -794,7 +794,17 @@ async fn run(
         if let Some(id) = frame.get("id") {
             if method.is_none() {
                 if id != &json!(start_id) || frame.get("error").is_some() || start_ack {
-                    crate::diagnostics::event("codex", "turn_start", "invalid_or_error_response");
+                    crate::diagnostics::detail(
+                        "codex",
+                        "turn_start",
+                        "invalid_or_error_response",
+                        format_args!(
+                            "id_matches={} already_acknowledged={start_ack} rpc_error={} rpc_code={:?}",
+                            id == &json!(start_id),
+                            frame.get("error").is_some(),
+                            frame["error"]["code"].as_i64()
+                        ),
+                    );
                     return Err("Codex turn/start failed".into());
                 }
                 bind_turn(&mut turn_id, &frame["result"]["turn"]["id"])?;
@@ -813,11 +823,20 @@ async fn run(
             let call_id = p["callId"]
                 .as_str()
                 .filter(|id| !id.is_empty() && id.len() <= 256)
-                .ok_or("invalid Codex tool call ID")?;
+                .ok_or_else(|| {
+                    crate::diagnostics::event("codex", "tool_call", "invalid_call_id");
+                    "invalid Codex tool call ID"
+                })?;
             let tool = p["tool"].as_str().unwrap_or_default();
-            if !seen.insert(call_id.to_owned()) || !gateway_tools::advertises(&tools, tool) {
+            let repeated = !seen.insert(call_id.to_owned());
+            if repeated || !gateway_tools::advertises(&tools, tool) {
+                let reason = if repeated {
+                    "duplicate_call_id"
+                } else {
+                    "unadvertised_tool"
+                };
+                crate::diagnostics::event("codex", "tool_call", reason);
                 server.reject(&frame).await?;
-                eprintln!("codex_turn outcome=rejected_tool calls={}", seen.len());
                 return Err("blocked unexpected or repeated Codex tool call".into());
             }
             let execute_tool = dispatcher.call(tool, &p["arguments"], &tools, &instructions, 0);
@@ -949,6 +968,13 @@ async fn run(
                             _ => {}
                         }
                     }
+                    Some("mcpToolCall") => {
+                        check_native_mcp_notification(
+                            server.resource_bridge.as_ref(),
+                            item,
+                            method.unwrap_or_default(),
+                        )?;
+                    }
                     Some("sleep") => {
                         if method == Some("item/started") {
                             crate::diagnostics::event("codex", "sleep", "started");
@@ -969,7 +995,6 @@ async fn run(
                         let kind = match item["type"].as_str() {
                             Some("commandExecution") => "command_execution",
                             Some("fileChange") => "file_change",
-                            Some("mcpToolCall") => "native_mcp",
                             Some("functionCallOutput") => "function_call_output",
                             Some("plan") => "plan",
                             Some("webSearch") => "web_search",
@@ -999,6 +1024,31 @@ async fn run(
     }
 }
 
+fn check_native_mcp_notification(
+    bridge: Option<&codex_resources::Bridge>,
+    item: &Value,
+    notification: &str,
+) -> Result<()> {
+    if bridge.is_some_and(|bridge| bridge.recognizes_resource_call(item)) {
+        return Ok(());
+    }
+    log_blocked_native_mcp(item, notification);
+    Err("blocked unexpected native MCP activity".into())
+}
+
+pub(super) fn log_blocked_native_mcp(item: &Value, notification: &str) {
+    crate::diagnostics::detail(
+        "codex",
+        "native_mcp",
+        "blocked_native_activity",
+        format_args!(
+            "notification={notification} server={:?} tool={:?}",
+            item["server"].as_str(),
+            item["tool"].as_str()
+        ),
+    );
+}
+
 fn bind_turn(expected: &mut Option<String>, id: &Value) -> Result<()> {
     let id = id.as_str().filter(|id| !id.is_empty()).ok_or_else(|| {
         crate::diagnostics::event("codex", "turn_binding", "missing_id");
@@ -1020,6 +1070,20 @@ fn bind_turn(expected: &mut Option<String>, id: &Value) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn blocked_native_mcp_notification_logs_safe_identifiers() {
+        let item = json!({
+            "type": "mcpToolCall", "server": "unknown\nserver", "tool": "unexpected\"tool",
+            "arguments": {"uri": "private-argument-fixture"},
+            "result": "private-result-fixture"
+        });
+        crate::diagnostics::TURN
+            .scope(752, async {
+                assert!(check_native_mcp_notification(None, &item, "item/started").is_err());
+            })
+            .await;
+    }
 
     #[test]
     fn browser_screenshot_is_image_content_and_stays_out_of_text_evidence() {
