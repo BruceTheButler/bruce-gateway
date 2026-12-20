@@ -43,6 +43,30 @@ fn evaluate(
                 }),
             )
             .map_err(|_| "tool_bridge_init_failed")?;
+        // Capture the intrinsics before the automation can modify them.
+        let read_error_field = ctx
+            .eval::<rquickjs::Function, _>("(function () {
+                const descriptor = Object.getOwnPropertyDescriptor;
+                const hasOwn = Object.hasOwn;
+                const apply = Reflect.apply;
+                // QuickJS stores native stacks in an internal Error slot.
+                const nativeStack = descriptor(Error.prototype, 'stack').get;
+                return (error, key) => {
+                    const field = descriptor(error, key);
+                    if (field && hasOwn(field, 'value') && typeof field.value === 'string')
+                        return field.value;
+                    if (key === 'stack') return apply(nativeStack, error, []);
+                };
+            })()")
+            .inspect_err(|error| {
+                crate::diagnostics::detail(
+                    "automation",
+                    "script_diagnostics_init",
+                    "diagnostics_init_failed",
+                    format_args!("engine_error={error:?}"),
+                );
+            })
+            .ok();
         let output: rquickjs::Value = ctx
             .eval(format!(
                 "(function (call) {{
@@ -54,7 +78,32 @@ fn evaluate(
                 return result;
             }})(__callTool)"
             ))
-            .map_err(|_| "script_evaluation_failed")?;
+            .map_err(|error| {
+                // QuickJS retains the thrown value only in the evaluating context.
+                // Keep these script-controlled details in the operator logs.
+                let thrown = error.is_exception().then(|| ctx.catch());
+                let property = |key: &str| {
+                    // QuickJS identifies native Error objects by class, excluding proxies.
+                    // Read data descriptors only, so overridden accessors never run.
+                    let error = thrown.as_ref().filter(|value| value.is_error())?;
+                    read_error_field.as_ref()?.call::<_, Option<String>>((error.clone(), key)).ok().flatten()
+                };
+                let name = property("name");
+                let message = property("message").or_else(|| {
+                    thrown.as_ref()?.as_string()?.to_string().ok()
+                });
+                let stack = property("stack");
+                let thrown_type = thrown.as_ref().map(|value| value.type_of());
+                crate::diagnostics::detail(
+                    "automation",
+                    "script_evaluate",
+                    "script_evaluation_failed",
+                    format_args!(
+                        "engine_error={error:?} thrown_type={thrown_type:?} name={name:?} message={message:?} stack={stack:?}"
+                    ),
+                );
+                "script_evaluation_failed"
+            })?;
         if output.is_null() || output.is_undefined() {
             return Ok(None);
         }
@@ -68,6 +117,25 @@ fn evaluate(
         }
         Ok(Some(output))
     })
+}
+
+#[cfg(test)]
+#[test]
+fn exception_inspection_cannot_call_tools_or_run_indefinitely() {
+    let (calls, mut requests) = mpsc::channel(1);
+    let result = evaluate(
+        "const error = new Error('fixture');
+         Object.defineProperty(error, 'name', { get() { tool('sentinel'); } });
+         Object.defineProperty(error, 'message', { get() { while (true) {} } });
+         throw error;",
+        calls,
+        Arc::new(AtomicBool::new(false)),
+    );
+    assert_eq!(result, Err("script_evaluation_failed"));
+    assert!(matches!(
+        requests.try_recv(),
+        Err(mpsc::error::TryRecvError::Disconnected)
+    ));
 }
 
 fn queue_turn(db: &crate::Db, script_turn: i64, arguments: &str) -> Value {
@@ -205,7 +273,10 @@ pub(crate) async fn run(
         };
         let (tx, mut rx) = mpsc::channel::<ToolCall>(1);
         let cancelled = cancel.0.clone();
-        let evaluation = tokio::task::spawn_blocking(move || evaluate(&source, tx, cancelled));
+        let turn = dispatcher.gateway_turn;
+        let evaluation = tokio::task::spawn_blocking(move || {
+            crate::diagnostics::TURN.sync_scope(turn, || evaluate(&source, tx, cancelled))
+        });
         while let Some((name, arguments, reply)) = rx.recv().await {
             if name == "enqueue_agent_turn" {
                 let result = queue_turn(db, dispatcher.gateway_turn, &arguments);
