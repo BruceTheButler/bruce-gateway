@@ -537,6 +537,8 @@ fn credential_request_metrics(db: &Connection, registry: &Registry) -> rusqlite:
         "create_workspace_token",
         "import_workspace_token",
         "generate_ssh_key",
+        "enroll_ssh_key",
+        "get_ssh_public_key",
     ] {
         for outcome in ["success", "failure"] {
             let count = db.query_row(

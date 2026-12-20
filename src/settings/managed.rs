@@ -174,7 +174,7 @@ pub(super) fn validate_access(access: &mut AccountAccess) -> ResultWeb<()> {
     Ok(())
 }
 
-fn generate_ssh_key(id: &str) -> std::io::Result<(String, String)> {
+fn generate_ssh_key(id: &str, turn: Option<i64>) -> std::io::Result<(String, String)> {
     use std::{
         fs, io,
         os::unix::fs::DirBuilderExt,
@@ -187,7 +187,7 @@ fn generate_ssh_key(id: &str) -> std::io::Result<(String, String)> {
                 "settings",
                 "generate_ssh_key",
                 stage,
-                format_args!("errno={:?}", error.raw_os_error()),
+                format_args!("gateway_turn={turn:?} errno={:?}", error.raw_os_error()),
             );
         })
     };
@@ -210,7 +210,7 @@ fn generate_ssh_key(id: &str) -> std::io::Result<(String, String)> {
                     "settings",
                     "generate_ssh_key",
                     "keygen_launch_failed",
-                    format_args!("errno={:?}", error.raw_os_error()),
+                    format_args!("gateway_turn={turn:?} errno={:?}", error.raw_os_error()),
                 );
             })?;
         if !status.success() {
@@ -218,7 +218,7 @@ fn generate_ssh_key(id: &str) -> std::io::Result<(String, String)> {
                 "settings",
                 "generate_ssh_key",
                 "keygen_nonzero_exit",
-                format_args!("exit_code={:?}", status.code()),
+                format_args!("gateway_turn={turn:?} exit_code={:?}", status.code()),
             );
             return Err(io::Error::other("ssh-keygen failed"));
         }
@@ -228,7 +228,7 @@ fn generate_ssh_key(id: &str) -> std::io::Result<(String, String)> {
                     "settings",
                     "generate_ssh_key",
                     stage,
-                    format_args!("errno={:?}", error.raw_os_error()),
+                    format_args!("gateway_turn={turn:?} errno={:?}", error.raw_os_error()),
                 );
             })
         };
@@ -243,8 +243,89 @@ fn generate_ssh_key(id: &str) -> std::io::Result<(String, String)> {
     Ok(pair)
 }
 
-fn generate_managed_ssh_key(db: &crate::Db, id: &str) -> std::io::Result<(String, String)> {
-    let generated = generate_ssh_key(id);
+fn read_ssh_public_key(id: &str, private_key: &str, turn: i64) -> std::io::Result<String> {
+    use std::{
+        fs,
+        io::{self, Write},
+        os::unix::fs::{DirBuilderExt, OpenOptionsExt},
+        process::{Command, Stdio},
+    };
+
+    fn report<T>(result: io::Result<T>, stage: &'static str, turn: i64) -> io::Result<T> {
+        result.inspect_err(|error| {
+            crate::diagnostics::detail(
+                "settings",
+                "get_ssh_public_key",
+                stage,
+                format_args!("gateway_turn={turn} errno={:?}", error.raw_os_error()),
+            );
+        })
+    }
+    let directory = std::env::temp_dir().join(format!("bruce-ssh-public-{id}"));
+    report(
+        fs::DirBuilder::new().mode(0o700).create(&directory),
+        "directory_create_failed",
+        turn,
+    )?;
+    let result = (|| {
+        let key = directory.join("identity");
+        let mut file = report(
+            fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&key),
+            "identity_open_failed",
+            turn,
+        )?;
+        report(
+            writeln!(file, "{}", private_key.trim_end()),
+            "identity_write_failed",
+            turn,
+        )?;
+        drop(file);
+        let output = report(
+            Command::new("ssh-keygen")
+                .args(["-y", "-P", "", "-f"])
+                .arg(key)
+                .stdin(Stdio::null())
+                .stderr(Stdio::null())
+                .output(),
+            "keygen_launch_failed",
+            turn,
+        )?;
+        if !output.status.success() {
+            crate::diagnostics::detail(
+                "settings",
+                "get_ssh_public_key",
+                "keygen_nonzero_exit",
+                format_args!("gateway_turn={turn} exit_code={:?}", output.status.code()),
+            );
+            return Err(io::Error::other("ssh public key extraction failed"));
+        }
+        report(
+            String::from_utf8(output.stdout)
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error)),
+            "invalid_public_key_output",
+            turn,
+        )
+    })();
+    let cleanup = report(
+        fs::remove_dir_all(directory),
+        "directory_cleanup_failed",
+        turn,
+    );
+    let public_key = result?;
+    cleanup?;
+    Ok(public_key)
+}
+
+fn generate_managed_ssh_key(
+    db: &crate::Db,
+    id: &str,
+    turn: Option<i64>,
+) -> std::io::Result<(String, String)> {
+    let generated = generate_ssh_key(id, turn);
     crate::metrics::credential_request(db, "generate_ssh_key", generated.is_ok());
     generated
 }
@@ -276,7 +357,7 @@ pub(super) async fn save(
             let mut public_key = None;
             if creating && kind == "ssh_key" && input.secret.is_none() && access.label.is_some() {
                 drop(db);
-                let generated = generate_managed_ssh_key(&web.app.db, &access.account);
+                let generated = generate_managed_ssh_key(&web.app.db, &access.account, None);
                 db = web.app.db.lock().expect("db lock");
                 if target(&db, &connector, context)? != (endpoint.clone(), kind) {
                     return Err(invalid);
@@ -404,7 +485,8 @@ mod lookup_tests {
         let connection = super::Connection::open_in_memory().unwrap();
         crate::init(&connection).unwrap();
         let db = std::sync::Arc::new(std::sync::Mutex::new(connection));
-        let error = super::generate_managed_ssh_key(&db, "missing-parent/identity").unwrap_err();
+        let error =
+            super::generate_managed_ssh_key(&db, "missing-parent/identity", Some(42)).unwrap_err();
         assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
         let response = crate::metrics::scrape(super::State(db)).await;
         let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
@@ -413,6 +495,12 @@ mod lookup_tests {
         assert!(std::str::from_utf8(&body).unwrap().contains(
             r#"bruce_gateway_credential_requests_total{outcome="failure",transport="generate_ssh_key"} 1"#
         ));
+    }
+
+    #[test]
+    fn ssh_public_key_readback_reports_missing_directory() {
+        let error = super::read_ssh_public_key("missing-parent/identity", "", 43).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
     }
 
     #[test]

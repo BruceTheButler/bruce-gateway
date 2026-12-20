@@ -16,8 +16,13 @@ network permissions of its Mac login account.
    create a managed account for the service and grant it to the agent. Leave the
    private key field blank to generate a dedicated Ed25519 key on the gateway,
    or import an existing unencrypted OpenSSH private key. The gateway passes
-   the private key only to its own SSH client.
-3. For a generated key, copy the line shown after saving into the Mac account's
+   the private key only to its own SSH client. A credential-admin agent can
+   also call `integration_credentials` with `action: generate_ssh_key` and the
+   service name as `connector`. This generates and grants a managed key to the
+   calling agent and returns its account ID and restricted public key line.
+   Use `get_ssh_public_key` with the connector and account ID to retrieve the
+   line again from a credential accessible to the agent.
+3. For a generated key, copy the line returned by the tool or shown after saving into the Mac account's
    `~/.ssh/authorized_keys`. For an imported key, add its public counterpart
    prefixed with `restrict`. Verify the Mac's host public key independently.
 4. Add a `remote_sandbox_targets` entry with the display `name`, SSH `host`,
