@@ -363,13 +363,13 @@ fn claim(conn: &mut Connection, app: Option<&App>) -> rusqlite::Result<Option<Ou
     {
         let mut failed = tx.prepare(
             "UPDATE outbox AS message SET state='failed'
-             WHERE message.agent_id=gateway_agent() AND message.state='pending' AND message.thread='' AND message.slack_upload_params IS NULL
-               AND message.id > (SELECT min(id) FROM outbox WHERE automation_run=message.automation_run AND progress_post IS NULL AND slack_upload_params IS NULL)
+             WHERE message.agent_id=gateway_agent() AND message.state='pending' AND message.independent_automation_delivery=0 AND message.thread='' AND message.slack_upload_params IS NULL
+               AND message.id > (SELECT min(id) FROM outbox WHERE automation_run=message.automation_run AND independent_automation_delivery=0 AND progress_post IS NULL AND slack_upload_params IS NULL)
                AND EXISTS (SELECT 1 FROM outbox root
-                           WHERE root.id=(SELECT min(id) FROM outbox WHERE automation_run=message.automation_run AND progress_post IS NULL AND slack_upload_params IS NULL)
+                           WHERE root.id=(SELECT min(id) FROM outbox WHERE automation_run=message.automation_run AND independent_automation_delivery=0 AND progress_post IS NULL AND slack_upload_params IS NULL)
                            AND root.state IN ('failed','unknown') AND root.receipt IS NULL)
              RETURNING id,automation_run,
-               (SELECT min(root.id) FROM outbox root WHERE root.automation_run=outbox.automation_run AND root.progress_post IS NULL AND slack_upload_params IS NULL)",
+               (SELECT min(root.id) FROM outbox root WHERE root.automation_run=outbox.automation_run AND root.independent_automation_delivery=0 AND root.progress_post IS NULL AND slack_upload_params IS NULL)",
         )?;
         let mut rows = failed.query([])?;
         while let Some(row) = rows.next()? {
@@ -387,7 +387,7 @@ fn claim(conn: &mut Connection, app: Option<&App>) -> rusqlite::Result<Option<Ou
             "SELECT message.id,message.channel,COALESCE(NULLIF(message.thread,''), CASE WHEN message.slack_upload_params IS NULL AND root.id != message.id THEN root.receipt END,''),message.text,
                     COALESCE(message.update_ts, original.receipt),message.blocks,message.text_format,message.automation_run,message.slack_post_params,message.slack_upload_params
              FROM outbox AS message LEFT JOIN outbox AS original ON original.id=message.progress_post
-             LEFT JOIN outbox AS root ON root.id=(SELECT min(id) FROM outbox WHERE automation_run=message.automation_run AND progress_post IS NULL AND slack_upload_params IS NULL)
+             LEFT JOIN outbox AS root ON message.independent_automation_delivery=0 AND root.id=(SELECT min(id) FROM outbox WHERE automation_run=message.automation_run AND independent_automation_delivery=0 AND progress_post IS NULL AND slack_upload_params IS NULL)
              WHERE message.agent_id=gateway_agent() AND message.state='pending'
                  AND (message.progress_post IS NULL OR original.receipt IS NOT NULL)
                  AND (message.slack_upload_params IS NOT NULL OR message.thread<>'' OR root.id IS NULL OR root.id=message.id OR root.receipt IS NOT NULL)

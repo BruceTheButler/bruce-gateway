@@ -71,6 +71,15 @@ pub(super) const ALL: &[super::Migration] = &[
              CREATE UNIQUE INDEX automation_triggered_by ON automation_runs(triggered_by);",
         )
     },
+    |db| {
+        db.execute_batch(
+            "ALTER TABLE automation_metrics ADD COLUMN failure_notices INTEGER NOT NULL DEFAULT 0;
+             ALTER TABLE automation_runs ADD COLUMN job_name TEXT;
+             ALTER TABLE automation_runs ADD COLUMN failure_channel TEXT;
+             ALTER TABLE automation_runs ADD COLUMN failure_thread TEXT;
+             ALTER TABLE outbox ADD COLUMN independent_automation_delivery INTEGER NOT NULL DEFAULT 0;",
+        )
+    },
 ];
 
 fn version_021(db: &Connection) -> rusqlite::Result<()> {

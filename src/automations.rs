@@ -76,6 +76,14 @@ struct Definition {
     schedule: Schedule,
     #[serde(default)]
     delivery: Delivery,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    failure_delivery: Option<Delivery>,
+}
+
+fn delivery_update<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Option<Delivery>>, D::Error> {
+    Option::deserialize(deserializer).map(Some)
 }
 
 impl Definition {
@@ -92,14 +100,21 @@ impl Definition {
                 );
             }
         }
-        if let Some(channel) = self.delivery.channel()
-            && (!matches!(channel.as_bytes().first(), Some(b'C' | b'G' | b'D'))
+        for channel in [
+            self.delivery.channel(),
+            self.failure_delivery.as_ref().and_then(Delivery::channel),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if !matches!(channel.as_bytes().first(), Some(b'C' | b'G' | b'D'))
                 || !(2..=32).contains(&channel.len())
                 || !channel
                     .bytes()
-                    .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit()))
-        {
-            return Err("Use a Slack channel or DM conversation ID.");
+                    .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit())
+            {
+                return Err("Use a Slack channel or DM conversation ID.");
+            }
         }
         Ok(())
     }
@@ -123,6 +138,8 @@ enum Action {
         script: Option<String>,
         schedule: Option<Schedule>,
         delivery: Option<Delivery>,
+        #[serde(default, deserialize_with = "delivery_update")]
+        failure_delivery: Option<Option<Delivery>>,
         #[serde(default)]
         use_current_thread: bool,
     },
@@ -149,14 +166,18 @@ pub fn tool() -> Value {
         {"type":"object","required":["kind"],"additionalProperties":false,"properties":{"kind":{"const":"thread"}}},
         {"type":"object","required":["kind","channel"],"additionalProperties":false,"properties":{"kind":{"const":"new_message"},"channel":{"type":"string","description":"Slack channel or DM conversation ID"}}}
     ]});
+    let failure_delivery = json!({
+        "description": "Destination for safe failure notices. Omit on update to keep it, or use null to inherit normal delivery.",
+        "anyOf": [delivery, {"type":"null"}]
+    });
     json!({"type":"function","name":"automation",
         "description":"Manage this agent's scheduled prompt or JavaScript jobs from any admitted conversation. The agent owns the jobs. Interpret natural-language requests and answer in the conversation where they were made. Use the delivery destination the user chooses for scheduled output and approval cards. Use Slack to resolve a requested DM to its conversation ID. Delivery defaults to the saved thread.",
         "inputSchema":{"type":"object","required":["action"],"additionalProperties":false,
         "properties":{"action":{"enum":["list","get","create","update","pause","resume","stop","remove"]},
         "id":{"type":"integer"},"outbox_id":{"type":"integer","description":"For get, look up a specific delivery from this job"},"name":{"type":"string"},"prompt":{"type":"string"},"script":{"type":"string","description":"JavaScript function body. Use tool(name, args) to call gateway tools. Call tool(\"enqueue_agent_turn\", {prompt, context}) to queue one follow-up for the owning agent using the saved destination. Context is optional JSON data. Prompt and context together must fit in 4,000 bytes. Return a string for delivery or return nothing for silence."},
-        "schedule":schedule,"delivery":delivery,"use_current_thread":{"type":"boolean"},
+        "schedule":schedule,"delivery":delivery,"failure_delivery":failure_delivery,"use_current_thread":{"type":"boolean"},
         "definition":{"type":"object","additionalProperties":false,"required":["name","schedule"],"oneOf":[{"required":["prompt"]},{"required":["script"]}],
-        "properties":{"name":{"type":"string"},"prompt":{"type":"string"},"script":{"type":"string","description":"JavaScript function body. Use tool(name, args) to call gateway tools. Call tool(\"enqueue_agent_turn\", {prompt, context}) to queue one follow-up for the owning agent using the saved destination. Context is optional JSON data. Prompt and context together must fit in 4,000 bytes. Return a string for delivery or return nothing for silence."},"schedule":schedule,"delivery":delivery}}}}})
+        "properties":{"name":{"type":"string"},"prompt":{"type":"string"},"script":{"type":"string","description":"JavaScript function body. Use tool(name, args) to call gateway tools. Call tool(\"enqueue_agent_turn\", {prompt, context}) to queue one follow-up for the owning agent using the saved destination. Context is optional JSON data. Prompt and context together must fit in 4,000 bytes. Return a string for delivery or return nothing for silence."},"schedule":schedule,"delivery":delivery,"failure_delivery":failure_delivery}}}}})
 }
 
 struct Job {
@@ -297,7 +318,8 @@ fn apply(
             if matches!(
                 origin.0,
                 crate::voice::ORIGIN | crate::agent_contact::ORIGIN
-            ) && definition.delivery.channel().is_none()
+            ) && (definition.delivery.channel().is_none()
+                || matches!(definition.failure_delivery, Some(Delivery::Thread)))
             {
                 crate::diagnostics::event("automation", "create", "voice_delivery_unavailable");
                 return Ok(json!({"error":"Choose a Slack destination for scheduled delivery."}));
@@ -323,6 +345,7 @@ fn apply(
             script,
             schedule,
             delivery,
+            failure_delivery,
             use_current_thread,
         } => {
             let Some(mut job) = job(&tx, id)? else {
@@ -353,6 +376,9 @@ fn apply(
             if let Some(delivery) = delivery {
                 definition.delivery = delivery;
             }
+            if let Some(failure_delivery) = failure_delivery {
+                definition.failure_delivery = failure_delivery;
+            }
             if let Some(schedule) = schedule {
                 match schedule.next(now) {
                     Ok(due) => {
@@ -373,7 +399,8 @@ fn apply(
             if matches!(
                 job.channel.as_str(),
                 crate::voice::ORIGIN | crate::agent_contact::ORIGIN
-            ) && definition.delivery.channel().is_none()
+            ) && (definition.delivery.channel().is_none()
+                || matches!(definition.failure_delivery, Some(Delivery::Thread)))
             {
                 crate::diagnostics::event("automation", "update", "voice_delivery_unavailable");
                 return Ok(json!({"error":"Choose a Slack destination for scheduled delivery."}));
@@ -509,13 +536,24 @@ fn enqueue_job(c: &mut Connection, id: i64, cutoff: i64) -> rusqlite::Result<()>
         return Err(rusqlite::Error::InvalidQuery);
     }
     let turn = tx.last_insert_rowid();
+    let failure_channel = definition
+        .failure_delivery
+        .as_ref()
+        .map(|delivery| delivery.channel().unwrap_or(&job.channel));
+    let failure_thread = definition.failure_delivery.as_ref().map(|delivery| {
+        if delivery.channel().is_some() {
+            ""
+        } else {
+            &job.thread
+        }
+    });
     tx.execute(
-        "INSERT INTO automation_runs(id,job_id,destination,script) VALUES (?1,?2,?3,?4)",
+        "INSERT INTO automation_runs(id,job_id,destination,script,job_name,failure_channel,failure_thread) VALUES (?1,?2,?3,?4,?5,?6,?7)",
         params![
             turn,
             job.id,
             definition.delivery.channel(),
-            definition.script
+            definition.script, definition.name, failure_channel, failure_thread
         ],
     )?;
     tx.execute("UPDATE updates SET automation_run=?1 WHERE id=?1", [turn])?;
@@ -597,6 +635,68 @@ pub async fn run(db: crate::Db) {
     }
 }
 
+pub fn queue_failure(
+    db: &Connection,
+    turn: i64,
+    reason: &'static str,
+    explanation: &str,
+) -> rusqlite::Result<()> {
+    let database_error = |stage| {
+        move |error: rusqlite::Error| {
+            crate::diagnostics::detail(
+                "automation",
+                "report_failure",
+                "database_error",
+                format_args!(
+                    "stage={stage} turn={turn} sqlite_code={:?}",
+                    error.sqlite_error().map(|code| code.extended_code)
+                ),
+            );
+            error
+        }
+    };
+    let (job, name): (i64, Option<String>) = db
+        .query_row(
+            "SELECT r.job_id, COALESCE(r.job_name,
+            (SELECT CASE WHEN json_valid(j.definition) THEN json_extract(j.definition,'$.name') END
+             FROM automation_jobs j WHERE j.id=r.job_id AND j.agent_id=u.agent_id))
+         FROM updates u JOIN automation_runs r ON r.id=u.automation_run
+         WHERE u.agent_id=gateway_agent() AND u.id=?1",
+            [turn],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .map_err(database_error("read_run"))?;
+    crate::diagnostics::detail(
+        "automation",
+        "report_failure",
+        reason,
+        format_args!("job={job} turn={turn}"),
+    );
+    let name = name.unwrap_or_else(|| format!("Job {job}"));
+    let message = format!("Automation “{name}” failed (run {turn}). {explanation}");
+    db.execute(
+        "INSERT INTO outbox(agent_id,channel,thread,text,automation_run,independent_automation_delivery)
+         SELECT gateway_agent(),COALESCE(r.failure_channel,r.destination,u.channel),
+                COALESCE(r.failure_thread,CASE WHEN r.destination IS NULL THEN u.thread ELSE
+                    COALESCE((SELECT root.receipt FROM outbox root
+                     WHERE root.automation_run=r.id AND root.agent_id=u.agent_id
+                     AND root.channel=r.destination AND root.independent_automation_delivery=0
+                     AND root.progress_post IS NULL AND root.slack_upload_params IS NULL
+                     ORDER BY root.id LIMIT 1),'') END),
+                ?2,r.id,1
+         FROM updates u JOIN automation_runs r ON r.id=u.automation_run
+         WHERE u.agent_id=gateway_agent() AND u.id=?1",
+        params![turn, message],
+    ).map_err(database_error("queue_notice"))?;
+    db.execute(
+        "INSERT INTO automation_metrics(agent_id,failure_notices) VALUES (gateway_agent(),1)
+         ON CONFLICT(agent_id) DO UPDATE SET failure_notices=failure_notices+1",
+        [],
+    )
+    .map_err(database_error("count_notice"))?;
+    Ok(())
+}
+
 /// Queue standard turn output, inheriting the durable delivery context when
 /// this belongs to an automation. New-message threads resolve in the outbox.
 pub fn queue_message(
@@ -633,12 +733,83 @@ mod tests {
                     script: None,
                     schedule,
                     delivery,
+                    failure_delivery: None,
                 },
             },
             0,
         )
         .unwrap();
         result["id"].as_i64().unwrap()
+    }
+
+    #[tokio::test]
+    async fn failure_notice_uses_the_failure_destination_and_names_the_job() {
+        let mut db = Connection::open_in_memory().unwrap();
+        crate::init(&db).unwrap();
+        let result = apply(
+            &mut db,
+            ("D1", "1.0"),
+            serde_json::from_value(json!({
+                "action": "create",
+                "definition": {
+                    "name": "Dinner planning",
+                    "prompt": "Plan dinner",
+                    "schedule": {"kind": "once", "at": "1970-01-01T00:00:10Z"},
+                    "delivery": {"kind": "new_message", "channel": "CRESULT"},
+                    "failure_delivery": {"kind": "new_message", "channel": "CALERT"}
+                }
+            }))
+            .unwrap(),
+            0,
+        )
+        .unwrap();
+        enqueue_job(&mut db, result["id"].as_i64().unwrap(), 10).unwrap();
+        queue_failure(&db, 1, "test_failure", "The calendar was unavailable.").unwrap();
+        let (_, channel, thread, message, ..) = crate::claim(&mut db, None).unwrap().unwrap();
+        assert_eq!(channel, "CALERT");
+        assert!(thread.is_empty());
+        assert!(message.contains("Dinner planning"));
+        assert!(message.contains("The calendar was unavailable."));
+        assert!(queue_failure(&db, 9999, "test_failure", "Unused").is_err());
+        let response = crate::metrics::scrape(axum::extract::State(std::sync::Arc::new(
+            std::sync::Mutex::new(db),
+        )))
+        .await;
+        let metrics = axum::body::to_bytes(response.into_body(), 1_000_000)
+            .await
+            .unwrap();
+        assert!(
+            String::from_utf8_lossy(&metrics)
+                .contains("bruce_gateway_automation_failure_notices_total 1")
+        );
+    }
+
+    #[test]
+    fn inherited_failure_uses_existing_thread_or_falls_back_to_channel() {
+        for receipt in [Some("12.34"), None] {
+            let mut db = Connection::open_in_memory().unwrap();
+            crate::init(&db).unwrap();
+            let job = create(
+                &mut db,
+                Schedule::Once {
+                    at: "1970-01-01T00:00:10Z".parse().unwrap(),
+                },
+                Delivery::NewMessage {
+                    channel: "CRESULT".into(),
+                },
+            );
+            enqueue_job(&mut db, job, 10).unwrap();
+            db.execute(
+                "INSERT INTO outbox(agent_id,channel,thread,text,automation_run,state,receipt)
+                 VALUES (gateway_agent(),'CRESULT','','Progress',1,?1,?2)",
+                params![if receipt.is_some() { "sent" } else { "unknown" }, receipt],
+            )
+            .unwrap();
+            queue_failure(&db, 1, "test_failure", "Calendar unavailable.").unwrap();
+            let (_, channel, thread, ..) = crate::claim(&mut db, None).unwrap().unwrap();
+            assert_eq!(channel, "CRESULT");
+            assert_eq!(thread, receipt.unwrap_or(""));
+        }
     }
 
     #[test]
@@ -752,6 +923,7 @@ mod tests {
                     script: None,
                     schedule: None,
                     delivery: None,
+                    failure_delivery: None,
                     use_current_thread: move_thread,
                 },
                 0,

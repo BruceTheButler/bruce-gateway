@@ -441,15 +441,16 @@ fn automation_metrics(db: &Connection, registry: &Registry) -> rusqlite::Result<
         &["outcome"],
     )
     .unwrap();
-    let (enqueued, failed, removed) = db.query_row(
+    let (enqueued, failed, removed, failure_notices) = db.query_row(
         "SELECT COALESCE(sum(enqueued),0),COALESCE(sum(failures),0),
-                COALESCE(sum(completed_removed),0) FROM automation_metrics",
+                COALESCE(sum(completed_removed),0),COALESCE(sum(failure_notices),0) FROM automation_metrics",
         [],
         |row| {
             Ok((
                 row.get::<_, i64>(0)?,
                 row.get::<_, i64>(1)?,
                 row.get::<_, i64>(2)?,
+                row.get::<_, i64>(3)?,
             ))
         },
     )?;
@@ -467,6 +468,13 @@ fn automation_metrics(db: &Connection, registry: &Registry) -> rusqlite::Result<
     .unwrap();
     completed.inc_by(removed as u64);
     registry.register(Box::new(completed)).unwrap();
+    let notices = prometheus::IntCounter::new(
+        "bruce_gateway_automation_failure_notices_total",
+        "Automation failure notices queued across agents.",
+    )
+    .unwrap();
+    notices.inc_by(failure_notices as u64);
+    registry.register(Box::new(notices)).unwrap();
     let scripts = prometheus::IntCounterVec::new(
         Opts::new(
             "bruce_gateway_automation_script_runs_total",

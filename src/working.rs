@@ -12,7 +12,7 @@ const SCHEDULED_THREADS: &str = "scheduled_threads AS (
     WHERE u.agent_id=gateway_agent() AND r.destination IS NULL
     UNION ALL
     SELECT r.id,o.channel,o.receipt FROM automation_runs r JOIN outbox o ON o.id=(
-        SELECT min(id) FROM outbox WHERE automation_run=r.id AND progress_post IS NULL AND slack_upload_params IS NULL
+        SELECT min(id) FROM outbox WHERE automation_run=r.id AND independent_automation_delivery=0 AND progress_post IS NULL AND slack_upload_params IS NULL
     ) WHERE r.destination IS NOT NULL AND o.agent_id=gateway_agent() AND o.receipt IS NOT NULL
 )";
 

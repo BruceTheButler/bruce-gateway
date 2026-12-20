@@ -42,6 +42,13 @@ length limit. The completed reply is posted separately.
 
 ## Scheduled automations
 
+Gateway-detected run failures name the automation, include its run ID, and
+describe the observed failure or the stage that could not complete. Set
+`failure_delivery` to a saved thread or a Slack channel or DM to route these
+notices separately. By default they follow normal delivery. On update, omit
+the field to keep the current setting or set it to null to restore the default.
+The gateway queues the notice through its regular Slack outbox.
+
 Ask Bruce to create, list, edit, pause, resume or remove a scheduled job.
 Jobs accept a one-off time or a recurring five-field cron schedule with an IANA
 timezone. You can manage the agent’s jobs from any conversation admitted to it.
@@ -112,6 +119,7 @@ the proxy if the listener is published.
   scheduler failure totals across agent workers.
 - `bruce_gateway_automation_agent_turn_requests_total` counts script requests
   to queue a follow-up by outcome (`queued`, `duplicate`, or `failed`).
+- `bruce_gateway_automation_failure_notices_total` counts queued failure notices across agents.
 - `bruce_gateway_automation_script_runs_total` counts finished script runs by
   outcome (`completed`, `failed`, or `cancelled`).
 - Standard Linux `process_*` metrics describe the primary gateway process.

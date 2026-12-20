@@ -169,7 +169,8 @@ fn queue_turn_inner(
     }
     let id = tx.last_insert_rowid();
     tx.execute(
-        "INSERT INTO automation_runs(id,job_id,destination,triggered_by) VALUES (?1,?2,?3,?4)",
+        "INSERT INTO automation_runs(id,job_id,destination,triggered_by,job_name,failure_channel,failure_thread)
+         SELECT ?1,?2,?3,?4,job_name,failure_channel,failure_thread FROM automation_runs WHERE id=?4",
         params![id, job, destination, script_turn],
     )
     .map_err(database_error("insert_run"))?;

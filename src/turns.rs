@@ -2,7 +2,36 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::json;
 
 pub fn recover(c: &Connection) -> rusqlite::Result<()> {
-    c.execute_batch("BEGIN IMMEDIATE;
+    let tx = rusqlite::Transaction::new_unchecked(c, rusqlite::TransactionBehavior::Immediate)?;
+    let interrupted = (|| {
+        let mut query = tx.prepare(
+            "SELECT u.id FROM updates u JOIN automation_runs r ON r.id=u.automation_run
+             WHERE u.agent_id=gateway_agent() AND u.state='running' AND r.script IS NOT NULL",
+        )?;
+        query
+            .query_map([], |row| row.get::<_, i64>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()
+    })()
+    .inspect_err(|error| {
+        crate::diagnostics::detail(
+            "automation",
+            "recover",
+            "interrupted_run_scan_failed",
+            format_args!(
+                "sqlite_code={:?}",
+                error.sqlite_error().map(|code| code.extended_code)
+            ),
+        );
+    })?;
+    for id in interrupted {
+        crate::automations::queue_failure(
+            &tx,
+            id,
+            "restart_interrupted",
+            "The gateway restarted during the script. Check whether its actions took effect before rerunning it.",
+        )?;
+    }
+    tx.execute_batch("
 UPDATE updates SET state='interrupted' WHERE agent_id=gateway_agent() AND channel='agent-contact' AND state='running';
 UPDATE updates SET state='failed' WHERE channel='agent-contact' AND state IN ('preparing','publishing') AND id IN (SELECT id FROM agent_requests WHERE source_agent=gateway_agent());
 UPDATE updates SET state='interrupted' WHERE agent_id=gateway_agent() AND state='running'
@@ -16,7 +45,8 @@ UPDATE updates SET state='cancelled' WHERE agent_id=gateway_agent() AND state='c
 UPDATE updates SET state='voice_failed' WHERE agent_id=gateway_agent() AND state='voice_running';
 UPDATE updates SET state='interrupted' WHERE agent_id=gateway_agent() AND state IN ('building','approved','deploying','staged');
 UPDATE updates SET state='steer_interrupted' WHERE agent_id=gateway_agent() AND state='steering';
-COMMIT;")
+")?;
+    tx.commit()
 }
 
 pub fn enqueue(
@@ -177,6 +207,64 @@ fn record_script_outcome(c: &Connection, outcome: &str) -> rusqlite::Result<()> 
         [outcome],
     )?;
     Ok(())
+}
+
+fn automation_failure(
+    error: &(dyn std::error::Error + Send + Sync + 'static),
+    script: bool,
+) -> (&'static str, &'static str) {
+    if error.is::<rusqlite::Error>() {
+        return (
+            "database_error",
+            "The gateway could not read run data. Check the gateway database logs before retrying.",
+        );
+    }
+    if script {
+        return match error.to_string().as_str() {
+            "invalid_script_output" => (
+                "invalid_script_output",
+                "Change the script to return a string or no value.",
+            ),
+            "script_output_too_large" => (
+                "script_output_too_large",
+                "Reduce the script’s return value to 4,000 bytes or fewer.",
+            ),
+            "script_evaluation_failed" => (
+                "script_evaluation_failed",
+                "JavaScript evaluation failed. Check the script for syntax errors or uncaught exceptions and verify any previous tool actions before retrying.",
+            ),
+            "tool_catalog_failed" => (
+                "tool_catalog_failed",
+                "The gateway could not load the script’s tools. Check gateway and connector logs before retrying.",
+            ),
+            _ => (
+                "script_runtime_failed",
+                "The JavaScript runtime could not complete the run. Check the gateway logs before retrying.",
+            ),
+        };
+    }
+    match error.to_string().as_str() {
+        "Codex turn did not complete" => (
+            "codex_turn_incomplete",
+            "Codex did not confirm successful completion. Check the run and any actions it took before retrying.",
+        ),
+        "Codex turn/start failed" => (
+            "codex_start_rejected",
+            "Codex rejected the turn start. Check Codex logs and the configured model before retrying.",
+        ),
+        "configured model is not in the authenticated Codex catalog" => (
+            "codex_model_unavailable",
+            "The configured model is unavailable to the Codex account. Select an available model before retrying.",
+        ),
+        "Codex app server disconnected" => (
+            "codex_disconnected",
+            "The Codex app server disconnected. Check its service logs and verify any actions before retrying.",
+        ),
+        _ => (
+            "codex_run_failed",
+            "The gateway could not complete the Codex run. Check the gateway and Codex logs for this run before retrying.",
+        ),
+    }
 }
 
 pub async fn run(
@@ -383,6 +471,12 @@ async fn worker(
                     params![id, body],
                 )?;
             }
+            if scheduled && let Err(error) = &reply {
+                let (reason, explanation) = automation_failure(error.as_ref(), is_script);
+                crate::automations::queue_failure(&tx, id, reason, explanation)?;
+                tx.commit()?;
+                continue;
+            }
             if channel == crate::agent_contact::ORIGIN {
                 tx.commit()?;
                 crate::agent_contact::schedule_cleanup(&c, id);
@@ -406,6 +500,42 @@ async fn worker(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn scheduled_worker_reports_a_script_failure() {
+        let db = Connection::open_in_memory().unwrap();
+        crate::init(&db).unwrap();
+        db.execute_batch(
+            "INSERT INTO updates(id,agent_id,channel,thread,request,state)
+             VALUES (1,gateway_agent(),'D1','1.0','script fixture','queued');
+             INSERT INTO automation_runs(id,job_id,script,job_name,destination,failure_channel,failure_thread)
+             VALUES (1,1,'throw new Error(''private-script-fixture'')','Dinner planning','CRESULT','CALERT','');
+             UPDATE updates SET automation_run=1 WHERE id=1;",
+        ).unwrap();
+        let db = std::sync::Arc::new(std::sync::Mutex::new(db));
+        let identity = crate::behavior::SlackIdentity::default();
+        let api = crate::slack_api::SlackApi::new("http://unused.invalid".into(), "fixture".into())
+            .unwrap();
+        let result = tokio::select! {
+            result = worker(db.clone(), &identity, &api) => panic!("Worker exited: {result:?}"),
+            result = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                loop {
+                    let found = db.lock().unwrap().query_row(
+                        "SELECT u.state,o.channel,o.text FROM updates u JOIN outbox o ON o.automation_run=u.id",
+                        [],
+                        |row| Ok((row.get::<_, String>(0)?,row.get::<_, String>(1)?,row.get::<_, String>(2)?)),
+                    ).optional().unwrap();
+                    if let Some(found) = found { break found; }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            }) => result.unwrap(),
+        };
+        assert_eq!(result.0, "failed");
+        assert_eq!(result.1, "CALERT");
+        assert!(result.2.contains("Dinner planning"));
+        assert!(result.2.contains("JavaScript evaluation failed"));
+        assert!(!result.2.contains("private-script-fixture"));
+    }
 
     #[test]
     fn accepted_contact_is_claimed_after_grant_revocation() {
