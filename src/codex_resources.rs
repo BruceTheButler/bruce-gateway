@@ -208,14 +208,13 @@ async fn serve_request(
         }
         Ok(policy) => policy,
     };
-    if policy == ToolPolicy::RequireApproval {
-        if let Err((reason, _)) =
+    if policy == ToolPolicy::RequireApproval
+        && let Err((reason, _)) =
             crate::approvals::approve_native_call(&state.db, origin, tool, &args).await
-        {
-            crate::diagnostics::event("codex_resources", tool, reason);
-            crate::metrics::record_mcp_tool_result(&state.db, "upstream_failure");
-            return error(-32000, "Resource access was not approved");
-        }
+    {
+        crate::diagnostics::event("codex_resources", tool, reason);
+        crate::metrics::record_mcp_tool_result(&state.db, "upstream_failure");
+        return error(-32000, "Resource access was not approved");
     }
     let mut result = crate::mcp::resource_call_with_policy(
         &state.db,
