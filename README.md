@@ -73,6 +73,15 @@ DM. Editing the saved conversation or destination applies to future runs.
 Pausing or removing a job stops future dispatch. A queued or running job
 keeps the schedule and delivery context captured at dispatch.
 
+Scheduled JavaScript can call
+`tool("enqueue_agent_turn", {prompt: "Review these results", context: results})`
+to queue a model turn for the owning agent with the automation's saved delivery
+destination. The optional JSON context is passed as reference data. The
+combined request must fit the normal 4,000-byte turn limit. The call returns
+a turn ID immediately. Repeated calls in the same occurrence return the
+original ID and leave the original prompt in place. The script can still
+return text for delivery or return nothing for silence.
+
 ## Prometheus metrics
 
 Scrape `GET /metrics` on the primary gateway's `BRUCE_BIND` listener, which
@@ -101,6 +110,8 @@ the proxy if the listener is published.
   automatically removed after their final run and delivery attempts settle.
 - `bruce_gateway_automation_dispatch_total` reports scheduled enqueue and
   scheduler failure totals across agent workers.
+- `bruce_gateway_automation_agent_turn_requests_total` counts script requests
+  to queue a follow-up by outcome (`queued`, `duplicate`, or `failed`).
 - `bruce_gateway_automation_script_runs_total` counts finished script runs by
   outcome (`completed`, `failed`, or `cancelled`).
 - Standard Linux `process_*` metrics describe the primary gateway process.

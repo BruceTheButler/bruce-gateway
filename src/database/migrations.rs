@@ -65,6 +65,12 @@ pub(super) const ALL: &[super::Migration] = &[
          count INTEGER NOT NULL, seconds REAL NOT NULL, PRIMARY KEY(outcome,bucket));"
     )
     },
+    |db| {
+        db.execute_batch(
+            "ALTER TABLE automation_runs ADD COLUMN triggered_by INTEGER;
+             CREATE UNIQUE INDEX automation_triggered_by ON automation_runs(triggered_by);",
+        )
+    },
 ];
 
 fn version_021(db: &Connection) -> rusqlite::Result<()> {

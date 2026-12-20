@@ -484,6 +484,23 @@ fn automation_metrics(db: &Connection, registry: &Registry) -> rusqlite::Result<
         scripts.with_label_values(&[outcome]).inc_by(count as u64);
     }
     registry.register(Box::new(scripts)).unwrap();
+    let followups = prometheus::IntCounterVec::new(
+        Opts::new(
+            "bruce_gateway_automation_agent_turn_requests_total",
+            "Scheduled JavaScript requests to queue an agent turn across agents.",
+        ),
+        &["outcome"],
+    )
+    .unwrap();
+    for outcome in ["queued", "duplicate", "failed"] {
+        let count: i64 = db.query_row(
+            "SELECT COALESCE(sum(count),0) FROM automation_script_metrics WHERE outcome=?1",
+            [format!("enqueue_{outcome}")],
+            |row| row.get(0),
+        )?;
+        followups.with_label_values(&[outcome]).inc_by(count as u64);
+    }
+    registry.register(Box::new(followups)).unwrap();
     Ok(())
 }
 

@@ -153,10 +153,10 @@ pub fn tool() -> Value {
         "description":"Manage this agent's scheduled prompt or JavaScript jobs from any admitted conversation. The agent owns the jobs. Interpret natural-language requests and answer in the conversation where they were made. Use the delivery destination the user chooses for scheduled output and approval cards. Use Slack to resolve a requested DM to its conversation ID. Delivery defaults to the saved thread.",
         "inputSchema":{"type":"object","required":["action"],"additionalProperties":false,
         "properties":{"action":{"enum":["list","get","create","update","pause","resume","stop","remove"]},
-        "id":{"type":"integer"},"outbox_id":{"type":"integer","description":"For get, look up a specific delivery from this job"},"name":{"type":"string"},"prompt":{"type":"string"},"script":{"type":"string","description":"JavaScript function body. Use tool(name, args) to call gateway tools. Return a string for delivery or return nothing for silence."},
+        "id":{"type":"integer"},"outbox_id":{"type":"integer","description":"For get, look up a specific delivery from this job"},"name":{"type":"string"},"prompt":{"type":"string"},"script":{"type":"string","description":"JavaScript function body. Use tool(name, args) to call gateway tools. Call tool(\"enqueue_agent_turn\", {prompt, context}) to queue one follow-up for the owning agent using the saved destination. Context is optional JSON data. Prompt and context together must fit in 4,000 bytes. Return a string for delivery or return nothing for silence."},
         "schedule":schedule,"delivery":delivery,"use_current_thread":{"type":"boolean"},
         "definition":{"type":"object","additionalProperties":false,"required":["name","schedule"],"oneOf":[{"required":["prompt"]},{"required":["script"]}],
-        "properties":{"name":{"type":"string"},"prompt":{"type":"string"},"script":{"type":"string","description":"JavaScript function body. Use tool(name, args) to call gateway tools. Return a string for delivery or return nothing for silence."},"schedule":schedule,"delivery":delivery}}}}})
+        "properties":{"name":{"type":"string"},"prompt":{"type":"string"},"script":{"type":"string","description":"JavaScript function body. Use tool(name, args) to call gateway tools. Call tool(\"enqueue_agent_turn\", {prompt, context}) to queue one follow-up for the owning agent using the saved destination. Context is optional JSON data. Prompt and context together must fit in 4,000 bytes. Return a string for delivery or return nothing for silence."},"schedule":schedule,"delivery":delivery}}}}})
 }
 
 struct Job {
@@ -173,7 +173,7 @@ struct Job {
 
 const JOB_ROWS: &str =
     "SELECT a.id,a.definition,a.channel,a.thread,a.enabled,a.next_due,a.last_turn,
-        (SELECT state FROM updates WHERE automation_run=a.last_turn ORDER BY id DESC LIMIT 1),a.schedule_error
+        (SELECT state FROM updates WHERE automation_run=a.last_turn OR automation_run IN (SELECT id FROM automation_runs WHERE triggered_by=a.last_turn) ORDER BY id DESC LIMIT 1),a.schedule_error
  FROM automation_jobs a";
 
 fn row_job(row: &rusqlite::Row<'_>) -> rusqlite::Result<Job> {
@@ -220,10 +220,10 @@ pub(crate) fn for_agent(c: &Connection, agent: &str) -> rusqlite::Result<Vec<Val
 
 fn view(c: &Connection, job: Job) -> rusqlite::Result<Value> {
     let delivery = c.query_row(
-        "SELECT CASE WHEN EXISTS(SELECT 1 FROM outbox WHERE automation_run=?1 AND state='unknown') THEN 'unknown'
-                     WHEN EXISTS(SELECT 1 FROM outbox WHERE automation_run=?1 AND state='failed') THEN 'failed'
-                     WHEN EXISTS(SELECT 1 FROM outbox WHERE automation_run=?1 AND state IN ('pending','sending')) THEN 'pending'
-                     WHEN EXISTS(SELECT 1 FROM outbox WHERE automation_run=?1 AND state='sent') THEN 'sent' END",
+        "SELECT CASE WHEN EXISTS(SELECT 1 FROM outbox WHERE automation_run IN (SELECT id FROM automation_runs WHERE id=?1 OR triggered_by=?1) AND state='unknown') THEN 'unknown'
+                     WHEN EXISTS(SELECT 1 FROM outbox WHERE automation_run IN (SELECT id FROM automation_runs WHERE id=?1 OR triggered_by=?1) AND state='failed') THEN 'failed'
+                     WHEN EXISTS(SELECT 1 FROM outbox WHERE automation_run IN (SELECT id FROM automation_runs WHERE id=?1 OR triggered_by=?1) AND state IN ('pending','sending')) THEN 'pending'
+                     WHEN EXISTS(SELECT 1 FROM outbox WHERE automation_run IN (SELECT id FROM automation_runs WHERE id=?1 OR triggered_by=?1) AND state='sent') THEN 'sent' END",
         [job.last_turn], |row| row.get::<_, Option<String>>(0))?;
     Ok(
         json!({"id":job.id,"definition":job.definition,"channel":job.channel,"thread":job.thread,
@@ -270,7 +270,7 @@ fn apply(
             let messages = tx.prepare(
                 "SELECT o.id,o.state,o.receipt FROM outbox o JOIN automation_runs r ON r.id=o.automation_run
                  WHERE r.job_id=?1 AND o.agent_id=gateway_agent()
-                   AND ((?3 IS NULL AND r.id=?2) OR o.id=?3) ORDER BY o.id DESC LIMIT 20"
+                   AND ((?3 IS NULL AND (r.id=?2 OR r.triggered_by=?2)) OR o.id=?3) ORDER BY o.id DESC LIMIT 20"
             )?
                 .query_map(params![id,last_turn,outbox_id], |row| Ok(json!({"outbox_id":row.get::<_,i64>(0)?,
                     "state":row.get::<_,String>(1)?,"ts":row.get::<_,Option<String>>(2)?})))?
@@ -399,7 +399,7 @@ fn apply(
             let stopped = tx.execute(
                 "UPDATE updates SET state=CASE state WHEN 'running' THEN 'cancelling' ELSE 'cancelled' END
                  WHERE agent_id=gateway_agent() AND state IN ('queued','running')
-                   AND automation_run IN (SELECT id FROM automation_runs WHERE job_id=?1 AND script IS NOT NULL)",
+                   AND automation_run IN (SELECT id FROM automation_runs WHERE job_id=?1 AND (script IS NOT NULL OR triggered_by IS NOT NULL))",
                 [id],
             )?;
             json!({"id":id,"stopped":stopped})

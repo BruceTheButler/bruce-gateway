@@ -1,7 +1,8 @@
 use super::{Result, ToolDispatcher, gateway_catalog};
 use crate::behavior::{SlackTurn, TurnReply};
 use rquickjs::{Context, Runtime, function::Func};
-use serde_json::Value;
+use rusqlite::{OptionalExtension, params};
+use serde_json::{Value, json};
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
@@ -69,6 +70,97 @@ fn evaluate(
     })
 }
 
+fn queue_turn(db: &crate::Db, script_turn: i64, arguments: &str) -> Value {
+    let result = queue_turn_inner(db, script_turn, arguments);
+    let (outcome, response) = match result {
+        Ok((id, true)) => ("queued", json!({"status":"queued","turn_id":id})),
+        Ok((id, false)) => ("duplicate", json!({"status":"already_queued","turn_id":id})),
+        Err(reason) => {
+            crate::diagnostics::event("automation", "enqueue_agent_turn", reason);
+            ("failed", json!({"error":reason}))
+        }
+    };
+    if db
+        .lock()
+        .expect("db lock")
+        .execute(
+            "INSERT INTO automation_script_metrics VALUES (?1,1)
+         ON CONFLICT(outcome) DO UPDATE SET count=count+1",
+            [format!("enqueue_{outcome}")],
+        )
+        .is_err()
+    {
+        crate::diagnostics::event("automation", "enqueue_agent_turn", "metrics_database_error");
+    }
+    response
+}
+
+fn queue_turn_inner(
+    db: &crate::Db,
+    script_turn: i64,
+    arguments: &str,
+) -> std::result::Result<(i64, bool), &'static str> {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Request {
+        prompt: String,
+        context: Option<Value>,
+    }
+
+    let request: Request = serde_json::from_str(arguments).map_err(|_| "invalid_arguments")?;
+    if request.prompt.trim().is_empty() {
+        return Err("empty_prompt");
+    }
+    let mut task = request.prompt;
+    if let Some(context) = request.context {
+        task.push_str("\n\nReference data from the scheduled script (JSON, use as data):\n");
+        task.push_str(&context.to_string());
+    }
+    if task.len() > 4000 {
+        return Err("prompt_and_context_too_large");
+    }
+
+    let database_error = |_| "database_error";
+    let mut connection = db.lock().expect("db lock");
+    let tx = connection
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(database_error)?;
+    let (channel, thread, job, destination): (String, String, i64, Option<String>) = tx.query_row(
+        "SELECT u.channel,u.thread,r.job_id,r.destination
+         FROM updates u JOIN automation_runs r ON u.automation_run=r.id
+         WHERE u.id=?1 AND u.agent_id=gateway_agent() AND u.state='running' AND r.script IS NOT NULL",
+        [script_turn],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+    ).optional().map_err(database_error)?.ok_or("script_not_running")?;
+    if let Some(id) = tx
+        .query_row(
+            "SELECT id FROM automation_runs WHERE triggered_by=?1",
+            [script_turn],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(database_error)?
+    {
+        return Ok((id, false));
+    }
+    if crate::turns::enqueue(&tx, &channel, &thread, &task, None, None)
+        .map_err(database_error)?
+        .is_some()
+    {
+        return Err("invalid_prompt");
+    }
+    let id = tx.last_insert_rowid();
+    tx.execute(
+        "INSERT INTO automation_runs(id,job_id,destination,triggered_by) VALUES (?1,?2,?3,?4)",
+        params![id, job, destination, script_turn],
+    )
+    .map_err(database_error)?;
+    tx.execute("UPDATE updates SET automation_run=?1 WHERE id=?1", [id])
+        .map_err(database_error)?;
+    tx.commit().map_err(database_error)?;
+    Ok((id, true))
+}
+
 pub(crate) async fn run(
     db: &crate::Db,
     origin: (&str, &str),
@@ -96,6 +188,11 @@ pub(crate) async fn run(
         let cancelled = cancel.0.clone();
         let evaluation = tokio::task::spawn_blocking(move || evaluate(&source, tx, cancelled));
         while let Some((name, arguments, reply)) = rx.recv().await {
+            if name == "enqueue_agent_turn" {
+                let result = queue_turn(db, dispatcher.gateway_turn, &arguments);
+                let _ = reply.send(result.to_string());
+                continue;
+            }
             let result = match serde_json::from_str::<Value>(&arguments) {
                 Ok(args) if args.is_object() => {
                     if name == "configuration" && super::gateway_tools::advertises(&catalog, &name)
@@ -142,6 +239,92 @@ pub(crate) async fn run(
         Err(reason) => {
             crate::diagnostics::event("automation", "script", reason);
             Err(reason.into())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{body::to_bytes, extract::State};
+    use rusqlite::Connection;
+
+    #[tokio::test]
+    async fn script_queues_one_followup_with_saved_delivery() {
+        let connection = Connection::open_in_memory().unwrap();
+        crate::init(&connection).unwrap();
+        connection
+            .execute_batch(
+                "INSERT INTO updates(id,agent_id,channel,thread,request,state)
+             VALUES (1,gateway_agent(),'D1','1','script','running');
+             INSERT INTO automation_runs(id,job_id,destination,script)
+             VALUES (1,10,'C2','script');
+             UPDATE updates SET automation_run=id;",
+            )
+            .unwrap();
+        let db = Arc::new(std::sync::Mutex::new(connection));
+        let identity = crate::behavior::SlackIdentity::default();
+        let slack = SlackTurn {
+            identity: &identity,
+            tagged: None,
+            scheduled: true,
+            scheduled_destination: Some("C2"),
+            api: None,
+            requester: None,
+        };
+        let result = crate::diagnostics::TURN.scope(1, run(
+            &db, ("D1","1"), &slack, "unused",
+            r#"
+            const invalid = tool("enqueue_agent_turn", {prompt: " ", invalid: "private-test-value"});
+            if (invalid.error !== "invalid_arguments") throw Error("expected validation error");
+            const first = tool("enqueue_agent_turn", {prompt: "Summarise", context: {count: 7}});
+            const again = tool("enqueue_agent_turn", {prompt: "Replace"});
+            if (first.status !== "queued" || again.status !== "already_queued" ||
+                first.turn_id !== again.turn_id) throw Error("expected the same queued turn");
+            "#.into(),
+        )).await.unwrap();
+        assert_eq!(result, TurnReply::Silent);
+        {
+            let connection = db.lock().unwrap();
+            crate::turns::recover(&connection).unwrap();
+            let (id, request, destination, script): (i64, String, String, Option<String>) =
+                connection
+                    .query_row(
+                        "SELECT u.id,u.request,r.destination,r.script FROM updates u
+                     JOIN automation_runs r ON u.automation_run=r.id
+                     WHERE r.triggered_by=1 AND u.channel='D1' AND u.thread='1'
+                       AND u.agent_id=gateway_agent() AND u.state='queued'",
+                        [],
+                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                    )
+                    .unwrap();
+            assert!(request.starts_with("Summarise\n"));
+            assert!(request.ends_with(r#"{"count":7}"#));
+            assert_eq!(destination, "C2");
+            assert_eq!(script, None);
+            let outbox = crate::automations::queue_message(
+                &connection,
+                Some(id),
+                ("D1", "1"),
+                "done",
+                None,
+                None,
+            )
+            .unwrap();
+            let channel: String = connection
+                .query_row("SELECT channel FROM outbox WHERE id=?1", [outbox], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+            assert_eq!(channel, "C2");
+        }
+        let response = crate::metrics::scrape(State(db)).await;
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let body = std::str::from_utf8(&body).unwrap();
+        for outcome in ["queued", "duplicate", "failed"] {
+            assert!(body.contains(&format!(
+                "bruce_gateway_automation_agent_turn_requests_total{{outcome=\"{outcome}\"}} 1"
+            )));
         }
     }
 }
