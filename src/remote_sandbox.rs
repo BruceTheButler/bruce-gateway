@@ -190,6 +190,7 @@ fn identity(db: &crate::Db, target: &Target) -> Result<Identity, &'static str> {
 
 async fn ssh(
     db: &crate::Db,
+    turn: i64,
     target: &Target,
     identity: &Identity,
     remote: &str,
@@ -197,12 +198,13 @@ async fn ssh(
     streaming: bool,
 ) -> Result<Vec<u8>, &'static str> {
     let start = std::time::Instant::now();
-    let result = ssh_process(target, identity, remote, input, streaming).await;
+    let result = ssh_process(turn, target, identity, remote, input, streaming).await;
     crate::metrics::remote_sandbox_ssh(db, result.is_ok(), start.elapsed().as_secs_f64());
     result
 }
 
 async fn ssh_process(
+    turn: i64,
     target: &Target,
     identity: &Identity,
     remote: &str,
@@ -243,7 +245,15 @@ async fn ssh_process(
         .stderr(Stdio::piped())
         .kill_on_drop(true)
         .spawn()
-        .map_err(|_| "ssh_spawn_failed")?;
+        .map_err(|error| {
+            crate::diagnostics::detail(
+                "remote_sandbox",
+                "ssh",
+                "ssh_spawn_failed",
+                format_args!("turn_id={turn} error={error:?}"),
+            );
+            "ssh_spawn_failed"
+        })?;
     let mut stdin = child.stdin.take().unwrap();
     let limit = if streaming {
         STREAM_WIRE_LIMIT
@@ -272,31 +282,43 @@ async fn ssh_process(
         }
         child.wait().await
     };
-    let status = if streaming {
-        collect.await
+    let collected = if streaming {
+        Ok(collect.await)
     } else {
-        tokio::time::timeout(Duration::from_secs(25), collect)
-            .await
-            .map_err(|_| "ssh_operation_timeout")?
-    }
-    .map_err(|_| "ssh_io_failed")?;
-    if output.len() > limit || errors.len() > 8192 {
-        return Err("remote_response_too_large");
-    }
-    match status.code() {
-        Some(0) => Ok(output),
-        Some(255) if String::from_utf8_lossy(&errors).contains("Host key verification failed") => {
-            Err("ssh_host_key_rejected")
+        tokio::time::timeout(Duration::from_secs(25), collect).await
+    };
+    let stderr = String::from_utf8_lossy(&errors);
+    let stderr_limit_exceeded = errors.len() > 8192;
+    let (reason, exit_code, io_error) = match collected {
+        Err(_) => ("ssh_operation_timeout", None, None),
+        Ok(Err(error)) => ("ssh_io_failed", None, Some(error)),
+        Ok(Ok(status)) => {
+            let code = status.code();
+            let reason = match code {
+                _ if output.len() > limit || stderr_limit_exceeded => "remote_response_too_large",
+                Some(0) => return Ok(output),
+                Some(255) if stderr.contains("Host key verification failed") => {
+                    "ssh_host_key_rejected"
+                }
+                Some(255) if stderr.contains("Permission denied") => "ssh_authentication_failed",
+                Some(255) => "ssh_transport_failed",
+                Some(71) => "unsupported_remote_operating_system",
+                Some(72) => "remote_python_unavailable",
+                Some(73) => "helper_install_failed",
+                _ => "remote_helper_failed",
+            };
+            (reason, code, None)
         }
-        Some(255) if String::from_utf8_lossy(&errors).contains("Permission denied") => {
-            Err("ssh_authentication_failed")
-        }
-        Some(255) => Err("ssh_transport_failed"),
-        Some(71) => Err("unsupported_remote_operating_system"),
-        Some(72) => Err("remote_python_unavailable"),
-        Some(73) => Err("helper_install_failed"),
-        _ => Err("remote_helper_failed"),
-    }
+    };
+    crate::diagnostics::detail(
+        "remote_sandbox",
+        "ssh",
+        reason,
+        format_args!(
+            "turn_id={turn} exit_code={exit_code:?} io_error={io_error:?} stderr_limit_exceeded={stderr_limit_exceeded} stderr={stderr:?}"
+        ),
+    );
+    Err(reason)
 }
 
 fn helper_digest() -> String {
@@ -304,7 +326,12 @@ fn helper_digest() -> String {
     hex::encode(Sha256::digest(HELPER))
 }
 
-async fn install(db: &crate::Db, target: &Target, identity: &Identity) -> Result<(), &'static str> {
+async fn install(
+    db: &crate::Db,
+    turn: i64,
+    target: &Target,
+    identity: &Identity,
+) -> Result<(), &'static str> {
     let python = target.python.as_deref().unwrap_or("python3");
     let digest = helper_digest();
     let code = format!(
@@ -313,13 +340,14 @@ async fn install(db: &crate::Db, target: &Target, identity: &Identity) -> Result
     let command = format!(
         "test \"$(uname -s)\" = Darwin || exit 71; {python} -c 'import sys; sys.exit(sys.version_info < (3, 8))' || exit 72; {python} -c \"{code}\" || exit 73"
     );
-    ssh(db, target, identity, &command, HELPER, false)
+    ssh(db, turn, target, identity, &command, HELPER, false)
         .await
         .map(|_| ())
 }
 
 async fn request(
     db: &crate::Db,
+    turn: i64,
     target: &Target,
     identity: &Identity,
     digest: &str,
@@ -329,6 +357,7 @@ async fn request(
     let command = format!("exec {python} \"$HOME/.bruce-remote/helper-{digest}.py\"");
     let output = ssh(
         db,
+        turn,
         target,
         identity,
         &command,
@@ -476,7 +505,7 @@ pub async fn execute(
         Ok(v) => v,
         Err(e) => return fail("resolve", e),
     };
-    if let Err(reason) = install(db, &target, &identity).await {
+    if let Err(reason) = install(db, turn, &target, &identity).await {
         return fail("install", reason);
     }
     metric(db, "install", "ok");
@@ -497,7 +526,7 @@ pub async fn execute(
     };
     let workdir = PathBuf::from(&target.workspace).join(args.workdir.as_deref().unwrap_or(""));
     let start = json!({"operation":"start","job_id":job,"command":args.command,"workdir":workdir,"timeout_seconds":args.timeout_seconds});
-    let mut response = request(db, &target, &identity, &digest, &start).await;
+    let mut response = request(db, turn, &target, &identity, &digest, &start).await;
     let mut reconnect_delay = 1;
     let mut recovering = false;
     loop {
@@ -534,6 +563,7 @@ pub async fn execute(
         };
         response = request(
             db,
+            turn,
             &current,
             &identity,
             &digest,
@@ -649,7 +679,7 @@ pub async fn job(db: &crate::Db, turn: i64, args: &Value) -> Value {
         Err(reason) => return fail(reason),
     };
     payload["operation"] = json!(operation);
-    match request(db, &target, &identity, &digest, &payload).await {
+    match request(db, turn, &target, &identity, &digest, &payload).await {
         Ok(value) => {
             metric(db, "job", "ok");
             result(db, turn, id, value)

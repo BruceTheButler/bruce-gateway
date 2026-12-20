@@ -48,6 +48,17 @@ them as compact JSON on the existing correlated log line. The reviewer must
 verify that provider error details survive on these paths. Forward connector
 stderr with the connector and turn identifiers. Connectors are responsible for keeping credentials and private payloads off stderr. Preserve access checks when adding diagnostics.
 
+**Failed subprocesses must preserve stderr.** Log the complete captured stderr
+at the failing subprocess boundary, including when classifying a known error,
+returning a generic error, retrying, timing out, or encountering an I/O error.
+Include the exit status and correlation ID where available. Escape stderr for
+single-line logging. If a capture limit is reached, log the captured portion
+and explicitly mark it as incomplete. If a specific subprocess can emit
+secrets or private payloads, redact those values or retain the diagnostics in
+an appropriately restricted sink. Never silently drop stderr or substitute a
+reason code for the diagnostic. The reviewer must block changes that violate
+this rule and verify it with a failure that emits a recognisable stderr message.
+
 When changing a failure path, exercise a representative failure and verify that the log identifies its cause, can be correlated with the turn, and excludes private payloads. Run the relevant tests and check neighbouring errors for generic or missing diagnostics.
 
 ## Runtime configuration
