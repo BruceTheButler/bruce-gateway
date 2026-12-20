@@ -337,7 +337,7 @@ with tempfile.TemporaryDirectory() as tmp:
                 logs = gateway_log.read_text()
                 assert "reason=file_share event_id=EvUpload message_ts=32.1" in logs, logs
                 assert "reason=unsupported_message_subtype event_id=EvEdit message_ts=32.2" in logs, logs
-                assert "reason=unsupported_event_type event_id=EvFileNotice message_ts=-" in logs, logs
+                assert "reason=unsupported_event_type event_type=file_shared event_id=EvFileNotice message_ts=-" in logs, logs
                 assert all(secret not in logs for secret in (
                     "Check the screenshot", "private-edit-fixture", "private-fixture"
                 )), logs
