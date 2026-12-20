@@ -154,11 +154,11 @@ with tempfile.TemporaryDirectory() as tmp:
                 with sqlite3.connect(db) as conn:
                     scripts = [
                         """
-                        const result = tool("authenticated_http", {action: "list"});
+                        const result = await tool("authenticated_http", {action: "list"});
                         if (!Array.isArray(result.connections)) throw Error("missing connections");
                         if (!tool("unregistered__fixture", {}).error) throw Error("unexpected grant");
                         """,
-                        'throw new Error("fixture script exception");',
+                        'await Promise.resolve(); throw new Error("fixture script exception");',
                     ]
                     for script in scripts:
                         definition = json.dumps({

@@ -68,16 +68,17 @@ fn evaluate(
             })
             .ok();
         let output: rquickjs::Value = ctx
-            .eval(format!(
+            .eval::<rquickjs::Promise, _>(format!(
                 "(function (call) {{
                 'use strict';
                 delete globalThis.__callTool;
                 const parse = JSON.parse, stringify = JSON.stringify;
                 const tool = (name, args = {{}}) => parse(call(name, stringify(args)));
-                const result = (function () {{\n{source}\n}})();
+                const result = (async function () {{\n{source}\n}})();
                 return result;
             }})(__callTool)"
             ))
+            .and_then(|promise| promise.finish())
             .map_err(|error| {
                 // QuickJS retains the thrown value only in the evaluating context.
                 // Keep these script-controlled details in the operator logs.
@@ -117,6 +118,38 @@ fn evaluate(
         }
         Ok(Some(output))
     })
+}
+
+#[cfg(test)]
+#[test]
+fn scheduled_script_awaits_tool_results() {
+    let (calls, mut requests) = mpsc::channel(1);
+    let worker = std::thread::spawn(move || {
+        evaluate(
+            "await Promise.resolve(); return (await tool('fixture')).message;",
+            calls,
+            Arc::new(AtomicBool::new(false)),
+        )
+    });
+    let (name, arguments, response) = requests.blocking_recv().unwrap();
+    assert_eq!((name.as_str(), arguments.as_str()), ("fixture", "{}"));
+    response.send(r#"{"message":"ready"}"#.into()).unwrap();
+    assert_eq!(worker.join().unwrap(), Ok(Some("ready".into())));
+}
+
+#[cfg(test)]
+#[test]
+fn scheduled_script_fails_on_rejection_or_unsettled_promise() {
+    for source in [
+        "await Promise.reject(new Error('async failure'));",
+        "await new Promise(() => {});",
+    ] {
+        let (calls, _) = mpsc::channel(1);
+        assert_eq!(
+            evaluate(source, calls, Arc::new(AtomicBool::new(false))),
+            Err("script_evaluation_failed")
+        );
+    }
 }
 
 #[cfg(test)]
