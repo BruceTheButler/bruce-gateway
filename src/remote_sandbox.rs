@@ -216,6 +216,7 @@ async fn ssh_process(
             "-F",
             "/dev/null",
             "-T",
+            "-oLogLevel=VERBOSE",
             "-oBatchMode=yes",
             "-oIdentitiesOnly=yes",
             "-oIdentityAgent=none",
@@ -310,14 +311,21 @@ async fn ssh_process(
             (reason, code, None)
         }
     };
-    crate::diagnostics::detail(
-        "remote_sandbox",
-        "ssh",
-        reason,
-        format_args!(
-            "turn_id={turn} exit_code={exit_code:?} io_error={io_error:?} stderr_limit_exceeded={stderr_limit_exceeded} stderr={stderr:?}"
-        ),
-    );
+    // OpenSSH emits this verbose diagnostic at authentication, before it runs
+    // the remote command. Later stderr can include remote helper output.
+    let authenticated = stderr
+        .lines()
+        .any(|line| line.starts_with("Authenticated to "));
+    if !authenticated && matches!(exit_code, None | Some(255)) {
+        crate::diagnostics::detail(
+            "remote_sandbox",
+            "ssh",
+            reason,
+            format_args!(
+                "turn_id={turn} exit_code={exit_code:?} io_error={io_error:?} stderr_limit_exceeded={stderr_limit_exceeded} stderr={stderr:?}"
+            ),
+        );
+    }
     Err(reason)
 }
 

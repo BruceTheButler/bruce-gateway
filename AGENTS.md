@@ -59,6 +59,10 @@ an appropriately restricted sink. Never silently drop stderr or substitute a
 reason code for the diagnostic. The reviewer must block changes that violate
 this rule and verify it with a failure that emits a recognisable stderr message.
 
+For remote sandbox SSH, preserve stderr in gateway logs for connection and
+authentication failures. Once authenticated, keep remote command output on the
+agent result stream. A nonzero command exit is a command result.
+
 When changing a failure path, exercise a representative failure and verify that the log identifies its cause, can be correlated with the turn, and excludes private payloads. Run the relevant tests and check neighbouring errors for generic or missing diagnostics.
 
 ## Runtime configuration
