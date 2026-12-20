@@ -65,14 +65,12 @@ fn ingest(db: &crate::Db, thread: &str, frame: &Value) -> Result<(), &'static st
             )
             .map_err(|_| "deduplication_failed")?
             != 0
-        {
-            if let Some(error) = crate::turns::enqueue(&tx, CHANNEL, thread, text, Some("imessage-contact"), None)
+            && let Some(error) = crate::turns::enqueue(&tx, CHANNEL, thread, text, Some("imessage-contact"), None)
                 .map_err(|_| "enqueue_failed")?
             {
                 tx.execute("INSERT INTO outbox(agent_id,channel,thread,text) VALUES (gateway_agent(),?1,?2,?3)",
                     params![CHANNEL,thread,error]).map_err(|_| "enqueue_error_reply_failed")?;
             }
-        }
     }
     tx.execute(
         "INSERT INTO imessage_checkpoints(agent_id,thread,cursor) VALUES (gateway_agent(),?1,?2)

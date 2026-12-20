@@ -80,13 +80,15 @@ pub(super) const ALL: &[super::Migration] = &[
              ALTER TABLE outbox ADD COLUMN independent_automation_delivery INTEGER NOT NULL DEFAULT 0;",
         )
     },
-    |db| db.execute_batch("CREATE TABLE imessage_checkpoints (agent_id TEXT NOT NULL, thread TEXT NOT NULL, cursor INTEGER NOT NULL, PRIMARY KEY(agent_id,thread));
+    |db| {
+        db.execute_batch("CREATE TABLE imessage_checkpoints (agent_id TEXT NOT NULL, thread TEXT NOT NULL, cursor INTEGER NOT NULL, PRIMARY KEY(agent_id,thread));
         CREATE TABLE imessage_seen (agent_id TEXT NOT NULL, thread TEXT NOT NULL, guid TEXT NOT NULL, PRIMARY KEY(agent_id,thread,guid));
         CREATE TABLE imessage_events (event TEXT PRIMARY KEY, count INTEGER NOT NULL);
         CREATE TABLE imessage_private_diagnostics (
             id INTEGER PRIMARY KEY AUTOINCREMENT, agent_id TEXT NOT NULL, stage TEXT NOT NULL,
             outbox_id INTEGER, exit_code INTEGER, incomplete INTEGER NOT NULL, stderr BLOB NOT NULL
-        );"),
+        );")
+    },
 ];
 
 fn version_021(db: &Connection) -> rusqlite::Result<()> {
