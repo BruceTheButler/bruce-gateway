@@ -173,7 +173,7 @@ struct Job {
 
 const JOB_ROWS: &str =
     "SELECT a.id,a.definition,a.channel,a.thread,a.enabled,a.next_due,a.last_turn,
-        (SELECT state FROM updates WHERE automation_run=a.last_turn OR automation_run IN (SELECT id FROM automation_runs WHERE triggered_by=a.last_turn) ORDER BY id DESC LIMIT 1),a.schedule_error
+        (SELECT state FROM updates WHERE automation_run=a.last_turn ORDER BY id DESC LIMIT 1),a.schedule_error
  FROM automation_jobs a";
 
 fn row_job(row: &rusqlite::Row<'_>) -> rusqlite::Result<Job> {
@@ -225,10 +225,18 @@ fn view(c: &Connection, job: Job) -> rusqlite::Result<Value> {
                      WHEN EXISTS(SELECT 1 FROM outbox WHERE automation_run IN (SELECT id FROM automation_runs WHERE id=?1 OR triggered_by=?1) AND state IN ('pending','sending')) THEN 'pending'
                      WHEN EXISTS(SELECT 1 FROM outbox WHERE automation_run IN (SELECT id FROM automation_runs WHERE id=?1 OR triggered_by=?1) AND state='sent') THEN 'sent' END",
         [job.last_turn], |row| row.get::<_, Option<String>>(0))?;
+    let followup = c
+        .query_row(
+            "SELECT r.id,u.state FROM automation_runs r JOIN updates u ON u.automation_run=r.id
+         WHERE r.triggered_by=?1 ORDER BY u.id DESC LIMIT 1",
+            [job.last_turn],
+            |row| Ok(json!({"turn_id":row.get::<_, i64>(0)?,"state":row.get::<_, String>(1)?})),
+        )
+        .optional()?;
     Ok(
         json!({"id":job.id,"definition":job.definition,"channel":job.channel,"thread":job.thread,
         "enabled":job.enabled,"next_run_at":job.next_due.and_then(|ts|DateTime::<Utc>::from_timestamp(ts,0)).map(|at|at.to_rfc3339()),
-        "last_turn":job.last_turn,"last_state":job.last_state,"delivery_state":delivery,"schedule_error":job.schedule_error}),
+        "last_turn":job.last_turn,"last_state":job.last_state,"followup":followup,"delivery_state":delivery,"schedule_error":job.schedule_error}),
     )
 }
 

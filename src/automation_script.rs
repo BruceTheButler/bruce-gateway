@@ -76,7 +76,9 @@ fn queue_turn(db: &crate::Db, script_turn: i64, arguments: &str) -> Value {
         Ok((id, true)) => ("queued", json!({"status":"queued","turn_id":id})),
         Ok((id, false)) => ("duplicate", json!({"status":"already_queued","turn_id":id})),
         Err(reason) => {
-            crate::diagnostics::event("automation", "enqueue_agent_turn", reason);
+            if reason != "database_error" {
+                crate::diagnostics::event("automation", "enqueue_agent_turn", reason);
+            }
             ("failed", json!({"error":reason}))
         }
     };
@@ -120,18 +122,31 @@ fn queue_turn_inner(
         return Err("prompt_and_context_too_large");
     }
 
-    let database_error = |_| "database_error";
+    let database_error = |stage: &'static str| {
+        move |error: rusqlite::Error| {
+            crate::diagnostics::detail(
+                "automation",
+                "enqueue_agent_turn",
+                "database_error",
+                format_args!(
+                    "step={stage} sqlite_code={:?}",
+                    error.sqlite_error().map(|code| code.extended_code)
+                ),
+            );
+            "database_error"
+        }
+    };
     let mut connection = db.lock().expect("db lock");
     let tx = connection
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-        .map_err(database_error)?;
+        .map_err(database_error("begin"))?;
     let (channel, thread, job, destination): (String, String, i64, Option<String>) = tx.query_row(
         "SELECT u.channel,u.thread,r.job_id,r.destination
          FROM updates u JOIN automation_runs r ON u.automation_run=r.id
          WHERE u.id=?1 AND u.agent_id=gateway_agent() AND u.state='running' AND r.script IS NOT NULL",
         [script_turn],
         |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-    ).optional().map_err(database_error)?.ok_or("script_not_running")?;
+    ).optional().map_err(database_error("read_script"))?.ok_or("script_not_running")?;
     if let Some(id) = tx
         .query_row(
             "SELECT id FROM automation_runs WHERE triggered_by=?1",
@@ -139,12 +154,12 @@ fn queue_turn_inner(
             |row| row.get(0),
         )
         .optional()
-        .map_err(database_error)?
+        .map_err(database_error("find_followup"))?
     {
         return Ok((id, false));
     }
     if crate::turns::enqueue(&tx, &channel, &thread, &task, None, None)
-        .map_err(database_error)?
+        .map_err(database_error("insert_update"))?
         .is_some()
     {
         return Err("invalid_prompt");
@@ -154,10 +169,10 @@ fn queue_turn_inner(
         "INSERT INTO automation_runs(id,job_id,destination,triggered_by) VALUES (?1,?2,?3,?4)",
         params![id, job, destination, script_turn],
     )
-    .map_err(database_error)?;
+    .map_err(database_error("insert_run"))?;
     tx.execute("UPDATE updates SET automation_run=?1 WHERE id=?1", [id])
-        .map_err(database_error)?;
-    tx.commit().map_err(database_error)?;
+        .map_err(database_error("link_update"))?;
+    tx.commit().map_err(database_error("commit"))?;
     Ok((id, true))
 }
 
@@ -263,6 +278,26 @@ mod tests {
             )
             .unwrap();
         let db = Arc::new(std::sync::Mutex::new(connection));
+        db.lock()
+            .unwrap()
+            .execute_batch(
+                "CREATE TEMP TRIGGER fail_followup BEFORE INSERT ON automation_runs
+             WHEN NEW.triggered_by IS NOT NULL
+             BEGIN SELECT RAISE(ABORT, 'private-database-test-marker'); END;",
+            )
+            .unwrap();
+        crate::diagnostics::TURN
+            .scope(1, async {
+                assert_eq!(
+                    queue_turn(&db, 1, r#"{"prompt":"test"}"#)["error"],
+                    "database_error"
+                );
+            })
+            .await;
+        db.lock()
+            .unwrap()
+            .execute_batch("DROP TRIGGER fail_followup")
+            .unwrap();
         let identity = crate::behavior::SlackIdentity::default();
         let slack = SlackTurn {
             identity: &identity,
@@ -322,8 +357,9 @@ mod tests {
         let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
         let body = std::str::from_utf8(&body).unwrap();
         for outcome in ["queued", "duplicate", "failed"] {
+            let expected = if outcome == "failed" { 2 } else { 1 };
             assert!(body.contains(&format!(
-                "bruce_gateway_automation_agent_turn_requests_total{{outcome=\"{outcome}\"}} 1"
+                "bruce_gateway_automation_agent_turn_requests_total{{outcome=\"{outcome}\"}} {expected}"
             )));
         }
     }
