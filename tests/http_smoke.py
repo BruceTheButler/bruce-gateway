@@ -158,7 +158,7 @@ with tempfile.TemporaryDirectory() as tmp:
                         if (!Array.isArray(result.connections)) throw Error("missing connections");
                         if (!tool("unregistered__fixture", {}).error) throw Error("unexpected grant");
                         """,
-                        'throw new Error("private script exception");',
+                        'throw new Error("fixture script exception");',
                     ]
                     for script in scripts:
                         definition = json.dumps({
@@ -185,7 +185,12 @@ with tempfile.TemporaryDirectory() as tmp:
                         "WHERE r.script IS NOT NULL AND u.state='failed'").fetchone()
                 logs = log_path.read_text()
                 assert f"component=automation stage=script outcome=script_evaluation_failed turn={failure}" in logs
-                assert "private script exception" not in logs
+                diagnostic, = (
+                    line for line in logs.splitlines()
+                    if f"stage=script_evaluate outcome=script_evaluation_failed turn={failure} " in line
+                )
+                assert 'message=Some("fixture script exception")' in diagnostic, diagnostic
+                assert "stack=Some(" in diagnostic and "eval_script:" in diagnostic, diagnostic
         finally:
             proc.kill()
             proc.wait(timeout=5)
