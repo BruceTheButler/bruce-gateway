@@ -174,13 +174,8 @@ impl SlackTurn<'_> {
 
     pub fn finish(&self, answer: String) -> TurnReply {
         let trimmed = answer.trim();
-        let silent_marker = trimmed.eq_ignore_ascii_case(SILENT);
-        if (self.scheduled && trimmed.is_empty())
-            || ((self.optional() || self.scheduled) && silent_marker)
-        {
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case(SILENT) {
             TurnReply::Silent
-        } else if trimmed.is_empty() || silent_marker {
-            TurnReply::Answer("No reply from the model.".into())
         } else {
             TurnReply::Answer(answer)
         }
@@ -245,7 +240,7 @@ mod tests {
     }
 
     #[test]
-    fn silence_is_whole_reply_and_only_optional() {
+    fn silence_is_whole_reply_in_all_slack_contexts() {
         let identity = SlackIdentity::default();
         let optional = SlackTurn {
             api: None,
@@ -269,10 +264,8 @@ mod tests {
                 scheduled: false,
                 scheduled_destination: None,
             };
-            assert_eq!(
-                required.finish("NO_REPLY".into()),
-                TurnReply::Answer("No reply from the model.".into())
-            );
+            assert_eq!(required.finish("NO_REPLY".into()), TurnReply::Silent);
+            assert_eq!(required.finish("   ".into()), TurnReply::Silent);
         }
     }
 }
