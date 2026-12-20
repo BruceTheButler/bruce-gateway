@@ -192,6 +192,27 @@ fn log_slack_event(outcome: &str, reason: &str, id: Option<&str>, ts: Option<&st
     );
 }
 
+fn slack_event_type_for_log(kind: &str) -> &str {
+    if (1..=64).contains(&kind.len())
+        && kind
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_')
+    {
+        kind
+    } else {
+        "invalid"
+    }
+}
+
+#[test]
+fn unsupported_slack_event_types_are_safe_to_log() {
+    assert_eq!(slack_event_type_for_log("app_mention"), "app_mention");
+    assert_eq!(
+        slack_event_type_for_log("app_mention\nother_field"),
+        "invalid"
+    );
+}
+
 fn enqueue(app: &App, msg: Envelope) -> rusqlite::Result<()> {
     let id = msg.event_id.as_deref();
     let message_ts = msg.event.as_ref().and_then(|e| e.ts.as_deref());
@@ -212,7 +233,14 @@ fn enqueue(app: &App, msg: Envelope) -> rusqlite::Result<()> {
         return skip("missing_event_or_id");
     };
     if !matches!(e.kind.as_str(), "message" | "agent_session_stopped") {
-        return skip("unsupported_event_type");
+        let event_type = slack_event_type_for_log(&e.kind);
+        log_slack_event(
+            "skipped",
+            &format!("unsupported_event_type event_type={event_type}"),
+            Some(id),
+            message_ts,
+        );
+        return Ok(());
     }
     let Some(channel) = e.channel.as_deref().filter(|channel| !channel.is_empty()) else {
         return skip("missing_channel");
