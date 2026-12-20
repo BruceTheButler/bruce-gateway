@@ -1,5 +1,10 @@
 # MCP compatibility
 
+Codex threads register Gateway connectors through an authenticated loopback
+MCP bridge for native resource discovery and reads. Connector tool calls and
+subscriptions still use the Gateway dispatcher. The bridge keeps the thread’s
+agent grants and approval context and uses the existing connector transports.
+
 The gateway bridges MCP tools over stdio and Streamable HTTP. It negotiates
 2025-06-18 by default and accepts initialization-based revisions from
 2024-11-05 through 2025-11-25 when the server selects one. Tool discovery is paginated

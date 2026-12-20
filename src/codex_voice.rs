@@ -447,6 +447,7 @@ print(json.dumps({"method": "thread/realtime/error", "params": {
             .spawn()
             .unwrap();
         let mut server = Server {
+            resource_bridge: None,
             input: child.stdin.take().unwrap(),
             output: BufReader::new(child.stdout.take().unwrap()),
             _child: child,

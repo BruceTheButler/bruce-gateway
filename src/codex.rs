@@ -1,5 +1,7 @@
 //! Official, pinned Codex App Server subprocess over stdio.
 //! Model shell calls go through the gateway to the agent sandbox.
+#[path = "codex_resources.rs"]
+mod codex_resources;
 #[path = "codex_tools.rs"]
 mod gateway_tools;
 #[path = "imagegen/mod.rs"]
@@ -63,6 +65,7 @@ fn tool_output(mut result: Value, accepts_images: bool) -> (String, Vec<Value>) 
 }
 
 struct Server {
+    resource_bridge: Option<codex_resources::Bridge>,
     _child: Child,
     home: std::path::PathBuf,
     frame_limit: usize,
@@ -145,6 +148,7 @@ impl Server {
             .kill_on_drop(true)
             .spawn()?;
         Ok(Self {
+            resource_bridge: None,
             input: child.stdin.take().ok_or("Codex stdin unavailable")?,
             output: BufReader::new(child.stdout.take().ok_or("Codex stdout unavailable")?),
             _child: child,
@@ -476,7 +480,7 @@ struct Thread {
     id: String,
     resumed: bool,
     models: Vec<String>,
-    connectors: Vec<crate::mcp::Server>,
+    connectors: std::sync::Arc<Vec<crate::mcp::Server>>,
     tools: Value,
     instructions: String,
 }
@@ -578,8 +582,15 @@ async fn open_thread(
         crate::diagnostics::event("codex", "model_catalog", "model_unavailable");
         return Err("configured model is not in the authenticated Codex catalog".into());
     }
-    let connectors = crate::mcp::catalog(db).await;
-    let tools = gateway_catalog(db, slack.api.is_some(), &connectors)?;
+    let connectors = std::sync::Arc::new(crate::mcp::catalog(db).await);
+    let mut tools = gateway_catalog(db, slack.api.is_some(), &connectors)?;
+    tools.as_array_mut().expect("tool array").retain(|tool| {
+        !matches!(
+            tool["name"].as_str(),
+            Some("list_mcp_resources" | "list_mcp_resource_templates" | "read_mcp_resource")
+        )
+    });
+    server.resource_bridge = Some(codex_resources::Bridge::start(db, origin, &connectors).await?);
     let mut instructions = INSTRUCTIONS.to_owned();
     if let Some(workspace) = workspace_instructions().await {
         instructions.push_str("\n\n");
@@ -619,6 +630,9 @@ async fn open_thread(
         "model": name, "modelProvider": "openai", "cwd": "/tmp",
         "approvalPolicy": "never", "sandbox": "read-only", "developerInstructions": instructions
     });
+    if let Some(bridge) = &server.resource_bridge {
+        config["config"] = json!({"mcp_servers":bridge.servers});
+    }
     let resumed = if let Some(id) = &saved_id {
         config["threadId"] = json!(id);
         config["excludeTurns"] = json!(true);

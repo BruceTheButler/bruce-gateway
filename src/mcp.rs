@@ -18,7 +18,7 @@ use tokio::{
 const CONNECTOR_DIR: &str = "/opt/bruce-mcp";
 #[derive(Default)]
 pub struct Server {
-    name: String,
+    pub(crate) name: String,
     command: String,
     remote_url: Option<reqwest::Url>,
     credential_service: Option<String>,
@@ -474,6 +474,17 @@ pub async fn resource_call(
     tool: &str,
     args: &Value,
 ) -> Value {
+    resource_call_with_policy(db, origin, connectors, tool, args, None).await
+}
+
+pub(crate) async fn resource_call_with_policy(
+    db: &crate::Db,
+    origin: (&str, &str),
+    connectors: &[Server],
+    tool: &str,
+    args: &Value,
+    native_policy: Option<ToolPolicy>,
+) -> Value {
     let (method, parameter) = match tool {
         "list_mcp_resources" => ("resources/list", "cursor"),
         "list_mcp_resource_templates" => ("resources/templates/list", "cursor"),
@@ -551,6 +562,17 @@ pub async fn resource_call(
                         return Err("policy_changed");
                     }
                     _ => {}
+                }
+                if let Some(approved_policy) = native_policy {
+                    match crate::tool_policy::resolve(db, tool, ToolPolicy::Allow)? {
+                        ToolPolicy::Reject => return Err("native_policy_reject"),
+                        ToolPolicy::RequireApproval
+                            if approved_policy != ToolPolicy::RequireApproval =>
+                        {
+                            return Err("native_policy_changed");
+                        }
+                        _ => {}
+                    }
                 }
                 let id = connection.next_call_id;
                 connection.request(id, method, params).await
