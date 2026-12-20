@@ -327,8 +327,7 @@ fn mcp_discovery_metrics(
             "bruce_gateway_mcp_discovery_duration_seconds",
             "MCP catalog refresh latency in seconds across agent workers.",
         ),
-        &["complete", "partial"],
-        "outcome",
+        ("outcome", &["complete", "partial"]),
         &OPERATION_LATENCY_BOUNDS,
     )
 }
@@ -339,8 +338,7 @@ fn operation_histogram(
     query: &str,
     outcomes_metric: (&str, &str),
     latency_metric: (&str, &str),
-    outcomes: &[&str],
-    label_name: &str,
+    (label_name, outcomes): (&str, &[&str]),
     bounds: &[f64],
 ) -> rusqlite::Result<prometheus::proto::MetricFamily> {
     use prometheus::proto::{Bucket, Histogram, LabelPair, Metric, MetricFamily, MetricType};
@@ -704,8 +702,7 @@ pub(crate) async fn scrape(State(db): State<Db>) -> Response {
                 "bruce_gateway_slack_image_read_duration_seconds",
                 "Slack image read latency in seconds across agent workers.",
             ),
-            &["success", "failure"],
-            "outcome",
+            ("outcome", &["success", "failure"]),
             &OPERATION_LATENCY_BOUNDS,
         )?;
         browser_devtools_metrics(&db, &registry)?;
@@ -723,8 +720,7 @@ pub(crate) async fn scrape(State(db): State<Db>) -> Response {
                 "bruce_gateway_remote_sandbox_ssh_duration_seconds",
                 "Remote sandbox SSH call latency in seconds.",
             ),
-            &["success", "failure"],
-            "outcome",
+            ("outcome", &["success", "failure"]),
             &OPERATION_LATENCY_BOUNDS,
         )?;
         configuration_access_metrics(&db, &registry)?;

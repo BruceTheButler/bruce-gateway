@@ -135,8 +135,7 @@ pub(super) fn gather(db: &Connection, registry: &Registry) -> rusqlite::Result<M
             "bruce_gateway_turn_latency_seconds",
             "Elapsed seconds at each turn timing milestone.",
         ),
-        PHASES,
-        "phase",
+        ("phase", PHASES),
         BOUNDS,
     )
 }
