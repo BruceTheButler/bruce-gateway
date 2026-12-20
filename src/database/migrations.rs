@@ -89,6 +89,21 @@ pub(super) const ALL: &[super::Migration] = &[
             outbox_id INTEGER, exit_code INTEGER, incomplete INTEGER NOT NULL, stderr BLOB NOT NULL
         );")
     },
+    |db| {
+        db.execute_batch(
+            "ALTER TABLE updates ADD COLUMN accepted_at REAL;
+         ALTER TABLE updates ADD COLUMN first_delivered INTEGER NOT NULL DEFAULT 0;
+         ALTER TABLE outbox ADD COLUMN timing_turn INTEGER;
+         ALTER TABLE outbox ADD COLUMN timing_phase TEXT;
+         CREATE TRIGGER timestamp_turn AFTER INSERT ON updates BEGIN
+            UPDATE updates SET accepted_at=unixepoch('subsec') WHERE id=NEW.id;
+         END;
+         CREATE TABLE turn_latency (
+            phase TEXT NOT NULL, bucket INTEGER NOT NULL, count INTEGER NOT NULL,
+            seconds REAL NOT NULL, PRIMARY KEY (phase,bucket)
+         );",
+        )
+    },
 ];
 
 fn version_021(db: &Connection) -> rusqlite::Result<()> {

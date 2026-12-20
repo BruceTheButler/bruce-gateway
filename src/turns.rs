@@ -165,13 +165,14 @@ pub fn queue_progress(
             channel != crate::agent_contact::ORIGIN && channel != crate::imessage::CHANNEL
         })
         .map(|(channel, thread)| {
-            crate::automations::queue_message(
+            crate::automations::queue_message_with_timing(
                 c,
                 Some(turn),
                 (&channel, &thread),
                 text,
                 progress_post,
                 None,
+                Some("progress"),
             )
         })
         .transpose()
@@ -317,6 +318,8 @@ async fn worker(
             };
             let started = std::time::Instant::now();
             let is_script = script.is_some();
+            let mut timing =
+                crate::metrics::turn_timing::Timing::new(&db.lock().expect("db lock"), id, started);
             let execute = async {
                 let model_name = crate::model::selected(&db.lock().expect("db lock"))?;
                 let slack = crate::behavior::SlackTurn {
@@ -387,6 +390,7 @@ async fn worker(
                     ),
                     None => task,
                 };
+                timing.mark("context_ready");
                 crate::codex::turn(
                     &model_name,
                     &task,
@@ -394,6 +398,7 @@ async fn worker(
                     db.clone(),
                     (&channel, &thread),
                     slack,
+                    &mut timing,
                 )
                 .await
             };
@@ -419,6 +424,7 @@ async fn worker(
             )? == 1
             {
                 tx.commit()?;
+                timing.finish(&c, id, "cancelled");
                 if channel == crate::agent_contact::ORIGIN {
                     crate::agent_contact::schedule_cleanup(&c, id);
                 }
@@ -462,6 +468,9 @@ async fn worker(
             }
             if completed == 0 || state == "silent" {
                 tx.commit()?;
+                if completed == 1 {
+                    timing.finish(&c, id, state);
+                }
                 if channel == crate::agent_contact::ORIGIN {
                     crate::agent_contact::schedule_cleanup(&c, id);
                 }
@@ -477,22 +486,27 @@ async fn worker(
                 let (reason, explanation) = automation_failure(error.as_ref(), is_script);
                 crate::automations::queue_failure(&tx, id, reason, explanation)?;
                 tx.commit()?;
+                timing.finish(&c, id, state);
                 continue;
             }
             if channel == crate::agent_contact::ORIGIN {
                 tx.commit()?;
+                timing.finish(&c, id, state);
                 crate::agent_contact::schedule_cleanup(&c, id);
                 continue;
             }
-            crate::automations::queue_message(
+            crate::automations::queue_message_with_timing(
                 &tx,
                 Some(id),
                 (&channel, &thread),
                 body,
                 None,
                 (state == "answered").then_some("markdown"),
+                Some("final"),
             )?;
             tx.commit()?;
+            timing.mark("first_queued");
+            timing.finish(&c, id, state);
         } else {
             tokio::time::sleep(std::time::Duration::from_millis(500)).await;
         }

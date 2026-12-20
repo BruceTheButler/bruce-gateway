@@ -471,8 +471,9 @@ pub async fn turn(
     db: crate::Db,
     origin: (&str, &str),
     slack: crate::behavior::SlackTurn<'_>,
+    timing: &mut crate::metrics::turn_timing::Timing,
 ) -> Result<crate::behavior::TurnReply> {
-    run(name, request, history, db, origin, slack).await
+    run(name, request, history, db, origin, slack, timing).await
 }
 
 struct Thread {
@@ -707,6 +708,7 @@ async fn run(
     db: crate::Db,
     origin: (&str, &str),
     slack: crate::behavior::SlackTurn<'_>,
+    timing: &mut crate::metrics::turn_timing::Timing,
 ) -> Result<crate::behavior::TurnReply> {
     let Thread {
         mut server,
@@ -717,6 +719,7 @@ async fn run(
         tools,
         instructions,
     } = open_thread(name, &db, origin, &slack).await?;
+    timing.mark("thread_ready");
     let thread = id.as_str();
     let gateway_turn = crate::diagnostics::TURN.with(|id| *id);
     let prompt = if is_resumed || history.is_empty() {
@@ -839,6 +842,8 @@ async fn run(
                 server.reject(&frame).await?;
                 return Err("blocked unexpected or repeated Codex tool call".into());
             }
+            timing.activity("tool");
+            let tool_started = std::time::Instant::now();
             let execute_tool = dispatcher.call(tool, &p["arguments"], &tools, &instructions, 0);
             tokio::pin!(execute_tool);
             let result = loop {
@@ -850,6 +855,12 @@ async fn run(
                     }
                 }
             };
+            timing.tool(
+                &db.lock().expect("db lock"),
+                gateway_turn,
+                tool_started,
+                tool,
+            );
             let success = result.get("error").is_none() && result["ok"] != false;
             if tool == "sandbox_exec" {
                 eprintln!("sandbox_exec outcome=returned success={success}");
@@ -889,9 +900,26 @@ async fn run(
             continue;
         }
         match method {
+            Some("item/reasoning/summaryTextDelta" | "item/agentMessage/delta")
+                if p["threadId"] == thread
+                    && turn_id
+                        .as_deref()
+                        .is_some_and(|id| p["turnId"].as_str() == Some(id))
+                    && p["delta"].as_str().is_some_and(|delta| !delta.is_empty()) =>
+            {
+                let (phase, signal) = if method == Some("item/reasoning/summaryTextDelta") {
+                    ("first_reasoning_summary", "reasoning_summary")
+                } else {
+                    ("first_text", "assistant_text")
+                };
+                timing.mark(phase);
+                timing.activity(signal);
+            }
             Some("turn/started" | "turn/completed") if p["threadId"] == thread => {
                 bind_turn(&mut turn_id, &p["turn"]["id"])?;
-                if method == Some("turn/completed") {
+                if method == Some("turn/started") {
+                    timing.mark("turn_started");
+                } else {
                     if !start_ack || p["turn"]["status"] != "completed" {
                         crate::diagnostics::event(
                             "codex",
@@ -904,6 +932,7 @@ async fn run(
                         "codex_turn outcome=completed gateway_tool_calls={}",
                         seen.len()
                     );
+                    timing.mark("codex_completed");
                     if steering.pending.is_none() {
                         return Ok(slack.finish(answer));
                     }
@@ -920,6 +949,8 @@ async fn run(
                         if msg.is_empty() {
                             continue;
                         }
+                        timing.mark("first_message");
+                        timing.activity("complete_message");
                         let text: String = msg.chars().take(3000).collect();
                         match item["phase"].as_str() {
                             Some("commentary") if !slack.optional() && text != last_progress => {
@@ -949,6 +980,7 @@ async fn run(
                                     );
                                     match result {
                                         Ok(Some(id)) => {
+                                            timing.mark("first_queued");
                                             progress_post.get_or_insert(id);
                                             last_progress = text;
                                             progress_history = history;

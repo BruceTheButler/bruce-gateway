@@ -97,6 +97,17 @@ authentication. Keep it on a private monitoring network or restrict access at
 the proxy if the listener is published.
 
 - `bruce_gateway_build_info{version="…"} 1` reports the Cargo package version.
+- `bruce_gateway_turn_latency_seconds` and `bruce_gateway_turn_milestones_total`
+  aggregate queued text-turn timings across workers, by fixed `phase`. Most
+  milestones are cumulative from acceptance. `tool` measures an individual
+  gateway tool call and `tool_wait` sums completed calls on a turn. The
+  `first_activity` phase uses the first observed reasoning summary, assistant
+  text, tool call or completed message. Use `first_reasoning_summary` counts to
+  check how frequently Codex emits that signal. `first_delivered` and
+  `final_delivered` measure Slack acknowledgement. Worker and delivery logs use
+  the same gateway turn ID and contain timing metadata only. Pre-migration
+  turns have no acceptance timestamp. Voice playback and approval continuation
+  timing have separate lifecycles and are outside these metrics.
 - `bruce_gateway_http_requests_total`, `bruce_gateway_http_request_duration_seconds`,
   and `bruce_gateway_http_requests_in_flight` cover the gateway and Settings
   listeners. Counts include HTTP status, and the latency histogram measures time

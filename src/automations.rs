@@ -707,13 +707,33 @@ pub fn queue_message(
     progress_post: Option<i64>,
     format: Option<&str>,
 ) -> rusqlite::Result<i64> {
+    queue_message_with_timing(
+        db,
+        turn,
+        (channel, thread),
+        text,
+        progress_post,
+        format,
+        None,
+    )
+}
+
+pub(crate) fn queue_message_with_timing(
+    db: &Connection,
+    turn: Option<i64>,
+    (channel, thread): (&str, &str),
+    text: &str,
+    progress_post: Option<i64>,
+    format: Option<&str>,
+    timing_phase: Option<&str>,
+) -> rusqlite::Result<i64> {
     db.execute(
-        "INSERT INTO outbox(agent_id,channel,thread,text,progress_post,text_format,automation_run)
+        "INSERT INTO outbox(agent_id,channel,thread,text,progress_post,text_format,automation_run,timing_turn,timing_phase)
          SELECT gateway_agent(),COALESCE(run.destination,?2),
-                CASE WHEN run.destination IS NULL THEN ?3 ELSE '' END,?4,?5,?6,run.id
+                CASE WHEN run.destination IS NULL THEN ?3 ELSE '' END,?4,?5,?6,run.id,CASE WHEN ?7 IS NOT NULL THEN u.id END,?7
          FROM (SELECT 1) LEFT JOIN updates u ON u.agent_id=gateway_agent() AND u.id=?1
          LEFT JOIN automation_runs run ON run.id=u.automation_run",
-        params![turn, channel, thread, text, progress_post, format],
+        params![turn, channel, thread, text, progress_post, format, timing_phase],
     )?;
     Ok(db.last_insert_rowid())
 }

@@ -1,3 +1,4 @@
+pub(crate) mod turn_timing;
 mod websocket;
 pub(crate) use websocket::{websocket_closed, websocket_lease, websocket_operation};
 
@@ -326,7 +327,9 @@ fn mcp_discovery_metrics(
             "bruce_gateway_mcp_discovery_duration_seconds",
             "MCP catalog refresh latency in seconds across agent workers.",
         ),
-        ["complete", "partial"],
+        &["complete", "partial"],
+        "outcome",
+        &OPERATION_LATENCY_BOUNDS,
     )
 }
 
@@ -336,12 +339,14 @@ fn operation_histogram(
     query: &str,
     outcomes_metric: (&str, &str),
     latency_metric: (&str, &str),
-    outcomes: [&str; 2],
+    outcomes: &[&str],
+    label_name: &str,
+    bounds: &[f64],
 ) -> rusqlite::Result<prometheus::proto::MetricFamily> {
     use prometheus::proto::{Bucket, Histogram, LabelPair, Metric, MetricFamily, MetricType};
     let counter = prometheus::IntCounterVec::new(
         Opts::new(outcomes_metric.0, outcomes_metric.1),
-        &["outcome"],
+        &[label_name],
     )
     .unwrap();
     let mut duration = MetricFamily::default();
@@ -349,8 +354,8 @@ fn operation_histogram(
     duration.set_help(latency_metric.1.into());
     duration.set_field_type(MetricType::HISTOGRAM);
     let mut statement = db.prepare_cached(query)?;
-    for outcome in outcomes {
-        let mut buckets = [0u64; OPERATION_LATENCY_BOUNDS.len() + 1];
+    for &outcome in outcomes {
+        let mut buckets = vec![0u64; bounds.len() + 1];
         let mut seconds = 0.0;
         let mut rows = statement.query([outcome])?;
         while let Some(row) = rows.next()? {
@@ -366,8 +371,9 @@ fn operation_histogram(
         histogram.set_sample_sum(seconds);
         let mut cumulative = 0;
         histogram.set_bucket(
-            OPERATION_LATENCY_BOUNDS
-                .into_iter()
+            bounds
+                .iter()
+                .copied()
                 .zip(buckets)
                 .map(|(bound, count)| {
                     cumulative += count;
@@ -379,7 +385,7 @@ fn operation_histogram(
                 .collect(),
         );
         let mut label = LabelPair::default();
-        label.set_name("outcome".into());
+        label.set_name(label_name.into());
         label.set_value(outcome.into());
         let mut metric = Metric::default();
         metric.set_label(vec![label]);
@@ -698,7 +704,9 @@ pub(crate) async fn scrape(State(db): State<Db>) -> Response {
                 "bruce_gateway_slack_image_read_duration_seconds",
                 "Slack image read latency in seconds across agent workers.",
             ),
-            ["success", "failure"],
+            &["success", "failure"],
+            "outcome",
+            &OPERATION_LATENCY_BOUNDS,
         )?;
         browser_devtools_metrics(&db, &registry)?;
         remote_sandbox_metrics(&db, &registry)?;
@@ -715,7 +723,9 @@ pub(crate) async fn scrape(State(db): State<Db>) -> Response {
                 "bruce_gateway_remote_sandbox_ssh_duration_seconds",
                 "Remote sandbox SSH call latency in seconds.",
             ),
-            ["success", "failure"],
+            &["success", "failure"],
+            "outcome",
+            &OPERATION_LATENCY_BOUNDS,
         )?;
         configuration_access_metrics(&db, &registry)?;
         connector_proposal_metrics(&db, &registry)?;
@@ -729,7 +739,12 @@ pub(crate) async fn scrape(State(db): State<Db>) -> Response {
             );
         }
         let mut worker_metrics = websocket::gather(&db)?;
-        worker_metrics.extend([discovery, slack_images, remote_ssh]);
+        worker_metrics.extend([
+            discovery,
+            slack_images,
+            remote_ssh,
+            turn_timing::gather(&db, &registry)?,
+        ]);
         Ok::<_, rusqlite::Error>((registry, worker_metrics))
     })
     .await

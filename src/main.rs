@@ -485,13 +485,10 @@ fn slack_endpoint() -> Result<String, std::num::ParseIntError> {
 async fn worker(
     app: Arc<App>,
     token: String,
+    endpoint: String,
+    client: reqwest::Client,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let db = app.db.clone();
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(15))
-        .redirect(reqwest::redirect::Policy::none())
-        .build()?;
-    let endpoint = slack_endpoint()?;
     let slack = slack_api::SlackApi::new(endpoint.clone(), token.clone())?;
     loop {
         let agent = app.clone();
@@ -611,10 +608,13 @@ async fn worker(
             }
             let d = db.clone();
             tokio::task::spawn_blocking(move || {
-                d.lock().expect("db lock").execute(
+                let connection = d.lock().expect("db lock");
+                connection.execute(
                     "UPDATE outbox SET state=?1,receipt=?2 WHERE id=?3",
                     params![state, receipt, id],
-                )
+                )?;
+                metrics::turn_timing::delivery(&connection, id, state == "sent");
+                Ok::<_, rusqlite::Error>(())
             })
             .await??;
         } else {
@@ -859,7 +859,11 @@ async fn slack_runtime(
             } => Some(next),
             result = async {
                 if token.is_empty() { std::future::pending().await }
-                else { worker(application.clone(),token.to_owned()).await }
+                else { worker(application.clone(),token.to_owned(),slack_endpoint()?,
+                    reqwest::Client::builder()
+                        .timeout(Duration::from_secs(15))
+                        .redirect(reqwest::redirect::Policy::none())
+                        .build()?).await }
             } => { diagnostics::check("gateway", "outbox", result)?; None },
             result = async {
                 if token.is_empty() { std::future::pending().await }
@@ -899,6 +903,71 @@ mod tests {
             slack_app_id: None,
         }
     }
+    #[tokio::test]
+    async fn slack_delivery_worker_reports_timing_on_primary_scrape() {
+        let app = Arc::new(app());
+        {
+            let db = app.db.lock().unwrap();
+            turns::enqueue(&db, "D1", "1.0", "fixture", None, None).unwrap();
+            let turn = db.last_insert_rowid();
+            for text in ["success", "failure"] {
+                automations::queue_message_with_timing(
+                    &db,
+                    Some(turn),
+                    ("D1", "1.0"),
+                    text,
+                    None,
+                    None,
+                    Some("final"),
+                )
+                .unwrap();
+            }
+        }
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let fixture = Router::new().route(
+            "/chat.postMessage",
+            axum::routing::post(|axum::Json(body): axum::Json<Value>| async move {
+                axum::Json(if body["text"] == "success" {
+                    json!({"ok":true,"ts":"2.0"})
+                } else {
+                    json!({"ok":false,"error":"channel_not_found"})
+                })
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, fixture).await.unwrap() });
+        let delivery = tokio::spawn(worker(
+            app.clone(),
+            "fixture".into(),
+            endpoint,
+            reqwest::Client::builder().no_proxy().build().unwrap(),
+        ));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let response = metrics::scrape(State(app.db.clone())).await;
+                let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+                    .await
+                    .unwrap();
+                let scrape = std::str::from_utf8(&bytes).unwrap();
+                if scrape.contains(
+                    "bruce_gateway_turn_latency_seconds_count{phase=\"delivery_failed\"} 1",
+                ) {
+                    for phase in ["first_delivered", "final_delivered"] {
+                        assert!(scrape.contains(&format!(
+                            "bruce_gateway_turn_latency_seconds_count{{phase=\"{phase}\"}} 1"
+                        )));
+                    }
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .unwrap();
+        delivery.abort();
+        server.abort();
+    }
+
     fn event(id: &str, user: &str, thread: &str, text: &str) -> Envelope {
         serde_json::from_value(json!({"type":"event_callback","team_id":"T1","event_id":id,"event":{"type":"message","user":user,"channel":"D1","channel_type":"im","ts":"1.0","thread_ts":thread,"text":text}})).unwrap()
     }
