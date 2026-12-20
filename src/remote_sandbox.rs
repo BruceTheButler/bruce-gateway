@@ -8,6 +8,7 @@ pub const GRANTS: &str = "remote_sandbox_grants";
 // Allow one JSON/base64 frame per captured byte in the worst case, plus terminal status.
 const STREAM_WIRE_LIMIT: usize = 2 * crate::executor::OUTPUT_LIMIT * 48 + 4096;
 const CONTROL_WIRE_LIMIT: usize = 200_000;
+const HELPER_READY: &[u8] = b"BRUCE_HELPER_READY\n";
 const HELPER: &[u8] = include_bytes!("remote_sandbox_helper.py");
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -216,7 +217,6 @@ async fn ssh_process(
             "-F",
             "/dev/null",
             "-T",
-            "-oLogLevel=VERBOSE",
             "-oBatchMode=yes",
             "-oIdentitiesOnly=yes",
             "-oIdentityAgent=none",
@@ -290,6 +290,7 @@ async fn ssh_process(
     };
     let stderr = String::from_utf8_lossy(&errors);
     let stderr_limit_exceeded = errors.len() > 8192;
+    let helper_ready = output.starts_with(HELPER_READY);
     let (reason, exit_code, io_error) = match collected {
         Err(_) => ("ssh_operation_timeout", None, None),
         Ok(Err(error)) => ("ssh_io_failed", None, Some(error)),
@@ -297,7 +298,12 @@ async fn ssh_process(
             let code = status.code();
             let reason = match code {
                 _ if output.len() > limit || stderr_limit_exceeded => "remote_response_too_large",
-                Some(0) => return Ok(output),
+                Some(0) => {
+                    if helper_ready {
+                        output.drain(..HELPER_READY.len());
+                    }
+                    return Ok(output);
+                }
                 Some(255) if stderr.contains("Host key verification failed") => {
                     "ssh_host_key_rejected"
                 }
@@ -311,12 +317,8 @@ async fn ssh_process(
             (reason, code, None)
         }
     };
-    // OpenSSH emits this verbose diagnostic at authentication, before it runs
-    // the remote command. Later stderr can include remote helper output.
-    let authenticated = stderr
-        .lines()
-        .any(|line| line.starts_with("Authenticated to "));
-    if !authenticated && matches!(exit_code, None | Some(255)) {
+    // Older helpers send no ready marker, but a response proves they started.
+    if !helper_ready && output.is_empty() {
         crate::diagnostics::detail(
             "remote_sandbox",
             "ssh",

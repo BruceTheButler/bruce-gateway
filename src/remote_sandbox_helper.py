@@ -175,6 +175,7 @@ if __name__ == "__main__":
     if len(sys.argv) == 2:
         supervise(ROOT / sys.argv[1])
     else:
+        print("BRUCE_HELPER_READY", flush=True)
         response = dispatch(json.load(sys.stdin))
         if response is not None:
             send(response)
