@@ -224,12 +224,12 @@ async fn serve_request(
         Ok(policy) => policy,
     };
     if policy == ToolPolicy::RequireApproval
-        && let Err((reason, _)) =
+        && let Err((reason, message)) =
             crate::approvals::approve_native_call(&state.db, origin, tool, &args).await
     {
         crate::diagnostics::event("codex_resources", tool, reason);
         crate::metrics::record_mcp_tool_result(&state.db, "upstream_failure");
-        return error(-32000, "Resource access was not approved");
+        return error(-32000, message);
     }
     let mut result = crate::mcp::resource_call_with_policy(
         &state.db,
@@ -254,6 +254,46 @@ async fn serve_request(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn imessage_resource_approval_explains_unavailable_destination() {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        crate::init(&db).unwrap();
+        crate::model::write_setting(
+            &db,
+            "tool_policies",
+            r#"{"read_mcp_resource":{"decision":"require_approval"}}"#,
+        )
+        .unwrap();
+        let db = Arc::new(std::sync::Mutex::new(db));
+        let mut connector = crate::mcp::Server::default();
+        connector.name = "fixture".into();
+        let connectors = Arc::new(vec![connector]);
+        let bridge = crate::diagnostics::TURN
+            .scope(
+                752,
+                Bridge::start(&db, (crate::imessage::CHANNEL, "thread"), &connectors),
+            )
+            .await
+            .unwrap();
+        let server = &bridge.servers["fixture"];
+        let response = reqwest::Client::builder().no_proxy().build().unwrap()
+            .post(server["url"].as_str().unwrap())
+            .header("authorization", server["http_headers"]["Authorization"].as_str().unwrap())
+            .json(&json!({"jsonrpc":"2.0","id":2,"method":"resources/read","params":{"uri":"test://fixture/item"}}))
+            .send().await.unwrap().json::<Value>().await.unwrap();
+        assert_eq!(
+            response["error"]["message"],
+            "Approval is required. Request this action in a conversation that supports approvals."
+        );
+        let c = db.lock().unwrap();
+        assert_eq!(
+            c.query_row("SELECT count(*) FROM outbox", [], |row| row
+                .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+    }
 
     #[tokio::test]
     async fn rejected_bridge_request_records_failure() {

@@ -702,6 +702,7 @@ pub(crate) async fn scrape(State(db): State<Db>) -> Response {
         )?;
         browser_devtools_metrics(&db, &registry)?;
         remote_sandbox_metrics(&db, &registry)?;
+        crate::imessage::metrics(&db, &registry)?;
         let remote_ssh = operation_histogram(
             &db,
             &registry,

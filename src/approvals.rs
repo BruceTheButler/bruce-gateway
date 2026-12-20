@@ -85,7 +85,18 @@ pub(crate) fn propose_setting(
     Ok(result)
 }
 
-fn voice_delivery_available(db: &Connection) -> rusqlite::Result<bool> {
+const APPROVAL_DESTINATION_REQUIRED: &str =
+    "Approval is required. Request this action in a conversation that supports approvals.";
+
+fn approval_destination_required(channel: &str) -> Option<&'static str> {
+    match channel {
+        crate::voice::ORIGIN => Some("voice_delivery_unavailable"),
+        crate::imessage::CHANNEL => Some("imessage_delivery_unavailable"),
+        _ => None,
+    }
+}
+
+fn scheduled_approval_destination_available(db: &Connection) -> rusqlite::Result<bool> {
     db.query_row(
         "SELECT EXISTS(SELECT 1 FROM updates u
          JOIN automation_runs run ON run.id=u.automation_run
@@ -111,11 +122,11 @@ pub fn queue_config(
         crate::diagnostics::event("approval", "request", "human_approval_unavailable");
         return Ok(json!({"error":"Human approval is unavailable for agent requests."}));
     }
-    if channel == crate::voice::ORIGIN && !voice_delivery_available(tx)? {
-        crate::diagnostics::event("approval", "request", "voice_delivery_unavailable");
-        return Ok(
-            json!({"error":"Approval is required. Request this action in a conversation that supports approvals."}),
-        );
+    if let Some(reason) = approval_destination_required(channel)
+        && !scheduled_approval_destination_available(tx)?
+    {
+        crate::diagnostics::event("approval", "request", reason);
+        return Ok(json!({"error": APPROVAL_DESTINATION_REQUIRED}));
     }
     let text = if key == GIT_PUSH {
         format!("Approval requested: push commit {proposed} to {label}")
@@ -691,18 +702,16 @@ async fn await_call_approval(
             "Human approval is unavailable for agent requests.",
         ));
     }
-    if channel == crate::voice::ORIGIN {
-        let available = voice_delivery_available(&db.lock().expect("db lock")).map_err(|_| {
-            (
-                "approval_delivery_lookup_failed",
-                "Could not check the Slack approval destination.",
-            )
-        })?;
+    if let Some(reason) = approval_destination_required(channel) {
+        let available = scheduled_approval_destination_available(&db.lock().expect("db lock"))
+            .map_err(|_| {
+                (
+                    "approval_delivery_lookup_failed",
+                    "Could not check the Slack approval destination.",
+                )
+            })?;
         if !available {
-            return Err((
-                "voice_delivery_unavailable",
-                "Approval is required. Request this action in a conversation that supports approvals.",
-            ));
+            return Err((reason, APPROVAL_DESTINATION_REQUIRED));
         }
     }
     if !approval_text_fits(text) {
@@ -1375,4 +1384,33 @@ mod tests {
             commit
         );
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn scheduled_imessage_approval_uses_its_explicit_slack_destination() {
+    let mut c = Connection::open_in_memory().unwrap();
+    crate::init(&c).unwrap();
+    c.execute_batch(
+        "INSERT INTO updates(id,agent_id,channel,thread,request,state)
+         VALUES (1,gateway_agent(),'imessage','thread','fixture','running');
+         INSERT INTO automation_runs(id,job_id,job_name,destination)
+         VALUES (1,1,'fixture','CRESULT');
+         UPDATE updates SET automation_run=1 WHERE id=1;",
+    )
+    .unwrap();
+    let tx = c.transaction().unwrap();
+    let result = crate::diagnostics::TURN
+        .scope(1, async {
+            queue_config(&tx, ("imessage", "thread"), "model", "Model", "old", "new")
+        })
+        .await
+        .unwrap();
+    assert!(result["approval_id"].is_i64());
+    assert_eq!(
+        tx.query_row("SELECT channel FROM outbox", [], |row| row
+            .get::<_, String>(0))
+            .unwrap(),
+        "CRESULT"
+    );
 }

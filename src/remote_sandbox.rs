@@ -204,15 +204,13 @@ async fn ssh(
     result
 }
 
-async fn ssh_process(
-    turn: i64,
+fn spawn_ssh(
     target: &Target,
     identity: &Identity,
     remote: &str,
-    input: &[u8],
-    streaming: bool,
-) -> Result<Vec<u8>, &'static str> {
-    let mut child = tokio::process::Command::new("ssh")
+    stderr: Stdio,
+) -> std::io::Result<tokio::process::Child> {
+    tokio::process::Command::new("ssh")
         .args([
             "-F",
             "/dev/null",
@@ -243,18 +241,88 @@ async fn ssh_process(
         .arg(remote)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stderr(stderr)
         .kill_on_drop(true)
         .spawn()
-        .map_err(|error| {
-            crate::diagnostics::detail(
-                "remote_sandbox",
-                "ssh",
-                "ssh_spawn_failed",
-                format_args!("turn_id={turn} error={error:?}"),
-            );
-            "ssh_spawn_failed"
-        })?;
+}
+
+pub(crate) struct MessageSession {
+    pub child: tokio::process::Child,
+    identity: Identity,
+    target: Target,
+}
+
+impl MessageSession {
+    pub(crate) fn check_access(&self, db: &crate::Db, id: &str) -> Result<(), &'static str> {
+        let target = current_connection(db, id, &self.target)?;
+        let current = key(&db.lock().expect("db lock"), &target)?;
+        let initial = std::fs::read_to_string(self.identity.0.join("key"))
+            .map_err(|_| "identity_read_failed")?;
+        if initial.trim_end() != current.trim_end() || target.python != self.target.python {
+            return Err("ssh_connection_changed");
+        }
+        Ok(())
+    }
+}
+
+fn message_spawn_failure(error: std::io::Error) -> &'static str {
+    crate::diagnostics::detail(
+        "imessage",
+        "ssh_spawn",
+        "ssh_spawn_failed",
+        format_args!(
+            "io_kind={:?} os_error={:?}",
+            error.kind(),
+            error.raw_os_error()
+        ),
+    );
+    "ssh_spawn_failed"
+}
+
+#[cfg(test)]
+#[test]
+fn imessage_ssh_spawn_failure_reports_missing_executable() {
+    let error = std::process::Command::new("/nonexistent/bruce-ssh-fixture")
+        .spawn()
+        .unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+    assert_eq!(message_spawn_failure(error), "ssh_spawn_failed");
+}
+
+pub(crate) fn message_session(db: &crate::Db, id: &str) -> Result<MessageSession, &'static str> {
+    let target: Target =
+        serde_json::from_value(resolve(db, id)?).map_err(|_| "invalid_target_settings")?;
+    let identity = identity(db, &target)?;
+    let python = target.python.as_deref().unwrap_or("python3");
+    // Only the bundled helper is interpreted by the remote shell.
+    let code = include_str!("imessage_helper.py").replace(char::from(39), "'\"'\"'");
+    let command = format!("exec {python} -u -c '{code}'");
+    let child =
+        spawn_ssh(&target, &identity, &command, Stdio::piped()).map_err(message_spawn_failure)?;
+    Ok(MessageSession {
+        child,
+        identity,
+        target,
+    })
+}
+
+async fn ssh_process(
+    turn: i64,
+    target: &Target,
+    identity: &Identity,
+    remote: &str,
+    input: &[u8],
+    streaming: bool,
+) -> Result<Vec<u8>, &'static str> {
+    let mut child = spawn_ssh(target, identity, remote, Stdio::piped()).map_err(|error| {
+        crate::diagnostics::detail(
+            "remote_sandbox",
+            "ssh",
+            "ssh_spawn_failed",
+            format_args!("turn_id={turn} error={error:?}"),
+        );
+        "ssh_spawn_failed"
+    })?;
     let mut stdin = child.stdin.take().unwrap();
     let limit = if streaming {
         STREAM_WIRE_LIMIT

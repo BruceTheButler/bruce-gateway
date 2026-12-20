@@ -127,13 +127,13 @@ pub(crate) fn disconnect(db: &mut Connection, agent: &str) -> rusqlite::Result<(
 fn invalidate_delivery(tx: &rusqlite::Transaction<'_>, agent: &str) -> rusqlite::Result<()> {
     tx.execute(
         "UPDATE config_approvals SET status='stale' WHERE status IN ('pending','authorized')
-         AND outbox_id IN (SELECT id FROM outbox WHERE agent_id=?1)",
-        [agent],
+         AND outbox_id IN (SELECT id FROM outbox WHERE agent_id=?1 AND channel<>?2)",
+        params![agent, crate::imessage::CHANNEL],
     )?;
     tx.execute(
         "UPDATE outbox SET state=CASE WHEN state='sending' THEN 'unknown' ELSE 'failed' END
-         WHERE agent_id=?1 AND state IN ('pending','sending')",
-        [agent],
+         WHERE agent_id=?1 AND channel<>?2 AND state IN ('pending','sending')",
+        params![agent, crate::imessage::CHANNEL],
     )?;
     tx.execute(
         "UPDATE inbox SET done=1 WHERE agent_id=?1 AND done=0",
@@ -141,10 +141,45 @@ fn invalidate_delivery(tx: &rusqlite::Transaction<'_>, agent: &str) -> rusqlite:
     )?;
     tx.execute(
         "UPDATE updates SET state='cancelled' WHERE agent_id=?1
-         AND channel NOT IN ('',?2) AND state IN ('queued','running','cancelling')",
-        params![agent, crate::voice::ORIGIN],
+         AND channel NOT IN ('',?2,?3) AND state IN ('queued','running','cancelling')",
+        params![agent, crate::voice::ORIGIN, crate::imessage::CHANNEL],
     )?;
     Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn slack_invalidation_leaves_imessage_in_progress() {
+    let mut c = rusqlite::Connection::open_in_memory().unwrap();
+    crate::init(&c).unwrap();
+    c.execute_batch(
+        "INSERT INTO updates(agent_id,channel,thread,request,state)
+            VALUES ('test-agent','imessage','thread','hello','queued');
+        INSERT INTO outbox(agent_id,channel,thread,text,state)
+            VALUES ('test-agent','imessage','thread','reply','sending'),
+                   ('test-agent','C1','thread','slack','sending');",
+    )
+    .unwrap();
+    let tx = c.transaction().unwrap();
+    invalidate_delivery(&tx, "test-agent").unwrap();
+    tx.commit().unwrap();
+    assert_eq!(
+        c.query_row("SELECT state FROM updates", [], |row| row
+            .get::<_, String>(0))
+            .unwrap(),
+        "queued"
+    );
+    for (channel, state) in [("imessage", "sending"), ("C1", "unknown")] {
+        assert_eq!(
+            c.query_row(
+                "SELECT state FROM outbox WHERE channel=?1",
+                [channel],
+                |row| row.get::<_, String>(0)
+            )
+            .unwrap(),
+            state
+        );
+    }
 }
 
 fn api_request(

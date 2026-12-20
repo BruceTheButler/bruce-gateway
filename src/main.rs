@@ -30,6 +30,7 @@ mod credential_services;
 mod database;
 mod diagnostics;
 mod executor;
+mod imessage;
 mod mcp;
 mod metrics;
 mod model;
@@ -363,7 +364,7 @@ fn claim(conn: &mut Connection, app: Option<&App>) -> rusqlite::Result<Option<Ou
     {
         let mut failed = tx.prepare(
             "UPDATE outbox AS message SET state='failed'
-             WHERE message.agent_id=gateway_agent() AND message.state='pending' AND message.independent_automation_delivery=0 AND message.thread='' AND message.slack_upload_params IS NULL
+             WHERE message.agent_id=gateway_agent() AND message.state='pending' AND message.channel<>'imessage' AND message.independent_automation_delivery=0 AND message.thread='' AND message.slack_upload_params IS NULL
                AND message.id > (SELECT min(id) FROM outbox WHERE automation_run=message.automation_run AND independent_automation_delivery=0 AND progress_post IS NULL AND slack_upload_params IS NULL)
                AND EXISTS (SELECT 1 FROM outbox root
                            WHERE root.id=(SELECT min(id) FROM outbox WHERE automation_run=message.automation_run AND independent_automation_delivery=0 AND progress_post IS NULL AND slack_upload_params IS NULL)
@@ -388,7 +389,7 @@ fn claim(conn: &mut Connection, app: Option<&App>) -> rusqlite::Result<Option<Ou
                     COALESCE(message.update_ts, original.receipt),message.blocks,message.text_format,message.automation_run,message.slack_post_params,message.slack_upload_params
              FROM outbox AS message LEFT JOIN outbox AS original ON original.id=message.progress_post
              LEFT JOIN outbox AS root ON message.independent_automation_delivery=0 AND root.id=(SELECT min(id) FROM outbox WHERE automation_run=message.automation_run AND independent_automation_delivery=0 AND progress_post IS NULL AND slack_upload_params IS NULL)
-             WHERE message.agent_id=gateway_agent() AND message.state='pending'
+             WHERE message.agent_id=gateway_agent() AND message.state='pending' AND message.channel<>'imessage'
                  AND (message.progress_post IS NULL OR original.receipt IS NOT NULL)
                  AND (message.slack_upload_params IS NOT NULL OR message.thread<>'' OR root.id IS NULL OR root.id=message.id OR root.receipt IS NOT NULL)
              ORDER BY message.id LIMIT 1",
@@ -762,6 +763,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             r=slack_runtime(app.clone(), &slack_api, socket_token.as_deref(), &token)=>r?,
             _=automations::run(db.clone())=>{},
             _=mcp::refresh_periodically(&db)=>{},
+            _=imessage::run(db.clone())=>{},
             r=turns::run(db.clone(),&identity,&slack_api)=>diagnostics::check("gateway","turns",r)?,
             r=async { if secondary { std::future::pending().await } else { approvals::run_pushes(db.clone()).await } }=>diagnostics::check("gateway","pushes",r)?,
             r=tokio::signal::ctrl_c()=>r?,
@@ -846,7 +848,7 @@ async fn slack_runtime(
             binding = next;
             // A cancelled delivery may have reached Slack. Never retry it blindly.
             legacy.db.lock().expect("db lock").execute(
-                "UPDATE outbox SET state='unknown' WHERE agent_id=gateway_agent() AND state='sending'", [],
+                "UPDATE outbox SET state='unknown' WHERE agent_id=gateway_agent() AND state='sending' AND channel<>'imessage'", [],
             )?;
         } else {
             tokio::time::sleep(Duration::from_secs(2)).await;

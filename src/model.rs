@@ -439,7 +439,20 @@ const REMOTE_SANDBOX_GRANTS: Setting = Setting {
     encode: crate::remote_sandbox::encode_grants,
 };
 
+const IMESSAGE: Setting = Setting {
+    key: "imessage",
+    label: "Private iMessage connection",
+    description: "Set target to an existing remote sandbox ID and sender to the approved iMessage address. Null disables the connection.",
+    web_view: |_| Value::Null,
+    value_schema: |_| json!({"type":["object","null"],"required":["target","sender"],
+        "additionalProperties":false,"properties":{"target":{"type":"string"},"sender":{"type":"string"}}}),
+    default_raw: "null",
+    decode: |raw| serde_json::from_str(&raw),
+    encode: crate::imessage::encode,
+};
+
 const SETTINGS: &[Setting] = &[
+    IMESSAGE,
     REMOTE_SANDBOX_TARGETS,
     REMOTE_SANDBOX_GRANTS,
     TOOL_POLICIES,

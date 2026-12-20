@@ -161,7 +161,7 @@ pub fn queue_progress(
         [turn], |row| Ok((row.get::<_, String>(0)?,row.get::<_, String>(1)?)),
     ).optional()?;
     origin
-        .filter(|(channel, _)| channel != crate::agent_contact::ORIGIN)
+        .filter(|(channel, _)| channel != crate::agent_contact::ORIGIN && channel != crate::imessage::CHANNEL)
         .map(|(channel, thread)| {
             crate::automations::queue_message(
                 c,
