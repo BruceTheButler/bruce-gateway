@@ -82,17 +82,20 @@ fn queue_turn(db: &crate::Db, script_turn: i64, arguments: &str) -> Value {
             ("failed", json!({"error":reason}))
         }
     };
-    if db
-        .lock()
-        .expect("db lock")
-        .execute(
-            "INSERT INTO automation_script_metrics VALUES (?1,1)
+    if let Err(error) = db.lock().expect("db lock").execute(
+        "INSERT INTO automation_script_metrics VALUES (?1,1)
          ON CONFLICT(outcome) DO UPDATE SET count=count+1",
-            [format!("enqueue_{outcome}")],
-        )
-        .is_err()
-    {
-        crate::diagnostics::event("automation", "enqueue_agent_turn", "metrics_database_error");
+        [format!("enqueue_{outcome}")],
+    ) {
+        crate::diagnostics::detail(
+            "automation",
+            "enqueue_agent_turn",
+            "metrics_database_error",
+            format_args!(
+                "sqlite_code={:?}",
+                error.sqlite_error().map(|code| code.extended_code)
+            ),
+        );
     }
     response
 }
@@ -297,6 +300,22 @@ mod tests {
         db.lock()
             .unwrap()
             .execute_batch("DROP TRIGGER fail_followup")
+            .unwrap();
+        db.lock()
+            .unwrap()
+            .execute_batch(
+                "CREATE TEMP TRIGGER fail_counter BEFORE INSERT ON automation_script_metrics
+             BEGIN SELECT RAISE(ABORT, 'private-metric-test-marker'); END;",
+            )
+            .unwrap();
+        crate::diagnostics::TURN
+            .scope(1, async {
+                assert_eq!(queue_turn(&db, 1, "{}")["error"], "invalid_arguments");
+            })
+            .await;
+        db.lock()
+            .unwrap()
+            .execute_batch("DROP TRIGGER fail_counter")
             .unwrap();
         let identity = crate::behavior::SlackIdentity::default();
         let slack = SlackTurn {
