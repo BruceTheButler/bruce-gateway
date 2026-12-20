@@ -150,6 +150,13 @@ default to `Authorization`. Cookie credentials use per-request cookie matching
 and can use a `session_check` to renew the session. Existing settings can still
 supply the header name and session check under their old `authentication` field.
 
+The HTTP tool returns JSON or plain text. A GET with header-based
+authentication can follow one redirect to a public HTTPS destination on port
+443. The download uses a fresh request without the original authentication
+headers, and DNS results are checked before connecting. Cookie and query
+credentials retain the original redirect behavior. Plain-text downloads use
+the request timeout without the JSON response size limit.
+
 The credential request counter also records Settings SSH key generation under
 `transport="generate_ssh_key"`. Agent enrollment and public-key retrieval
 use `enroll_ssh_key` and `get_ssh_public_key`, respectively.

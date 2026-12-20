@@ -1,4 +1,5 @@
 mod certificate;
+mod redirect;
 mod websocket;
 
 use crate::auth::AccountSecret;
@@ -301,7 +302,7 @@ pub fn valid_cookie_seed(value: &str) -> bool {
 
 pub fn tool() -> Value {
     json!({"type":"function","name":"authenticated_http",
-        "description":"List authenticated HTTP connections available to this agent, or make an allowed JSON request or use a configured WebSocket. Credentials are selected by the gateway.",
+        "description":"List authenticated HTTP connections available to this agent, or make an allowed HTTP request for JSON or plain text or use a configured WebSocket. Credentials are selected by the gateway.",
         "inputSchema":{"type":"object","required":["action"],"additionalProperties":false,"properties":{
             "action":{"enum":["list","request"]},"connection":{"type":"string"},"method":{"type":"string"},
             "path":{"type":"string","description":"Relative API path beginning with /, without a query string"},
@@ -726,12 +727,25 @@ async fn send_with_query_credential(
         }
         (stage, reason)
     };
-    let mut response = request
+    let request = request
         .timeout(Duration::from_secs(timeout_seconds))
-        .header(reqwest::header::ACCEPT, "application/json")
-        .send()
-        .await
-        .map_err(classify)?;
+        .header(reqwest::header::ACCEPT, "application/json");
+    let redirect_allowed = stage == "request"
+        && query_secret.is_none()
+        && cookies.is_none()
+        && request
+            .try_clone()
+            .and_then(|request| request.build().ok())
+            .is_some_and(|request| request.method() == Method::GET);
+    let mut response = request.send().await.map_err(classify)?;
+    if redirect_allowed && response.status().is_redirection() {
+        response = redirect::download(&response, timeout_seconds)
+            .await
+            .inspect_err(|reason| {
+                crate::diagnostics::event("authenticated_http", "redirect", reason)
+            })
+            .map_err(|reason| ("redirect", reason))?;
+    }
     let status = response.status();
     if !status.is_success() {
         let reason = if status.is_redirection() {
@@ -758,6 +772,25 @@ async fn send_with_query_credential(
                 crate::diagnostics::event("authenticated_http", stage, "set_cookie_rejected");
             }
         }
+    }
+    let plain_text = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| {
+            value
+                .split(';')
+                .next()
+                .is_some_and(|media| media.trim().eq_ignore_ascii_case("text/plain"))
+        });
+    if plain_text && stage == "request" {
+        let body = response.text().await.map_err(classify)?;
+        if query_secret.is_some_and(|secret| {
+            response_echoes_query_credential(&Value::String(body.clone()), secret)
+        }) {
+            return Err((stage, "upstream_echoed_query_credential"));
+        }
+        return Ok(json!({"status":status.as_u16(),"body":body}));
     }
     let mut raw = Vec::new();
     while let Some(chunk) = response.chunk().await.map_err(classify)? {
@@ -971,6 +1004,35 @@ mod tests {
             200
         );
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn downloads_accept_large_text_and_reject_private_redirects() {
+        use axum::{Router, response::IntoResponse, routing::get};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let routes = Router::new()
+            .route("/log", get(|| async { "x".repeat(LIMIT + 1) }))
+            .route(
+                "/redirect",
+                get(|| async {
+                    (
+                        axum::http::StatusCode::FOUND,
+                        [(axum::http::header::LOCATION, "https://127.0.0.1/log")],
+                    )
+                        .into_response()
+                }),
+            );
+        let server = tokio::spawn(async move { axum::serve(listener, routes).await });
+        let request = |path| client().unwrap().get(format!("{origin}{path}"));
+        let log = send(request("/log"), "request", None, 5).await.unwrap();
+        assert_eq!(log["body"].as_str().unwrap().len(), LIMIT + 1);
+        assert_eq!(
+            send(request("/redirect"), "request", None, 5).await,
+            Err(("redirect", "redirect_non_public_address"))
+        );
+        server.abort();
     }
 
     #[tokio::test]
