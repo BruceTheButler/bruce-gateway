@@ -114,7 +114,11 @@ pub(super) fn connection(
     Ok((String::new(), service.kind.name()))
 }
 
-fn target(db: &Connection, connector: &str, context: Context) -> ResultWeb<(String, &'static str)> {
+pub(super) fn target(
+    db: &Connection,
+    connector: &str,
+    context: Context,
+) -> ResultWeb<(String, &'static str)> {
     let agent = context.agent.unwrap_or_else(crate::agents::id);
     if !crate::agents::configured_ids()
         .map_err(|_| CONNECTION_UNAVAILABLE)?
@@ -138,11 +142,14 @@ pub(super) async fn status(
             let db = web.app.db.lock().expect("db lock");
             let agent = context.agent.clone().unwrap_or_else(crate::agents::id);
             let (endpoint, kind) = target(&db, &connector, context)?;
+            let setup_adapter = crate::credential_services::lookup(&db, &agent, &connector)
+                .map_err(|_| DATABASE)?
+                .is_some_and(|service| service.setup_adapter.is_some());
             let accounts =
                 crate::auth::account_access(&db, &connector, &endpoint).map_err(|_| DATABASE)?;
             let agents = crate::agents::configured_ids().map_err(|_| CONNECTION_UNAVAILABLE)?;
             Ok(
-                Json(json!({"email":claims.email,"agents":agents,"accounts":accounts,"kind":kind,"agent":agent}))
+                Json(json!({"email":claims.email,"agents":agents,"accounts":accounts,"kind":kind,"agent":agent,"interactive_setup":setup_adapter}))
                     .into_response(),
             )
         }

@@ -38,6 +38,8 @@ pub struct Service {
     pub kind: Kind,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub oauth: Option<Profile>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub setup_adapter: Option<String>,
 }
 
 pub fn valid_name(name: &str) -> bool {
@@ -52,7 +54,8 @@ pub fn schema(_: &[String]) -> Value {
     json!({"type":"object","propertyNames":{"pattern":"^[A-Za-z0-9_-]{1,64}$"},"additionalProperties":{
         "type":"object","additionalProperties":false,"required":["kind"],"properties":{
             "kind":{"enum":["bearer","password","header","cookies","ssh_key","oauth"]},
-            "oauth":crate::oauth::schema()
+            "oauth":crate::oauth::schema(),
+            "setup_adapter":{"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"}
         }
     }})
 }
@@ -63,6 +66,13 @@ pub fn encode(value: Value, _: &[String]) -> Result<String, &'static str> {
     for (name, service) in &services {
         if !valid_name(name) {
             return Err("invalid_credential_service_name");
+        }
+        if service
+            .setup_adapter
+            .as_ref()
+            .is_some_and(|name| service.kind != Kind::Cookies || !valid_name(name))
+        {
+            return Err("invalid_setup_adapter");
         }
         match (&service.kind, &service.oauth) {
             (Kind::OAuth, Some(profile)) => profile.validate()?,

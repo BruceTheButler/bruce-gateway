@@ -7,6 +7,9 @@ const notice = node('notice');
 const context = new URLSearchParams(location.search);
 const oauthUrl = '/settings/api/accounts/' + encodeURIComponent(connector) + '/oauth' + location.search;
 let model;
+let adapterAttempt;
+const adapterForm = node('adapter-form');
+const setupUrl = '/settings/api/accounts/' + encodeURIComponent(connector) + '/setup' + location.search;
 node('heading').textContent = connector + ' accounts';
 
 function choices(container) {
@@ -43,7 +46,9 @@ function selectAccount() {
   node('authorized-key-label').hidden = true;
   node('authorized-key').value = '';
   node('cookies').value = '';
-  node('cookies').required = !account && model.kind === 'cookies';
+  node('cookies').required = !account && model.kind === 'cookies' && !model.interactive_setup;
+  node('connect-adapter').hidden = !model.interactive_setup;
+  node('connect-adapter').textContent = account ? 'Reconnect' : 'Connect account';
   const oauth = model.kind === 'oauth';
   if (oauth) node('secret').required = false;
   node('save-account').hidden = oauth && !account;
@@ -117,6 +122,73 @@ async function connectOAuth() {
   } catch(error) { notice.textContent = error.message; }
   finally { button.disabled = false; }
 }
+function closeAdapter() {
+  adapterAttempt = undefined;
+  node('adapter-fields').replaceChildren();
+  adapterForm.hidden = true;
+  form.hidden = false;
+}
+
+async function setupAccount(payload) {
+  const response = await fetch(setupUrl, {
+    method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(payload),
+  });
+  if (!response.ok) throw new Error('Could not complete sign-in. Start again to retry.');
+  return response.json();
+}
+
+async function advanceAdapter(payload) {
+  const result = await setupAccount(payload);
+  if (result.status === 'complete') {
+    closeAdapter();
+    await load(result.account);
+    notice.textContent = 'Account connected.';
+    return;
+  }
+  adapterAttempt = result.attempt;
+  node('adapter-fields').replaceChildren(...result.fields.map(field => {
+    const label = document.createElement('label');
+    const input = Object.assign(document.createElement('input'), {
+      type: field.masked ? 'password' : 'text', required: true, maxLength: 2048,
+    });
+    input.dataset.field = field.name;
+    label.append(document.createTextNode(field.label), input);
+    return label;
+  }));
+  form.hidden = true;
+  adapterForm.hidden = false;
+  node('adapter-fields').querySelector('input').focus();
+}
+
+node('connect-adapter').addEventListener('click', async event => {
+  if (!form.reportValidity()) return;
+  const button = event.currentTarget;
+  button.disabled = true;
+  try { await advanceAdapter({action: 'start', access: access()}); }
+  catch (error) { closeAdapter(); notice.textContent = error.message; }
+  finally { button.disabled = false; }
+});
+
+adapterForm.addEventListener('submit', async event => {
+  event.preventDefault();
+  const buttons = [node('continue-adapter'), node('cancel-adapter')];
+  buttons.forEach(button => button.disabled = true);
+  try {
+    const inputs = node('adapter-fields').querySelectorAll('input');
+    const fields = Object.fromEntries([...inputs].map(input => [input.dataset.field, input.value]));
+    node('adapter-fields').replaceChildren();
+    await advanceAdapter({action: 'continue', attempt: adapterAttempt, fields});
+  } catch (error) { closeAdapter(); notice.textContent = error.message; }
+  finally { buttons.forEach(button => button.disabled = false); }
+});
+
+node('cancel-adapter').addEventListener('click', async () => {
+  const attempt = adapterAttempt;
+  closeAdapter();
+  try { await setupAccount({action: 'cancel', attempt}); }
+  catch (error) { notice.textContent = error.message; }
+});
+
 node('oauth-client-form').addEventListener('submit', async event => {
   event.preventDefault();
   const input = node('oauth-client-secret');

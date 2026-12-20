@@ -1,3 +1,4 @@
+mod cookie_setup;
 mod managed;
 mod oauth;
 mod overview;
@@ -120,6 +121,9 @@ pub struct Web {
     client: reqwest::Client,
     keys: Arc<Mutex<Option<CachedKeys>>>,
     oauth: Arc<Mutex<oauth::PendingFlows>>,
+    cookie_setup: Arc<Mutex<cookie_setup::Attempts>>,
+    #[cfg(test)]
+    setup_test_directory: Option<std::path::PathBuf>,
     voice_directory: Option<std::path::PathBuf>,
 }
 
@@ -162,6 +166,9 @@ impl Web {
                 .build()?,
             keys: Arc::default(),
             oauth: Arc::default(),
+            cookie_setup: Arc::default(),
+            #[cfg(test)]
+            setup_test_directory: None,
             voice_directory: None,
         })
     }
@@ -213,6 +220,10 @@ impl Web {
                 axum::routing::post(oauth::start).put(oauth::save_client_secret),
             )
             .route(oauth::CALLBACK, get(oauth::callback))
+            .route(
+                "/settings/api/accounts/{connector}/setup",
+                axum::routing::post(cookie_setup::setup),
+            )
             .route(
                 "/settings/api/accounts/{connector}",
                 get(managed::status)
@@ -1237,6 +1248,18 @@ mod tests {
             .clone()
             .with_voice_directory(Some(workers.path().to_owned()));
         state.client = web.client.clone();
+        state.setup_test_directory = Some(workers.path().to_owned());
+        let fixture_path = workers.path().join("fixture-setup");
+        std::fs::write(&fixture_path, r#"#!/bin/sh
+echo '{"status":"input","fields":[{"name":"proof","label":"Fixture proof","masked":true}]}'
+IFS= read -r input
+case "$input" in
+  *accept-fixture*) echo '{"status":"complete","cookie_seed":"[\"fixture=private-cookie; Path=/\"]"}' ;;
+  *) exit 12 ;;
+esac
+"#).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&fixture_path, std::fs::Permissions::from_mode(0o700)).unwrap();
         let server = tokio::spawn(state.serve(local));
         let url = format!("http://{address}/settings/api/overview");
         let response = web.client.get(&url).send().await.unwrap();
@@ -1281,7 +1304,7 @@ mod tests {
             .unwrap()
             .execute(
                 "INSERT INTO settings VALUES ('credential_services', ?1)",
-                [json!({"fixture_oauth":{"kind":"oauth","oauth":{
+                [json!({"fixture_cookie":{"kind":"cookies","setup_adapter":"fixture-setup"},"fixture_oauth":{"kind":"oauth","oauth":{
                     "authorization_url":"https://login.example/authorize",
                     "token_url":"https://login.example/token",
                     "client_id":"fixture-client","scopes":["email"]
@@ -1312,6 +1335,48 @@ mod tests {
                     .contains("fixture-client-secret")
             );
         }
+        let setup_url = format!("http://{address}/settings/api/accounts/fixture_cookie/setup");
+        let setup_request = |body| {
+            web.client
+                .post(&setup_url)
+                .header("cf-access-jwt-assertion", assertion)
+                .header(header::ORIGIN, "https://settings.example.com")
+                .json(&body)
+        };
+        for (proof, status) in [
+            ("accept-fixture", StatusCode::OK),
+            ("reject-fixture", StatusCode::BAD_GATEWAY),
+        ] {
+            let start: Value = setup_request(json!({"action":"start","access":{
+                "account":"","label":"Fixture account","all_agents":false,"agents":[crate::agents::id()]
+            }})).send().await.unwrap().json().await.unwrap();
+            assert_eq!(start["fields"][0]["label"], "Fixture proof", "{start}");
+            let response = setup_request(json!({"action":"continue","attempt":start["attempt"],
+                "fields":{"proof":proof}}))
+            .send()
+            .await
+            .unwrap();
+            assert_eq!(response.status(), status);
+            let body = response.text().await.unwrap();
+            assert!(!body.contains(proof) && !body.contains("private-cookie"));
+            if status == StatusCode::OK {
+                let result: Value = serde_json::from_str(&body).unwrap();
+                let db = web.app.db.lock().unwrap();
+                assert!(matches!(
+                    crate::auth::account_secret(
+                        &db,
+                        "fixture_cookie",
+                        "",
+                        &crate::agents::id(),
+                        result["account"].as_str().unwrap()
+                    )
+                    .unwrap(),
+                    Some(crate::auth::AccountSecret::Cookies { .. })
+                ));
+            } else {
+                assert!(body.contains("setup_adapter_output_closed"));
+            }
+        }
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let metrics_address = listener.local_addr().unwrap();
         let router = Router::new()
@@ -1327,6 +1392,13 @@ mod tests {
             .text()
             .await
             .unwrap();
+        for code in ["200", "502"] {
+            assert!(metrics.lines().any(|line| {
+                line.starts_with("bruce_gateway_http_requests_total{")
+                    && line.contains("route=\"/settings/api/accounts/{connector}/setup\"")
+                    && line.contains(&format!("status=\"{code}\""))
+            }));
+        }
         for code in ["200", "401", "403"] {
             assert!(
                 metrics.lines().any(

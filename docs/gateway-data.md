@@ -189,3 +189,13 @@ to its requesting agent. Attachments are copied into the recipient's
 The primary Prometheus scrape exposes
 `bruce_gateway_agent_contact_operations_total{outcome="accepted|rejected"}`
 and `bruce_gateway_agent_contact_queued` (requests).
+
+A cookie credential service can set `setup_adapter` to the name of a trusted
+executable installed under `/opt/bruce-auth` in the gateway image. Account
+Settings runs it in a short-lived subprocess. The process emits JSON lines on
+stdout with `status: "input"` and a `fields` array of `name`, `label` and
+`masked` descriptors. It reads one JSON object keyed by field name from stdin
+for each prompt. Completion emits `status: "complete"` and a `cookie_seed`
+string in the managed cookie import format. Rejection emits `status: "failed"`.
+Setup results and input values are private. Status and request duration are
+observable through the existing HTTP metrics for the account setup route.

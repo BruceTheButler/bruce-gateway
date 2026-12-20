@@ -49,9 +49,15 @@
 </fieldset>
 <div class="account-actions">
 <button type="submit" id="save-account">Save account</button>
+<button type="button" id="connect-adapter" hidden>Connect account</button>
 <button type="button" id="connect-oauth" hidden>Authorise account</button>
 <button type="button" id="delete-account" class="danger" hidden>Delete credential</button>
 </div>
+</form>
+<form id="adapter-form" autocomplete="off" hidden>
+  <div id="adapter-fields"></div>
+  <button type="submit" id="continue-adapter">Continue</button>
+  <button type="button" id="cancel-adapter">Cancel</button>
 </form>
 </section>
 </main>

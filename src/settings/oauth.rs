@@ -31,7 +31,7 @@ pub(super) struct Start {
     access: AccountAccess,
 }
 
-fn nonce() -> ResultWeb<String> {
+pub(super) fn nonce() -> ResultWeb<String> {
     let mut bytes = [0; 32];
     SystemRandom::new()
         .fill(&mut bytes)
