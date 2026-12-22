@@ -30,6 +30,7 @@ with tempfile.TemporaryDirectory() as tmp:
     env = dict(os.environ,
                PATH=tmp, FIXTURE_DOCKER_LOG=str(pathlib.Path(tmp) / "docker.jsonl"),
                HOSTNAME="fixture-gateway",
+               BRUCE_REPOS_ROOT=str(pathlib.Path(tmp) / "repo-storage"),
                BRUCE_TEST_SLACK_PORT=str(port), BRUCE_DB=db, BRUCE_BIND=f"127.0.0.1:{port}")
 
     def request(data, key=b"smoke-secret"):
@@ -157,6 +158,19 @@ with tempfile.TemporaryDirectory() as tmp:
                         const result = await tool("authenticated_http", {action: "list"});
                         if (!Array.isArray(result.connections)) throw Error("missing connections");
                         if (!tool("unregistered__fixture", {}).error) throw Error("unexpected grant");
+                        const read = tool("read_workspace_file", {path: "../fixture"});
+                        if (read.error !== "invalid_relative_path") throw Error("workspace read missing");
+                        const write = tool("write_workspace_file", {
+                            path: "fixture", base64: "fixture-private-body!"
+                        });
+                        if (write.error !== "invalid_base64") throw Error("workspace write missing");
+                        const data = "AQID".repeat(1000000);
+                        const saved = tool("write_workspace_file", {path: "photo", base64: data});
+                        if (!saved.ok || saved.byte_count !== 3000000) throw Error("photo write failed");
+                        const photo = tool("read_workspace_file", {path: "photo", encoding: "base64"});
+                        if (!photo.ok || photo.base64 !== data) throw Error("photo round trip failed");
+                        const outage = tool("write_workspace_file", {path: "fixture-docker-failure", text: "fixture-private-file-body"});
+                        if (outage.error !== "docker_daemon_unreachable") throw Error("docker failure missing");
                         """,
                         'await Promise.resolve(); throw new Error("fixture script exception");',
                     ]
@@ -185,6 +199,19 @@ with tempfile.TemporaryDirectory() as tmp:
                         "WHERE r.script IS NOT NULL AND u.state='failed'").fetchone()
                 logs = log_path.read_text()
                 assert f"component=automation stage=script outcome=script_evaluation_failed turn={failure}" in logs
+                assert 'bruce_gateway_workspace_file_operations_total{operation="read",outcome="failure"} 1' in metrics
+                assert 'bruce_gateway_workspace_file_operations_total{operation="write",outcome="failure"} 2' in metrics
+                assert "component=workspace_file stage=write outcome=invalid_base64 turn=" in logs
+                assert "fixture-private-body!" not in logs
+                assert 'bruce_gateway_workspace_file_operations_total{operation="read",outcome="success"} 1' in metrics
+                assert 'bruce_gateway_workspace_file_operations_total{operation="write",outcome="success"} 1' in metrics
+                assert "AQID" * 20 not in logs
+                assert "fixture-private-file-body" not in logs
+                assert any(
+                    "component=workspace_file stage=write outcome=subprocess_failed turn=" in line
+                    and 'exit_code=Some(125) incomplete=false stderr="Cannot connect to the Docker daemon: fixture-private-diagnostic' in line
+                    for line in logs.splitlines()
+                )
                 diagnostic, = (
                     line for line in logs.splitlines()
                     if f"stage=script_evaluate outcome=script_evaluation_failed turn={failure} " in line

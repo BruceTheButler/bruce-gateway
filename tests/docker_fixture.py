@@ -146,6 +146,22 @@ if args[-1].startswith("/usr/bin/python3 -I - <<'BRUCE_SKILL_CATALOG'"):
     assert args[-1].splitlines()[1:-1] == script.splitlines(), args
     exec(compile(script, "skill_catalog.py", "exec"))
     sys.exit(0)
+if args[-8:-5] == ["/usr/bin/python3", "-I", "-c"]:
+    interpreter, isolated, command_flag, source, operation, root, filename, size = args[-8:]
+    assert isolated == "-I" and command_flag == "-c"
+    assert operation in ("read", "write") and root in ("/workspace", "/repos")
+    assert ("--interactive" in args) == (operation == "write")
+    if filename == "fixture-docker-failure":
+        print("Cannot connect to the Docker daemon: fixture-private-diagnostic", file=sys.stderr)
+        sys.exit(125)
+    fixture_root = Path.cwd() / ("data/workspaces" if root == "/workspace" else "repo-storage") / agent
+    if filename == "fixture-review/AGENTS.md":
+        fixture = fixture_root / filename
+        fixture.parent.mkdir(parents=True, exist_ok=True)
+        fixture.write_text("Fixture repository instructions")
+    sys.exit(subprocess.run(
+        [interpreter, isolated, command_flag, source, operation, str(fixture_root), filename, size],
+    ).returncode)
 if "--interactive" in args:
     assert args[-5:-3] == ["/bin/sh", "-c"], args
     assert args[-2] == "save-generated-image"

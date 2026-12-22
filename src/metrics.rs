@@ -436,6 +436,46 @@ fn mcp_tool_result_metrics(db: &Connection, registry: &Registry) -> rusqlite::Re
     Ok(())
 }
 
+pub(crate) fn record_workspace_file(db: &Db, operation: &str, outcome: &str) {
+    if db
+        .lock()
+        .expect("db lock")
+        .execute(
+            "INSERT INTO workspace_file_metrics VALUES (?1, ?2, 1)
+         ON CONFLICT(operation, outcome) DO UPDATE SET count=count+1",
+            [operation, outcome],
+        )
+        .is_err()
+    {
+        diagnostics::event("metrics", "record_workspace_file", "sqlite_error");
+    }
+}
+
+fn workspace_file_metrics(db: &Connection, registry: &Registry) -> rusqlite::Result<()> {
+    let counter = prometheus::IntCounterVec::new(
+        Opts::new(
+            "bruce_gateway_workspace_file_operations_total",
+            "Workspace file operations across agent workers",
+        ),
+        &["operation", "outcome"],
+    )
+    .unwrap();
+    for operation in ["read", "write"] {
+        for outcome in ["success", "failure"] {
+            let count = db.query_row(
+                "SELECT COALESCE((SELECT count FROM workspace_file_metrics WHERE operation=?1 AND outcome=?2), 0)",
+                [operation, outcome],
+                |row| row.get::<_, i64>(0),
+            )?;
+            counter
+                .with_label_values(&[operation, outcome])
+                .inc_by(count as u64);
+        }
+    }
+    registry.register(Box::new(counter)).unwrap();
+    Ok(())
+}
+
 fn automation_metrics(db: &Connection, registry: &Registry) -> rusqlite::Result<()> {
     let counter = prometheus::IntCounterVec::new(
         Opts::new(
@@ -687,6 +727,7 @@ pub(crate) async fn scrape(State(db): State<Db>) -> Response {
 
         subagent_metrics(&db, &registry)?;
         mcp_tool_result_metrics(&db, &registry)?;
+        workspace_file_metrics(&db, &registry)?;
         let discovery = mcp_discovery_metrics(&db, &registry)?;
         agent_contact_metrics(&db, &registry)?;
         credential_request_metrics(&db, &registry)?;

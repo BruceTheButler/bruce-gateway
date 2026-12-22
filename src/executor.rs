@@ -21,18 +21,26 @@ fn working_directory(workdir: Option<&str>) -> Result<String> {
     }
 }
 
-async fn capture(mut stream: impl AsyncRead + Unpin, limit: usize) -> io::Result<(Vec<u8>, bool)> {
-    let mut output = Vec::new();
-    let mut truncated = false;
+async fn capture(stream: impl AsyncRead + Unpin, limit: usize) -> io::Result<Capture> {
+    let mut output = (Vec::new(), false);
+    capture_into(stream, limit, &mut output).await?;
+    Ok(output)
+}
+
+async fn capture_into(
+    mut stream: impl AsyncRead + Unpin,
+    limit: usize,
+    (output, truncated): &mut Capture,
+) -> io::Result<()> {
     let mut buf = [0; 4096];
     loop {
         let count = stream.read(&mut buf).await?;
         if count == 0 {
-            return Ok((output, truncated));
+            return Ok(());
         }
         let kept = count.min(limit - output.len());
         output.extend_from_slice(&buf[..kept]);
-        truncated |= kept < count;
+        *truncated |= kept < count;
     }
 }
 
@@ -97,6 +105,27 @@ async fn run(
     output_limit: usize,
     input: Option<std::fs::File>,
 ) -> Result<(std::process::ExitStatus, Capture, Capture)> {
+    let mut stderr = (Vec::new(), false);
+    let (status, stdout) = run_with_stderr(
+        argv,
+        workdir,
+        timeout_seconds,
+        output_limit,
+        input,
+        &mut stderr,
+    )
+    .await?;
+    Ok((status, stdout, stderr))
+}
+
+async fn run_with_stderr(
+    argv: &[&str],
+    workdir: Option<&str>,
+    timeout_seconds: Option<u32>,
+    output_limit: usize,
+    input: Option<std::fs::File>,
+    captured_stderr: &mut Capture,
+) -> Result<(std::process::ExitStatus, Capture)> {
     let dir = working_directory(workdir)?;
     let seconds = timeout_seconds.unwrap_or(120);
     let duration = format!("{seconds}s");
@@ -125,10 +154,10 @@ async fn run(
         tokio::try_join!(
             child.wait(),
             capture(stdout, output_limit),
-            capture(stderr, OUTPUT_LIMIT)
+            capture_into(stderr, OUTPUT_LIMIT, captured_stderr)
         )
     };
-    let (status, (stdout, out_cut), (stderr, err_cut)) = if seconds == 0 {
+    let (status, stdout, ()) = if seconds == 0 {
         collect.await
     } else {
         tokio::time::timeout(Duration::from_secs(u64::from(seconds) + 15), collect)
@@ -138,7 +167,7 @@ async fn run(
             })?
     }
     .inspect_err(|error| log_io("docker_cli_wait_or_capture", error))?;
-    Ok((status, (stdout, out_cut), (stderr, err_cut)))
+    Ok((status, stdout))
 }
 
 // The gateway supplies only an open image file and a generated filename.
@@ -438,6 +467,81 @@ fn workspace_token_read_outcome(
     Err(reason)
 }
 
+pub(crate) const FILE_LIMIT: usize = 4 * 1024 * 1024;
+
+pub(crate) async fn workspace_file(
+    root: &str,
+    path: &str,
+    limit: usize,
+    body: Option<Vec<u8>>,
+) -> std::result::Result<Vec<u8>, &'static str> {
+    use std::io::Write;
+    let operation = if body.is_some() { "write" } else { "read" };
+    let input = if let Some(bytes) = body {
+        let (reader, mut writer) = std::io::pipe().map_err(|_| "sandbox_pipe_failed")?;
+        // The helper checks completeness and its exit status provides the failure reason.
+        tokio::task::spawn_blocking(move || writer.write_all(&bytes));
+        Some(std::fs::File::from(std::os::fd::OwnedFd::from(reader)))
+    } else {
+        None
+    };
+    let mut stderr = (Vec::new(), false);
+    let result = run_with_stderr(
+        &[
+            "/usr/bin/python3",
+            "-I",
+            "-c",
+            include_str!("workspace_file.py"),
+            operation,
+            root,
+            path,
+            &limit.to_string(),
+        ],
+        None,
+        Some(30),
+        limit,
+        input,
+        &mut stderr,
+    )
+    .await;
+    let (status, (bytes, truncated)) = match result {
+        Ok(result) => result,
+        Err(_) => {
+            log_workspace_stderr(operation, None, true, &stderr.0);
+            return Err("sandbox_execution_failed");
+        }
+    };
+    if !status.success() {
+        log_workspace_stderr(operation, status.code(), stderr.1, &stderr.0);
+    }
+    match status.code() {
+        Some(0) if !truncated => Ok(bytes),
+        Some(0 | 24) => Err("file_exceeds_limit"),
+        Some(20) => Err("path_not_found"),
+        Some(21) => Err("permission_denied"),
+        Some(22) => Err("file_io_failed"),
+        Some(23) => Err("unsupported_file_type_or_symlink"),
+        Some(25) => Err("incomplete_input"),
+        Some(26) => Err("insufficient_storage"),
+        Some(27) => Err("read_only_filesystem"),
+        Some(124 | 137) => Err("sandbox_timeout"),
+        _ => Err(failure_class(&stderr.0)),
+    }
+}
+
+// The fixed helper sends file bytes through stdin and stdout.
+fn log_workspace_stderr(operation: &str, exit_code: Option<i32>, incomplete: bool, stderr: &[u8]) {
+    crate::diagnostics::detail(
+        "workspace_file",
+        operation,
+        "subprocess_failed",
+        format_args!(
+            "exit_code={exit_code:?} incomplete={incomplete} stderr={:?}",
+            String::from_utf8_lossy(stderr)
+        ),
+    );
+}
+
 pub async fn read_upload(path: &str) -> Result<Vec<u8>> {
     let path = path.strip_prefix("/workspace/").unwrap_or(path);
     if path.is_empty()
@@ -696,5 +800,52 @@ mod tests {
             "/workspace/--privileged"
         );
         assert!(working_directory(Some("invalid\0path")).is_err());
+    }
+}
+
+#[cfg(test)]
+mod workspace_stderr_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn interrupted_capture_preserves_stderr_already_read() {
+        use tokio::io::AsyncWriteExt;
+
+        let (mut writer, reader) = tokio::io::duplex(64);
+        writer
+            .write_all(b"partial Docker diagnostic")
+            .await
+            .unwrap();
+        let mut stderr = (Vec::new(), false);
+        let capture = capture_into(reader, OUTPUT_LIMIT, &mut stderr);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), capture)
+                .await
+                .is_err()
+        );
+        assert_eq!(stderr.0, b"partial Docker diagnostic");
+
+        struct FailingReader(bool);
+        impl AsyncRead for FailingReader {
+            fn poll_read(
+                mut self: std::pin::Pin<&mut Self>,
+                _: &mut std::task::Context<'_>,
+                buffer: &mut tokio::io::ReadBuf<'_>,
+            ) -> std::task::Poll<io::Result<()>> {
+                if std::mem::replace(&mut self.0, true) {
+                    return std::task::Poll::Ready(Err(io::Error::other("fixture read failure")));
+                }
+                buffer.put_slice(b"stderr before I/O error");
+                std::task::Poll::Ready(Ok(()))
+            }
+        }
+        let reader = FailingReader(false);
+        let mut stderr = (Vec::new(), false);
+        assert!(
+            capture_into(reader, OUTPUT_LIMIT, &mut stderr)
+                .await
+                .is_err()
+        );
+        assert_eq!(stderr.0, b"stderr before I/O error");
     }
 }

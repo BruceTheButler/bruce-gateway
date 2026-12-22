@@ -351,23 +351,10 @@ async fn run(
 pub(super) fn read_tool() -> Value {
     json!({
         "type": "function", "name": "read_workspace_file",
-        "description": "Read a repository or workspace text file through the agent sandbox. Returns bounded output. Use workdir to select the project and a relative file path.",
+        "description": "Read a repository or workspace text file through the agent sandbox. Use a relative path and optional workdir in /workspace or /repos. Defaults to complete UTF-8 text up to 12,000 bytes. Set encoding to base64 for binary reads up to 4 MiB.",
         "inputSchema": {
             "type": "object", "additionalProperties": false, "required": ["path"],
-            "properties": {"path": {"type": "string"}, "workdir": {"type": "string"}}
+            "properties": {"path": {"type": "string"}, "workdir": {"type": "string"}, "encoding": {"enum": ["text", "base64"]}}
         }
     })
-}
-
-pub(super) async fn read_file(args: &Value) -> Value {
-    let Some(path) = args["path"].as_str().filter(|path| safe_scope(path)) else {
-        return json!({"ok": false, "error": "expected a relative file path"});
-    };
-    let workdir = args["workdir"].as_str().unwrap_or("/workspace");
-    let path = format!("'{}'", path.replace('\'', "'\"'\"'"));
-    let command = format!("test -f {path} && cat -- {path}");
-    match crate::executor::execute(&command, Some(workdir), Some(2)).await {
-        Ok(result) => result,
-        Err(_) => json!({"ok": false, "error": "sandbox file read failed"}),
-    }
 }

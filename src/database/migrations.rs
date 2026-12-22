@@ -104,6 +104,13 @@ pub(super) const ALL: &[super::Migration] = &[
          );",
         )
     },
+    |db| {
+        db.execute_batch(
+            "CREATE TABLE workspace_file_metrics (
+        operation TEXT NOT NULL, outcome TEXT NOT NULL, count INTEGER NOT NULL,
+        PRIMARY KEY(operation, outcome));",
+        )
+    },
 ];
 
 fn version_021(db: &Connection) -> rusqlite::Result<()> {

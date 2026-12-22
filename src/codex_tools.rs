@@ -164,7 +164,9 @@ impl ToolDispatcher<'_> {
                 "image_gen" => imagegen::call(self.model, args, self.gateway_turn).await,
                 "git_repository" => crate::approvals::repo_tool(self.db, self.origin, args).await,
                 "run_subagent" => subagent::call(self, args, catalog, instructions, depth).await,
-                "read_workspace_file" => subagent::read_file(args).await,
+                "read_workspace_file" | "write_workspace_file" => {
+                    workspace_file_call(self.db, tool, args).await
+                }
                 "sandbox_exec" => self.sandbox_exec(args, remote.as_ref()).await,
                 "sandbox_job" => crate::remote_sandbox::job(self.db, self.gateway_turn, args).await,
                 "browser_desktop" => crate::browser_desktop::call(self.db, args).await,
@@ -208,6 +210,125 @@ impl ToolDispatcher<'_> {
             Err(_) => {
                 json!({"ok": false, "error": "sandbox unavailable or timed out; command outcome unknown"})
             }
+        }
+    }
+}
+
+fn relative_file_path(path: &str) -> Result<&str, &'static str> {
+    if path.len() > 4096
+        || path.contains(char::from(0))
+        || path.split('/').any(|part| matches!(part, "" | "." | ".."))
+    {
+        return Err("invalid_relative_path");
+    }
+    Ok(path)
+}
+
+async fn read_workspace_file(args: &Value, path: &str) -> Result<Value, &'static str> {
+    use crate::executor::{FILE_LIMIT, OUTPUT_LIMIT, workspace_file};
+    use base64::{Engine, engine::general_purpose::STANDARD};
+
+    let workdir = args["workdir"].as_str().unwrap_or("/workspace");
+    let (root, prefix) = match workdir {
+        "/workspace" | "." => ("/workspace", None),
+        "/repos" => ("/repos", None),
+        _ if workdir.starts_with("/repos/") => ("/repos", Some(&workdir[7..])),
+        _ => (
+            "/workspace",
+            Some(workdir.strip_prefix("/workspace/").unwrap_or(workdir)),
+        ),
+    };
+    let path = if let Some(prefix) = prefix {
+        format!("{}/{path}", relative_file_path(prefix)?)
+    } else {
+        path.to_owned()
+    };
+    let binary = match args.get("encoding") {
+        None => false,
+        Some(encoding) if encoding == "text" => false,
+        Some(encoding) if encoding == "base64" => true,
+        _ => return Err("unsupported_encoding"),
+    };
+    let bytes = workspace_file(
+        root,
+        &path,
+        if binary { FILE_LIMIT } else { OUTPUT_LIMIT },
+        None,
+    )
+    .await?;
+    let byte_count = bytes.len();
+    if binary {
+        Ok(json!({"ok":true, "byte_count":byte_count, "base64":STANDARD.encode(bytes)}))
+    } else {
+        let stdout = String::from_utf8(bytes).map_err(|_| "invalid_utf8")?;
+        Ok(
+            json!({"ok":true, "byte_count":byte_count, "stdout":stdout, "stderr":"", "exit_code":0, "truncated":false}),
+        )
+    }
+}
+
+async fn write_workspace_file(args: &Value, path: &str) -> Result<Value, &'static str> {
+    use crate::executor::{FILE_LIMIT, workspace_file};
+    use base64::{Engine, engine::general_purpose::STANDARD};
+
+    let bytes = match (
+        args.get("text"),
+        args.get("base64"),
+        args.get("source_workspace_path"),
+    ) {
+        (Some(text), None, None) => {
+            let text = text.as_str().ok_or("invalid_source")?;
+            if text.len() > FILE_LIMIT {
+                return Err("file_exceeds_limit");
+            }
+            text.as_bytes().to_vec()
+        }
+        (None, Some(base64), None) => {
+            let data = base64.as_str().ok_or("invalid_source")?;
+            if data.len() > FILE_LIMIT.div_ceil(3) * 4 {
+                return Err("file_exceeds_limit");
+            }
+            STANDARD.decode(data).map_err(|_| "invalid_base64")?
+        }
+        (None, None, Some(source)) => {
+            let source = relative_file_path(source.as_str().ok_or("invalid_source")?)?;
+            workspace_file("/workspace", source, FILE_LIMIT, None).await?
+        }
+        _ => return Err("expected_exactly_one_source"),
+    };
+    let byte_count = bytes.len();
+    if byte_count > FILE_LIMIT {
+        return Err("file_exceeds_limit");
+    }
+    workspace_file("/workspace", path, byte_count, Some(bytes)).await?;
+    Ok(json!({"ok":true, "byte_count":byte_count}))
+}
+
+async fn workspace_file_call(db: &crate::Db, tool: &str, args: &Value) -> Value {
+    let result = async {
+        let path = relative_file_path(args["path"].as_str().ok_or("missing_path")?)?;
+        if tool == "read_workspace_file" {
+            read_workspace_file(args, path).await
+        } else {
+            write_workspace_file(args, path).await
+        }
+    }
+    .await;
+    let operation = if tool == "read_workspace_file" {
+        "read"
+    } else {
+        "write"
+    };
+    crate::metrics::record_workspace_file(
+        db,
+        operation,
+        if result.is_ok() { "success" } else { "failure" },
+    );
+    match result {
+        Ok(value) => value,
+        Err(reason) => {
+            crate::diagnostics::event("workspace_file", operation, reason);
+            json!({"ok": false, "error": reason})
         }
     }
 }

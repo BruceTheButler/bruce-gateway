@@ -5,3 +5,4 @@ build-release:
 
 test:
 	sh tests/run.sh
+	python3 -B tests/workspace_file_smoke.py

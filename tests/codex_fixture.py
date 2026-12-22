@@ -281,6 +281,10 @@ def serve():
                 assert result["ok"] and result["stdout"] == "child ran in sandbox\n", result
                 result = call("configuration", {"action": "get", "key": "model"})
                 assert result["value"] == NEXT_MODEL, result
+                saved = call("write_workspace_file", {"path": "fixture-text", "text": "G'day 🌿"})
+                assert saved == {"ok": True, "byte_count": 10}, saved
+                result = call("read_workspace_file", {"path": "fixture-text"})
+                assert result["ok"] and result["stdout"] == "G'day 🌿", result
                 answer = "Inherited tools worked."
             elif prompt == "Exercise narrowed delegation":
                 assert set(tools) == {"run_subagent"}, tools

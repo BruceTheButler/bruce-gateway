@@ -644,3 +644,22 @@ The primary `/metrics` listener exposes
 and `bruce_gateway_voice_start_duration_seconds` (time from upgrade to the
 signalling outcome in seconds). Credentials, SDP and conversation content stay
 out of gateway diagnostics.
+
+### Workspace files
+
+Agents and JavaScript automations share the workspace file tools. Paths are
+relative. `read_workspace_file` returns UTF-8 in `stdout` by default (up to
+12,000 bytes). Set `encoding: "base64"` for complete binary reads up to 4 MiB.
+Both modes return `byte_count` and fail explicitly if the file exceeds the
+limit. The optional read `workdir` selects a directory in the workspace or
+under the sandbox's registered repository mount.
+
+Call `write_workspace_file` with a workspace-relative path and exactly one of
+`text`, `base64`, or `source_workspace_path`. The parent directory must exist.
+The tool writes up to 4 MiB and atomically replaces the destination. It returns
+`byte_count` on success. Check `ok` and use the returned `error` code to identify
+a failed step. File data stays out of gateway diagnostics.
+
+The `bruce_gateway_workspace_file_operations_total` counter tracks read and
+write outcomes across workers. For failed subprocesses, gateway logs include
+escaped stderr, the turn ID, the exit code and whether capture was incomplete.
