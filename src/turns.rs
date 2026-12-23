@@ -157,7 +157,7 @@ pub fn queue_progress(
     text: &str,
 ) -> rusqlite::Result<Option<i64>> {
     let origin = c.query_row(
-        "SELECT channel,thread FROM updates WHERE agent_id=gateway_agent() AND id=?1 AND state='running'",
+        "SELECT channel,thread FROM updates WHERE agent_id=gateway_agent() AND id=?1 AND state='running' AND automation_run IS NULL",
         [turn], |row| Ok((row.get::<_, String>(0)?,row.get::<_, String>(1)?)),
     ).optional()?;
     origin
@@ -516,6 +516,30 @@ async fn worker(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_interactive_slack_turns_queue_progress() {
+        let db = Connection::open_in_memory().unwrap();
+        crate::init(&db).unwrap();
+        db.execute_batch(
+            "INSERT INTO updates(id,agent_id,channel,thread,request,state)
+             VALUES (1,gateway_agent(),'D1','1.0','interactive','running'),
+                    (2,gateway_agent(),'D1','2.0','scheduled','running');
+             INSERT INTO automation_runs(id,job_id) VALUES (2,1);
+             UPDATE updates SET automation_run=2 WHERE id=2;",
+        )
+        .unwrap();
+        assert!(
+            queue_progress(&db, 2, None, "Scheduled progress")
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            queue_progress(&db, 1, None, "Interactive progress")
+                .unwrap()
+                .is_some()
+        );
+    }
 
     #[tokio::test]
     async fn scheduled_worker_reports_a_script_failure() {
