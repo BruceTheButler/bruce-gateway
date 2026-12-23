@@ -57,8 +57,8 @@ pub fn enqueue(
     sender: Option<&str>,
     tagged: Option<bool>,
 ) -> rusqlite::Result<Option<String>> {
-    if task.trim().is_empty() || task.len() > 4000 {
-        return Ok(Some("Send a message of 1 to 4,000 bytes.".into()));
+    if task.trim().is_empty() {
+        return Ok(Some("Send a non-empty message.".into()));
     }
     c.execute(
         "INSERT INTO updates(agent_id,channel,thread,request,state) VALUES (gateway_agent(),?1,?2,?3,'queued')",

@@ -998,6 +998,23 @@ mod tests {
         assert!(claim(&mut c, Some(&a)).unwrap().is_none());
     }
     #[test]
+    fn slack_message_over_4000_bytes_reaches_turn_queue_intact() {
+        let a = app();
+        let message = "🐄".repeat(1025);
+        enqueue(&a, event("a", "U1", "t1", &message)).unwrap();
+
+        let mut c = a.db.lock().unwrap();
+        assert!(process(&mut c, &a).unwrap());
+        let queued: String = c
+            .query_row(
+                "SELECT request FROM updates WHERE state = 'queued'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(queued, message);
+    }
+    #[test]
     fn slack_file_shares_queue_turns_on_the_original_thread() {
         let a = app();
         for (id, subtype, user, caption) in [
