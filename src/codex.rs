@@ -949,9 +949,12 @@ async fn run(
                         }
                         timing.mark("first_message");
                         timing.activity("complete_message");
-                        let text: String = msg.chars().take(3000).collect();
                         match item["phase"].as_str() {
-                            Some("commentary") if !slack.optional() && text != last_progress => {
+                            Some("commentary") if !slack.optional() => {
+                                let text: String = msg.chars().take(3000).collect();
+                                if text == last_progress {
+                                    continue;
+                                }
                                 if let Ok(turn) = crate::diagnostics::TURN.try_with(|id| *id) {
                                     // Leave room for a notice if the next update cannot fit.
                                     const SLACK_TEXT_LIMIT: usize = 40_000;
@@ -993,7 +996,7 @@ async fn run(
                                 }
                             }
                             Some("final_answer") | None => {
-                                answer = text;
+                                answer = msg.to_owned();
                             }
                             _ => {}
                         }

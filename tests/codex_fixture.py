@@ -9,6 +9,7 @@ import sys
 
 DEFAULT_MODEL = "gpt-6.2-sol"
 NEXT_MODEL = "fixture-alternate"
+LONG_REPLY = "A long reply " + "🌿" * 3100 + " End of reply."
 TOOL_TURN = "Exercise sandbox workdirs"
 GET_MODEL = "Which model are you using by default?"
 LIST_MODELS = "Which Codex models can I choose from?"
@@ -177,7 +178,9 @@ def serve():
             if "Follow up" in prompt:
                 answer = "echo: Follow up"
             latest = prompt.rsplit("\n\nLatest user request:\n", 1)[-1]
-            if latest.startswith("Gateway approval result"):
+            if latest == "Private channel":
+                answer = LONG_REPLY
+            elif latest.startswith("Gateway approval result"):
                 assert "Slack decision=" in latest, latest
                 answer = "Received the approval result."
             elif latest.startswith("The gateway restarted while this turn was running."):

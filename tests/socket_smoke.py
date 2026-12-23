@@ -19,7 +19,7 @@ import urllib.request
 
 from codex_fixture import (
     DEFAULT_MODEL, NEXT_MODEL, TOOL_TURN, TOOL_CASES,
-    GET_MODEL, LIST_MODELS, SET_MODEL, UNKNOWN_MODEL,
+    GET_MODEL, LIST_MODELS, SET_MODEL, UNKNOWN_MODEL, LONG_REPLY,
 )
 
 
@@ -272,7 +272,7 @@ with tempfile.TemporaryDirectory() as tmp:
                 send(frame("b", "C1", "channel", "2.0", "Sibling post"))
                 seen = result("C1", "2.0", "Sibling post")
                 send(frame("c", "G1", "group", "1.0", "Private channel"))
-                seen = result("G1", "1.0", "Private channel")
+                seen = result("G1", "1.0", "Private channel", answer=LONG_REPLY)
                 send(frame("quiet", "C1", "channel", "32.0", "Unrelated chatter"))
                 deadline = time.monotonic() + 8
                 while True:
