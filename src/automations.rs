@@ -92,12 +92,10 @@ impl Definition {
             return Err("Use a name of 1 to 120 bytes.");
         }
         match (&self.prompt, &self.script) {
-            (Some(prompt), None) if !prompt.trim().is_empty() && prompt.len() <= 4000 => {}
+            (Some(prompt), None) if !prompt.trim().is_empty() => {}
             (None, Some(script)) if !script.trim().is_empty() && script.len() <= 32_768 => {}
             _ => {
-                return Err(
-                    "Provide exactly one nonempty prompt (up to 4,000 bytes) or script (up to 32,768 bytes).",
-                );
+                return Err("Provide exactly one nonempty prompt or script (up to 32,768 bytes).");
             }
         }
         for channel in [
@@ -174,10 +172,10 @@ pub fn tool() -> Value {
         "description":"Manage this agent's scheduled prompt or JavaScript jobs from any admitted conversation. The agent owns the jobs. Interpret natural-language requests and answer in the conversation where they were made. Use the delivery destination the user chooses for scheduled output and approval cards. Use Slack to resolve a requested DM to its conversation ID. Delivery defaults to the saved thread.",
         "inputSchema":{"type":"object","required":["action"],"additionalProperties":false,
         "properties":{"action":{"enum":["list","get","create","update","pause","resume","stop","remove"]},
-        "id":{"type":"integer"},"outbox_id":{"type":"integer","description":"For get, look up a specific delivery from this job"},"name":{"type":"string"},"prompt":{"type":"string"},"script":{"type":"string","description":"Async JavaScript function body. Use await with promises and tool(name, args) to call gateway tools. Call tool(\"enqueue_agent_turn\", {prompt, context}) to queue one follow-up for the owning agent using the saved destination. Context is optional JSON data. Prompt and context together must fit in 4,000 bytes. Return a string for delivery or return nothing for silence."},
+        "id":{"type":"integer"},"outbox_id":{"type":"integer","description":"For get, look up a specific delivery from this job"},"name":{"type":"string"},"prompt":{"type":"string"},"script":{"type":"string","description":"Async JavaScript function body. Use await with promises and tool(name, args) to call gateway tools. Call tool(\"enqueue_agent_turn\", {prompt, context}) to queue one follow-up for the owning agent using the saved destination. Context is optional JSON data. Return a string for delivery or return nothing for silence."},
         "schedule":schedule,"delivery":delivery,"failure_delivery":failure_delivery,"use_current_thread":{"type":"boolean"},
         "definition":{"type":"object","additionalProperties":false,"required":["name","schedule"],"oneOf":[{"required":["prompt"]},{"required":["script"]}],
-        "properties":{"name":{"type":"string"},"prompt":{"type":"string"},"script":{"type":"string","description":"Async JavaScript function body. Use await with promises and tool(name, args) to call gateway tools. Call tool(\"enqueue_agent_turn\", {prompt, context}) to queue one follow-up for the owning agent using the saved destination. Context is optional JSON data. Prompt and context together must fit in 4,000 bytes. Return a string for delivery or return nothing for silence."},"schedule":schedule,"delivery":delivery,"failure_delivery":failure_delivery}}}}})
+        "properties":{"name":{"type":"string"},"prompt":{"type":"string"},"script":{"type":"string","description":"Async JavaScript function body. Use await with promises and tool(name, args) to call gateway tools. Call tool(\"enqueue_agent_turn\", {prompt, context}) to queue one follow-up for the owning agent using the saved destination. Context is optional JSON data. Return a string for delivery or return nothing for silence."},"schedule":schedule,"delivery":delivery,"failure_delivery":failure_delivery}}}}})
 }
 
 struct Job {
@@ -749,7 +747,7 @@ mod tests {
             Action::Create {
                 definition: Definition {
                     name: "Example".into(),
-                    prompt: Some("Check the build.".into()),
+                    prompt: Some("Check the build. ".repeat(300)),
                     script: None,
                     schedule,
                     delivery,

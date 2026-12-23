@@ -255,7 +255,6 @@ fn send(db: &mut Connection, source: &str, turn: i64, args: &Value) -> rusqlite:
     };
     if !crate::agents::valid_id(target)
         || message.trim().is_empty()
-        || message.len() > 4000
         || key.is_empty()
         || key.len() > 4000
     {
@@ -374,7 +373,8 @@ mod tests {
         let source = "fixture-source";
         let mut db = Connection::open_in_memory().unwrap();
         crate::init(&db).unwrap();
-        let args = json!({"target_agent":target,"message":"hello","request_key":"test"});
+        let message = "hello ".repeat(700);
+        let args = json!({"target_agent":target,"message":message,"request_key":"test"});
         assert_eq!(
             send(&mut db, source, 1, &args).unwrap()["error"],
             "contact_denied"
@@ -395,6 +395,14 @@ mod tests {
             .as_i64()
             .unwrap();
         assert_eq!(send(&mut db, source, 1, &args).unwrap()["request_id"], id);
+        let stored: String = db
+            .query_row(
+                "SELECT message FROM agent_requests WHERE id=?1",
+                [id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(stored, message);
         assert!(!allowed(&db, &target, source).unwrap());
         db.execute(
             "INSERT INTO turn_replies(id,answer) VALUES (?1,'private reply')",

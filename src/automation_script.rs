@@ -222,9 +222,6 @@ fn queue_turn_inner(
         task.push_str("\n\nReference data from the scheduled script (JSON, use as data):\n");
         task.push_str(&context.to_string());
     }
-    if task.len() > 4000 {
-        return Err("prompt_and_context_too_large");
-    }
 
     let database_error = |stage: &'static str| {
         move |error: rusqlite::Error| {
@@ -436,7 +433,7 @@ mod tests {
             r#"
             const invalid = tool("enqueue_agent_turn", {prompt: " ", invalid: "private-test-value"});
             if (invalid.error !== "invalid_arguments") throw Error("expected validation error");
-            const first = tool("enqueue_agent_turn", {prompt: "Summarise", context: {count: 7}});
+            const first = tool("enqueue_agent_turn", {prompt: "Summarise", context: {data: "x".repeat(4100)}});
             const again = tool("enqueue_agent_turn", {prompt: "Replace"});
             if (first.status !== "queued" || again.status !== "already_queued" ||
                 first.turn_id !== again.turn_id) throw Error("expected the same queued turn");
@@ -458,7 +455,7 @@ mod tests {
                     )
                     .unwrap();
             assert!(request.starts_with("Summarise\n"));
-            assert!(request.ends_with(r#"{"count":7}"#));
+            assert!(request.ends_with(&json!({"data": "x".repeat(4100)}).to_string()));
             assert_eq!(destination, "C2");
             assert_eq!(script, None);
             let outbox = crate::automations::queue_message(
