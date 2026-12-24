@@ -59,11 +59,13 @@ USER 1000:1000
 
 FROM runtime AS gateway
 USER root
-RUN apt-get update && apt-get install -y --no-install-recommends git openssh-client python3 && rm -rf /var/lib/apt/lists/*
+RUN apt-get update && apt-get install -y --no-install-recommends git openssh-client python3 python3-venv libx11-6 && rm -rf /var/lib/apt/lists/*
+RUN python3 -m venv /opt/vnc && /opt/vnc/bin/pip install --no-cache-dir vncdotool==1.2.0
 USER 1000:1000
 COPY --from=codex-cli /usr/local/bin/codex /usr/local/bin/codex-code-mode-host /usr/local/bin/
 COPY --from=compile /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
 COPY --from=docker-cli /usr/local/bin/docker /usr/local/bin/docker
+COPY browser-desktop/vnc_control.py /opt/bruce-vnc-control.py
 COPY browser-desktop/seccomp.json /opt/bruce-browser-seccomp.json
 COPY --from=release /source/target/release/bruce-gateway /opt/bruce-gateway
 CMD ["/opt/bruce-gateway"]

@@ -764,6 +764,21 @@ pub(crate) async fn scrape(State(db): State<Db>) -> Response {
             ("outcome", &["success", "failure"]),
             &OPERATION_LATENCY_BOUNDS,
         )?;
+        let desktop_vnc = operation_histogram(
+            &db,
+            &registry,
+            "SELECT bucket, count, seconds FROM desktop_vnc_metrics WHERE outcome=?1",
+            (
+                "bruce_gateway_desktop_vnc_total",
+                "VNC desktop calls across gateway workers.",
+            ),
+            (
+                "bruce_gateway_desktop_vnc_duration_seconds",
+                "VNC desktop call latency in seconds.",
+            ),
+            ("outcome", &["success", "failure"]),
+            &OPERATION_LATENCY_BOUNDS,
+        )?;
         configuration_access_metrics(&db, &registry)?;
         connector_proposal_metrics(&db, &registry)?;
         automation_metrics(&db, &registry)?;
@@ -780,6 +795,7 @@ pub(crate) async fn scrape(State(db): State<Db>) -> Response {
             discovery,
             slack_images,
             remote_ssh,
+            desktop_vnc,
             turn_timing::gather(&db, &registry)?,
         ]);
         Ok::<_, rusqlite::Error>((registry, worker_metrics))
@@ -836,6 +852,24 @@ pub fn remote_sandbox_ssh(db: &crate::Db, success: bool, seconds: f64) {
         .is_err()
     {
         diagnostics::event("remote_sandbox", "ssh_metrics", "sqlite_error");
+    }
+}
+
+pub fn desktop_vnc(db: &crate::Db, success: bool, elapsed: std::time::Duration) {
+    let seconds = elapsed.as_secs_f64();
+    let bucket = OPERATION_LATENCY_BOUNDS.partition_point(|bound| *bound < seconds);
+    let outcome = if success { "success" } else { "failure" };
+    if db
+        .lock()
+        .expect("db lock")
+        .execute(
+            "INSERT INTO desktop_vnc_metrics VALUES (?1,?2,1,?3)
+         ON CONFLICT(outcome,bucket) DO UPDATE SET count=count+1, seconds=seconds+excluded.seconds",
+            rusqlite::params![outcome, bucket as i64, seconds],
+        )
+        .is_err()
+    {
+        diagnostics::event("browser_desktop", "vnc_metrics", "sqlite_error");
     }
 }
 

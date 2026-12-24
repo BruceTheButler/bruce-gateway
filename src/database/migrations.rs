@@ -111,6 +111,14 @@ pub(super) const ALL: &[super::Migration] = &[
         PRIMARY KEY(operation, outcome));",
         )
     },
+    |db| {
+        db.execute_batch(
+            "CREATE TABLE desktop_vnc_metrics (
+            outcome TEXT NOT NULL, bucket INTEGER NOT NULL, count INTEGER NOT NULL,
+            seconds REAL NOT NULL, PRIMARY KEY (outcome, bucket)
+        )",
+        )
+    },
 ];
 
 fn version_021(db: &Connection) -> rusqlite::Result<()> {

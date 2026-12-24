@@ -41,3 +41,29 @@ Deploy a matching gateway and browser image to enable the action.
 
 The gateway exports `bruce_gateway_browser_devtools_commands_total` with
 `success` and `failure` outcomes for commands submitted to an enabled browser.
+
+## Additional VNC desktops
+
+Use `configuration add_entry` on `desktop_vnc_targets` with entry ID
+`office` and value `{"host":"office.example.internal","port":5900,"credential_service":"office-vnc"}`.
+Register the named credential service as
+type password, grant the account only to agents that can use that desktop,
+and enter the VNC password in Settings. The VNC client uses the password
+field. Use a private encrypted network path from the gateway container to
+the VNC server. Standard VNC password authentication does not encrypt the
+desktop stream.
+
+Select the desktop by passing `target: "office"` to `browser_desktop`.
+Omit `target` to use Chrome. VNC targets support opening, screenshots,
+clicking, dragging, scrolling, typing and key combinations such as
+`command+n`. The gateway image includes the VNC client. The existing browser image
+still runs Chrome, its VNC server and the DevTools controller. Browser
+screenshots and desktop input use the same VNC client as named targets.
+The gateway reaches the browser's VNC server over a Docker exec byte
+stream, without publishing another port. On first use it provisions a
+new browser VNC password for that profile; the existing human viewer
+helper continues to read the current viewer password file.
+
+The primary gateway exports VNC call counts and latency under
+`bruce_gateway_desktop_vnc_total` and
+`bruce_gateway_desktop_vnc_duration_seconds`, labelled by outcome.

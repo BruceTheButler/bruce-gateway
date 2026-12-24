@@ -904,6 +904,23 @@ mod tests {
         }
     }
     #[tokio::test]
+    async fn vnc_failure_is_reported_by_metrics_route() {
+        let app = app();
+        metrics::desktop_vnc(&app.db, false, std::time::Duration::from_millis(20));
+        let response = metrics::scrape(State(app.db.clone())).await;
+        let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let scrape = std::str::from_utf8(&bytes).unwrap();
+        assert!(scrape.contains("bruce_gateway_desktop_vnc_total{outcome=\"failure\"} 1"));
+        assert!(
+            scrape.contains(
+                "bruce_gateway_desktop_vnc_duration_seconds_count{outcome=\"failure\"} 1"
+            )
+        );
+    }
+
+    #[tokio::test]
     async fn slack_delivery_worker_reports_timing_on_primary_scrape() {
         let app = Arc::new(app());
         {

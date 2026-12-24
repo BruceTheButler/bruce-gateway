@@ -354,6 +354,17 @@ const BROWSER_DESKTOP: Setting = Setting {
     encode: crate::browser_desktop::encode,
 };
 
+const DESKTOP_VNC_TARGETS: Setting = Setting {
+    web_view: |value| value,
+    key: crate::browser_desktop::TARGETS,
+    label: "VNC desktop targets",
+    description: "Named VNC endpoints and password credential services. Use add_entry or update_entry to edit one target.",
+    value_schema: crate::browser_desktop::target_schema,
+    default_raw: "{}",
+    decode: |raw| serde_json::from_str(&raw),
+    encode: crate::browser_desktop::encode_targets,
+};
+
 const TOOL_POLICIES: Setting = Setting {
     web_view: |value| value,
     key: crate::tool_policy::KEY,
@@ -460,6 +471,7 @@ const SETTINGS: &[Setting] = &[
     TOOL_POLICIES,
     AGENT_CONTACTS,
     BROWSER_DESKTOP,
+    DESKTOP_VNC_TARGETS,
     WEB_SETTINGS,
     SLACK_DENIED_METHODS,
     MODEL,
@@ -752,6 +764,7 @@ pub(crate) fn entry_map(key: &str) -> bool {
         "mcp_servers"
             | "http_connections"
             | "git_repositories"
+            | crate::browser_desktop::TARGETS
             | crate::remote_sandbox::TARGETS
             | crate::credential_services::KEY
             | crate::tool_policy::KEY
