@@ -343,14 +343,6 @@ pub fn blocks(db: &Connection, outbox: i64, text: &str) -> rusqlite::Result<Opti
 }
 
 pub fn handle(app: &crate::App, payload: Value) -> rusqlite::Result<()> {
-    handle_with_avatar(app, payload, None)
-}
-
-fn handle_with_avatar(
-    app: &crate::App,
-    payload: Value,
-    avatar_image: Option<Result<Vec<u8>, &'static str>>,
-) -> rusqlite::Result<()> {
     let Some(user) = payload["user"]["id"].as_str() else {
         crate::diagnostics::event("slack", "approval_action", "missing_sender");
         return Ok(());
@@ -386,13 +378,9 @@ fn handle_with_avatar(
             format_args!("approval={id}"),
         );
     };
-    log(if avatar_image.is_some() {
-        "worker_recheck"
-    } else {
-        "received"
-    });
+    log("received");
     let mut stage = "approval_begin";
-    let result = || -> rusqlite::Result<()> {
+    let mut result = || -> rusqlite::Result<()> {
         let mut db = app.db.lock().expect("db lock");
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         stage = "approval_verify_binding";
@@ -460,7 +448,6 @@ fn handle_with_avatar(
         }
         stage = "approval_check_reserved_decision";
         if key == "agent_avatar"
-            && avatar_image.is_none()
             && tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM avatar_approval_jobs WHERE approval_id=?1)",
                 [id],
@@ -511,58 +498,24 @@ fn handle_with_avatar(
                     ),
                 )
             } else if key == "agent_avatar" {
-                match (proposed.as_str(), avatar_image) {
-                    ("null", _) => {
-                        stage = "approval_clear_avatar";
-                        tx.execute(
-                            "DELETE FROM agent_avatar_images WHERE agent_id=?1",
-                            [&agent],
-                        )?;
-                        crate::model::write_setting_for(&tx, &key, &proposed, &agent, secondary)?;
-                        ("approved", format!("Approved change to {label}."))
-                    }
-                    (_, Some(Ok(png))) => {
-                        stage = "approval_store_avatar";
-                        tx.execute(
-                            "INSERT INTO agent_avatar_images(agent_id,png) VALUES (?1,?2)
-                         ON CONFLICT(agent_id) DO UPDATE SET png=excluded.png",
-                            params![agent, png],
-                        )?;
-                        crate::model::write_setting_for(&tx, &key, &proposed, &agent, secondary)?;
-                        ("approved", format!("Approved change to {label}."))
-                    }
-                    (_, Some(Err(reason))) => {
-                        crate::diagnostics::event("slack", "snapshot_agent_avatar", reason);
-                        (
-                            "stale",
-                            format!(
-                                "Approval {id} could not copy the verified PNG. Check the source file and submit a new proposal."
-                            ),
-                        )
-                    }
-                    (_, None) => {
-                        // Persist only the validated Slack action. The worker copies the image
-                        // after this transaction commits, outside the socket receive loop.
-                        let action = json!({
-                            "team":{"id":app.workspace},
-                            "user":{"id":user},
-                            "container":{
-                                "channel_id":delivery_channel,
-                                "thread_ts":action_thread,
-                                "message_ts":receipt
-                            },
-                            "actions":[{"action_id":"bruce_approve","value":id.to_string()}]
-                        });
-                        stage = "approval_queue_avatar";
-                        tx.execute(
-                            "INSERT OR IGNORE INTO avatar_approval_jobs VALUES (?1,?2)",
-                            params![id, action.to_string()],
-                        )?;
-                        stage = "approval_commit_avatar_job";
-                        tx.commit()?;
-                        log("avatar_copy_queued");
-                        return Ok(());
-                    }
+                if proposed == "null" {
+                    stage = "approval_clear_avatar";
+                    tx.execute(
+                        "DELETE FROM agent_avatar_images WHERE agent_id=?1",
+                        [&agent],
+                    )?;
+                    crate::model::write_setting_for(&tx, &key, &proposed, &agent, secondary)?;
+                    ("approved", format!("Approved change to {label}."))
+                } else {
+                    stage = "approval_queue_avatar";
+                    tx.execute(
+                        "INSERT OR IGNORE INTO avatar_approval_jobs VALUES (?1,?2)",
+                        params![id, json!({"user":{"id":user}}).to_string()],
+                    )?;
+                    stage = "approval_commit_avatar_job";
+                    tx.commit()?;
+                    log("avatar_copy_queued");
+                    return Ok(());
                 }
             } else {
                 stage = "approval_write_setting";
@@ -662,6 +615,96 @@ fn avatar_job_lookup_failure_logs_its_stage() {
     );
 }
 
+fn finish_avatar_job(
+    db: &mut Connection,
+    id: i64,
+    user: &str,
+    image: Result<Vec<u8>, &'static str>,
+) -> rusqlite::Result<()> {
+    let mut stage = "avatar_begin_completion";
+    let result = || -> rusqlite::Result<()> {
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        stage = "avatar_lookup_approved_job";
+        let row = tx.query_row(
+        "SELECT a.target_agent,a.previous,a.proposed,a.label,a.channel,a.thread,o.automation_run
+         FROM avatar_approval_jobs j JOIN config_approvals a ON a.id=j.approval_id
+         JOIN outbox o ON o.id=a.outbox_id
+         WHERE a.id=?1 AND a.status='pending' AND a.setting_key='agent_avatar'
+           AND o.agent_id=gateway_agent()",
+        [id],
+        |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?, r.get::<_, String>(4)?, r.get::<_, String>(5)?,
+                r.get::<_, Option<i64>>(6)?)),
+    ).optional()?;
+        let Some((agent, previous, proposed, label, channel, thread, automation_run)) = row else {
+            crate::diagnostics::event("slack", "snapshot_agent_avatar", "job_no_longer_pending");
+            return Ok(());
+        };
+        let secondary = agent != crate::agents::primary_id();
+        stage = "avatar_read_current_setting";
+        let current = crate::model::read_setting_for(&tx, "agent_avatar", &agent, secondary)?;
+        let (status, message) = if current.as_deref().unwrap_or("null") != previous {
+            crate::diagnostics::event(
+                "slack",
+                "snapshot_agent_avatar",
+                "setting_changed_since_proposal",
+            );
+            (
+                "stale",
+                format!("Approval {id} was not applied because the icon setting changed."),
+            )
+        } else {
+            match image {
+                Ok(png) => {
+                    stage = "avatar_store_image";
+                    tx.execute(
+                        "INSERT INTO agent_avatar_images VALUES (?1,?2)
+                     ON CONFLICT(agent_id) DO UPDATE SET png=excluded.png",
+                        params![agent, png],
+                    )?;
+                    stage = "avatar_store_setting";
+                    crate::model::write_setting_for(
+                        &tx,
+                        "agent_avatar",
+                        &proposed,
+                        &agent,
+                        secondary,
+                    )?;
+                    ("approved", format!("Approved change to {label}."))
+                }
+                Err(reason) => {
+                    crate::diagnostics::event("slack", "snapshot_agent_avatar", reason);
+                    (
+                        "stale",
+                        format!(
+                            "Approval {id} could not copy the verified PNG. Check the source file and submit a new proposal."
+                        ),
+                    )
+                }
+            }
+        };
+        stage = "avatar_resolve_approval";
+        resolve(&tx, id, status, &message)?;
+        if automation_run.is_some() {
+            stage = "avatar_record_automation_approver";
+            tx.execute(
+                "UPDATE config_approvals SET automation_approver=?2 WHERE id=?1",
+                params![id, user],
+            )?;
+        }
+        let result = format!(
+            "Gateway approval result for agent_avatar (approval {id}): Slack decision=approved, state={status}. {message}"
+        );
+        stage = "avatar_enqueue_followup";
+        crate::turns::enqueue_approval(&tx, &channel, &thread, user, &result, automation_run)?;
+        stage = "avatar_commit_completion";
+        tx.commit()?;
+        crate::diagnostics::event("slack", "snapshot_agent_avatar", status);
+        Ok(())
+    };
+    result().inspect_err(|error| avatar_approval_db_error(stage, error))
+}
+
 pub async fn run_avatar_approvals(app: &crate::App) -> rusqlite::Result<()> {
     loop {
         let job = load_avatar_job(&app.db.lock().expect("db lock"))?;
@@ -671,7 +714,10 @@ pub async fn run_avatar_approvals(app: &crate::App) -> rusqlite::Result<()> {
         };
         let apply = async {
             crate::diagnostics::event("slack", "snapshot_agent_avatar", "copy_started");
-            if let Ok(action) = serde_json::from_str(&action) {
+            if let Some(user) = serde_json::from_str::<Value>(&action)
+                .ok()
+                .and_then(|action| action["user"]["id"].as_str().map(str::to_owned))
+            {
                 let image = async {
                     let source: crate::model::AgentAvatar =
                         serde_json::from_str(&proposal).map_err(|_| "invalid_proposal")?;
@@ -683,9 +729,7 @@ pub async fn run_avatar_approvals(app: &crate::App) -> rusqlite::Result<()> {
                     Ok(png)
                 }
                 .await;
-                handle_with_avatar(app, action, Some(image)).inspect_err(|error| {
-                    avatar_approval_db_error("apply_avatar_snapshot", error)
-                })?;
+                finish_avatar_job(&mut app.db.lock().expect("db lock"), id, &user, image)?;
             } else {
                 crate::diagnostics::event(
                     "slack",
@@ -719,29 +763,6 @@ fn avatar_approval_db_error(stage: &str, error: &rusqlite::Error) {
         "sqlite_error",
         format_args!("sqlite_code={:?}", error.sqlite_error_code()),
     );
-}
-
-#[cfg(test)]
-#[tokio::test]
-async fn avatar_approval_db_failure_is_correlated() {
-    let conn = Connection::open_in_memory().unwrap();
-    crate::init(&conn).unwrap();
-    conn.execute("INSERT INTO agent_avatar_images VALUES ('bruce',X'01')", [])
-        .unwrap();
-    crate::diagnostics::TURN
-        .scope(
-            730,
-            crate::diagnostics::APPROVAL.scope(731, async {
-                let rejected = conn
-                    .execute("INSERT INTO agent_avatar_images VALUES ('bruce',X'02')", [])
-                    .inspect_err(|error| avatar_approval_db_error("apply_avatar_snapshot", error));
-                assert_eq!(
-                    rejected.unwrap_err().sqlite_error_code(),
-                    Some(rusqlite::ErrorCode::ConstraintViolation)
-                );
-            }),
-        )
-        .await;
 }
 
 pub fn resolve(
@@ -1471,8 +1492,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn avatar_approval_keeps_only_the_active_snapshot() {
+    #[tokio::test]
+    async fn avatar_approval_keeps_only_the_active_snapshot() {
         let db = Connection::open_in_memory().unwrap();
         crate::init(&db).unwrap();
         db.execute("INSERT INTO registered_agents(id) VALUES ('family')", [])
@@ -1542,16 +1563,53 @@ mod tests {
                 "UPDATE outbox SET receipt=?1 WHERE id=(SELECT outbox_id FROM config_approvals WHERE id=?2)",
                 params![receipt, id],
             ).unwrap();
-            handle_with_avatar(
+            handle(
                 &app,
                 json!({
                     "team":{"id":"T1"},"user":{"id":"U1"},"channel":{"id":"D1"},
                     "message":{"thread_ts":"1.0","ts":receipt},
                     "actions":[{"action_id":decision,"value":id.to_string()}]
                 }),
-                input,
             )
             .unwrap();
+            if decision == "bruce_approve"
+                && let Some(image) = input
+            {
+                if receipt == "2.0" {
+                    app.db
+                        .lock()
+                        .unwrap()
+                        .execute_batch(
+                            "CREATE TRIGGER fail_avatar_store BEFORE INSERT ON agent_avatar_images
+                         BEGIN SELECT RAISE(ABORT, 'fixture'); END;",
+                        )
+                        .unwrap();
+                    let rejected = crate::diagnostics::TURN
+                        .scope(
+                            730,
+                            crate::diagnostics::APPROVAL.scope(id, async {
+                                finish_avatar_job(
+                                    &mut app.db.lock().unwrap(),
+                                    id,
+                                    "U1",
+                                    image.clone(),
+                                )
+                            }),
+                        )
+                        .await;
+                    assert_eq!(
+                        rejected.unwrap_err().sqlite_error_code(),
+                        Some(rusqlite::ErrorCode::ConstraintViolation)
+                    );
+                    assert_eq!(active(), before);
+                    app.db
+                        .lock()
+                        .unwrap()
+                        .execute_batch("DROP TRIGGER fail_avatar_store")
+                        .unwrap();
+                }
+                finish_avatar_job(&mut app.db.lock().unwrap(), id, "U1", image).unwrap();
+            }
             assert_eq!(active(), expected);
             if before != expected {
                 previous = next;
