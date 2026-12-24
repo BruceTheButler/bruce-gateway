@@ -369,19 +369,19 @@ pub async fn call(db: &crate::Db, args: &Value) -> Value {
     if args.to_string().len() > 24_000 {
         return json!({"error":"Browser request is too large"});
     }
-    if let Some(target) = args.get("target") {
-        if target != "browser" {
-            let started = std::time::Instant::now();
-            let outcome = match target.as_str().and_then(|name| config.targets.get(name)) {
-                Some(target) => vnc_call(db, target, args).await,
-                None => Err("unknown_vnc_target"),
-            };
-            crate::metrics::desktop_vnc(db, outcome.is_ok(), started.elapsed());
-            if let Err(reason) = outcome {
-                crate::diagnostics::event("browser_desktop", "vnc_call", reason);
-            }
-            return outcome.unwrap_or_else(|reason| json!({"error":reason}));
+    if let Some(target) = args.get("target")
+        && target != "browser"
+    {
+        let started = std::time::Instant::now();
+        let outcome = match target.as_str().and_then(|name| config.targets.get(name)) {
+            Some(target) => vnc_call(db, target, args).await,
+            None => Err("unknown_vnc_target"),
+        };
+        crate::metrics::desktop_vnc(db, outcome.is_ok(), started.elapsed());
+        if let Err(reason) = outcome {
+            crate::diagnostics::event("browser_desktop", "vnc_call", reason);
         }
+        return outcome.unwrap_or_else(|reason| json!({"error":reason}));
     }
     let outcome = async {
         let name = ensure(&config).await.map_err(|_| "provision_failed")?;
