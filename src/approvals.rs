@@ -352,226 +352,325 @@ fn handle_with_avatar(
     avatar_image: Option<Result<Vec<u8>, &'static str>>,
 ) -> rusqlite::Result<()> {
     let Some(user) = payload["user"]["id"].as_str() else {
+        crate::diagnostics::event("slack", "approval_action", "missing_sender");
         return Ok(());
     };
     if payload["team"]["id"].as_str() != Some(app.workspace.as_str()) {
+        crate::diagnostics::event("slack", "approval_action", "workspace_mismatch");
         return Ok(());
     }
     let Some(actions) = payload["actions"].as_array().filter(|a| a.len() == 1) else {
+        crate::diagnostics::event("slack", "approval_action", "invalid_action_count");
         return Ok(());
     };
     let Some(id) = actions[0]["value"]
         .as_str()
         .and_then(|v| v.parse::<i64>().ok())
     else {
+        crate::diagnostics::event("slack", "approval_action", "invalid_approval_id");
         return Ok(());
     };
     let approve = match actions[0]["action_id"].as_str() {
         Some("bruce_approve") => true,
         Some("bruce_deny") => false,
-        _ => return Ok(()),
+        _ => {
+            crate::diagnostics::event("slack", "approval_action", "unsupported_action");
+            return Ok(());
+        }
     };
-    let mut db = app.db.lock().expect("db lock");
-    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    if !app.slack_binding_current(&tx)?
-        || !crate::model::slack_sender_allowed(&tx, user, &app.user)?
-    {
-        return Ok(());
-    }
-    let row = tx.query_row(
+    let log = |reason| {
+        crate::diagnostics::detail(
+            "slack",
+            "approval_action",
+            reason,
+            format_args!("approval={id}"),
+        );
+    };
+    log(if avatar_image.is_some() {
+        "worker_recheck"
+    } else {
+        "received"
+    });
+    let mut stage = "approval_begin";
+    let result = || -> rusqlite::Result<()> {
+        let mut db = app.db.lock().expect("db lock");
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        stage = "approval_verify_binding";
+        if !app.slack_binding_current(&tx)? {
+            log("stale_slack_binding");
+            return Ok(());
+        }
+        stage = "approval_verify_sender";
+        if !crate::model::slack_sender_allowed(&tx, user, &app.user)? {
+            log("sender_not_allowed");
+            return Ok(());
+        }
+        stage = "approval_lookup";
+        let row = tx.query_row(
         "SELECT a.channel,a.thread,a.previous,a.proposed,o.receipt,a.setting_key,a.label,o.channel,o.thread,o.automation_run,a.target_agent FROM config_approvals a JOIN outbox o ON o.id=a.outbox_id WHERE o.agent_id=gateway_agent() AND a.id=?1 AND a.status='pending'",
         [id], |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,Option<String>>(4)?,r.get::<_,String>(5)?,r.get::<_,String>(6)?,r.get::<_,String>(7)?,r.get::<_,String>(8)?,r.get::<_,Option<i64>>(9)?,r.get::<_,Option<String>>(10)?))
     ).optional()?;
-    let Some((
-        channel,
-        thread,
-        previous,
-        proposed,
-        receipt,
-        key,
-        label,
-        delivery_channel,
-        delivery_thread,
-        automation_run,
-        target_agent,
-    )) = row
-    else {
-        return Ok(());
-    };
-    let Some(receipt) = receipt else {
-        return Ok(());
-    };
-    let container = &payload["container"];
-    let message = &payload["message"];
-    let action_channel = container["channel_id"]
-        .as_str()
-        .or(payload["channel"]["id"].as_str());
-    let action_thread = container["thread_ts"]
-        .as_str()
-        .or(message["thread_ts"].as_str());
-    let action_message = container["message_ts"].as_str().or(message["ts"].as_str());
-    // The original post receipt uniquely identifies the card within this channel.
-    if action_channel != Some(delivery_channel.as_str())
-        || action_thread.is_some_and(|value| {
-            value
-                != if delivery_thread.is_empty() {
-                    &receipt
-                } else {
-                    &delivery_thread
-                }
-        })
-        || action_message != Some(receipt.as_str())
-    {
-        return Ok(());
-    }
-    if key == "agent_avatar"
-        && avatar_image.is_none()
-        && tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM avatar_approval_jobs WHERE approval_id=?1)",
-            [id],
-            |row| row.get::<_, bool>(0),
-        )?
-    {
-        // The first verified click already reserved the decision.
-        return Ok(());
-    }
-    let (status, text) = if !approve {
-        (
-            "denied",
-            format!("Denied approval {id}. No change was applied."),
-        )
-    } else if key == TOOL_CALL {
-        ("approved", format!("Approved MCP call {id}."))
-    } else if key == NATIVE_CALL {
-        ("approved", format!("Approved tool call {id}."))
-    } else if key == GIT_PUSH {
-        (
-            "authorized",
-            format!("Approved push of {proposed}. Waiting for the Git worker."),
-        )
-    } else if !connector_proposal_valid(&key, &proposed) {
-        crate::diagnostics::event(
-            "slack",
-            "approve_configuration",
-            "connector_proposal_invalid",
-        );
-        (
-            "stale",
-            format!("Approval {id} expired. Submit a new proposal for {label}."),
-        )
-    } else {
-        let agent = target_agent.unwrap_or_else(crate::agents::id);
-        let secondary = agent != crate::agents::primary_id();
-        let current = crate::model::read_setting_for(&tx, &key, &agent, secondary)?;
-        let current = current
-            .as_deref()
-            .or_else(|| crate::model::default_raw(&key));
-        if current != Some(previous.as_str()) {
+        let Some((
+            channel,
+            thread,
+            previous,
+            proposed,
+            receipt,
+            key,
+            label,
+            delivery_channel,
+            delivery_thread,
+            automation_run,
+            target_agent,
+        )) = row
+        else {
+            log("pending_approval_missing");
+            return Ok(());
+        };
+        let Some(receipt) = receipt else {
+            log("delivery_receipt_missing");
+            return Ok(());
+        };
+        let container = &payload["container"];
+        let message = &payload["message"];
+        let action_channel = container["channel_id"]
+            .as_str()
+            .or(payload["channel"]["id"].as_str());
+        let action_thread = container["thread_ts"]
+            .as_str()
+            .or(message["thread_ts"].as_str());
+        let action_message = container["message_ts"].as_str().or(message["ts"].as_str());
+        // The original post receipt uniquely identifies the card within this channel.
+        if action_channel != Some(delivery_channel.as_str()) {
+            log("delivery_channel_mismatch");
+            return Ok(());
+        }
+        let expected_thread = if delivery_thread.is_empty() {
+            &receipt
+        } else {
+            &delivery_thread
+        };
+        if action_thread.is_some_and(|value| value != expected_thread) {
+            log("delivery_thread_mismatch");
+            return Ok(());
+        }
+        if action_message != Some(receipt.as_str()) {
+            log("delivery_message_mismatch");
+            return Ok(());
+        }
+        stage = "approval_check_reserved_decision";
+        if key == "agent_avatar"
+            && avatar_image.is_none()
+            && tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM avatar_approval_jobs WHERE approval_id=?1)",
+                [id],
+                |row| row.get::<_, bool>(0),
+            )?
+        {
+            log("decision_already_reserved");
+            return Ok(());
+        }
+        let (status, text) = if !approve {
+            (
+                "denied",
+                format!("Denied approval {id}. No change was applied."),
+            )
+        } else if key == TOOL_CALL {
+            ("approved", format!("Approved MCP call {id}."))
+        } else if key == NATIVE_CALL {
+            ("approved", format!("Approved tool call {id}."))
+        } else if key == GIT_PUSH {
+            (
+                "authorized",
+                format!("Approved push of {proposed}. Waiting for the Git worker."),
+            )
+        } else if !connector_proposal_valid(&key, &proposed) {
+            crate::diagnostics::event(
+                "slack",
+                "approve_configuration",
+                "connector_proposal_invalid",
+            );
             (
                 "stale",
-                format!("Approval {id} was not applied: {label} changed since it was requested."),
+                format!("Approval {id} expired. Submit a new proposal for {label}."),
             )
-        } else if key == "agent_avatar" {
-            match (proposed.as_str(), avatar_image) {
-                ("null", _) => {
-                    tx.execute(
-                        "DELETE FROM agent_avatar_images WHERE agent_id=?1",
-                        [&agent],
-                    )?;
-                    crate::model::write_setting_for(&tx, &key, &proposed, &agent, secondary)?;
-                    ("approved", format!("Approved change to {label}."))
-                }
-                (_, Some(Ok(png))) => {
-                    tx.execute(
-                        "INSERT INTO agent_avatar_images(agent_id,png) VALUES (?1,?2)
-                         ON CONFLICT(agent_id) DO UPDATE SET png=excluded.png",
-                        params![agent, png],
-                    )?;
-                    crate::model::write_setting_for(&tx, &key, &proposed, &agent, secondary)?;
-                    ("approved", format!("Approved change to {label}."))
-                }
-                (_, Some(Err(reason))) => {
-                    crate::diagnostics::event("slack", "snapshot_agent_avatar", reason);
-                    (
-                        "stale",
-                        format!(
-                            "Approval {id} could not copy the verified PNG. Check the source file and submit a new proposal."
-                        ),
-                    )
-                }
-                (_, None) => {
-                    // Persist only the validated Slack action. The worker copies the image
-                    // after this transaction commits, outside the socket receive loop.
-                    let action = json!({
-                        "team":{"id":app.workspace},
-                        "user":{"id":user},
-                        "container":{
-                            "channel_id":delivery_channel,
-                            "thread_ts":action_thread,
-                            "message_ts":receipt
-                        },
-                        "actions":[{"action_id":"bruce_approve","value":id.to_string()}]
-                    });
-                    tx.execute(
-                        "INSERT OR IGNORE INTO avatar_approval_jobs VALUES (?1,?2)",
-                        params![id, action.to_string()],
-                    )?;
-                    return tx.commit();
-                }
-            }
         } else {
-            crate::model::write_setting_for(&tx, &key, &proposed, &agent, secondary)?;
-            ("approved", format!("Approved change to {label}."))
+            let agent = target_agent.unwrap_or_else(crate::agents::id);
+            let secondary = agent != crate::agents::primary_id();
+            stage = "approval_read_current_setting";
+            let current = crate::model::read_setting_for(&tx, &key, &agent, secondary)?;
+            let current = current
+                .as_deref()
+                .or_else(|| crate::model::default_raw(&key));
+            if current != Some(previous.as_str()) {
+                log("setting_changed_since_proposal");
+                (
+                    "stale",
+                    format!(
+                        "Approval {id} was not applied: {label} changed since it was requested."
+                    ),
+                )
+            } else if key == "agent_avatar" {
+                match (proposed.as_str(), avatar_image) {
+                    ("null", _) => {
+                        stage = "approval_clear_avatar";
+                        tx.execute(
+                            "DELETE FROM agent_avatar_images WHERE agent_id=?1",
+                            [&agent],
+                        )?;
+                        crate::model::write_setting_for(&tx, &key, &proposed, &agent, secondary)?;
+                        ("approved", format!("Approved change to {label}."))
+                    }
+                    (_, Some(Ok(png))) => {
+                        stage = "approval_store_avatar";
+                        tx.execute(
+                            "INSERT INTO agent_avatar_images(agent_id,png) VALUES (?1,?2)
+                         ON CONFLICT(agent_id) DO UPDATE SET png=excluded.png",
+                            params![agent, png],
+                        )?;
+                        crate::model::write_setting_for(&tx, &key, &proposed, &agent, secondary)?;
+                        ("approved", format!("Approved change to {label}."))
+                    }
+                    (_, Some(Err(reason))) => {
+                        crate::diagnostics::event("slack", "snapshot_agent_avatar", reason);
+                        (
+                            "stale",
+                            format!(
+                                "Approval {id} could not copy the verified PNG. Check the source file and submit a new proposal."
+                            ),
+                        )
+                    }
+                    (_, None) => {
+                        // Persist only the validated Slack action. The worker copies the image
+                        // after this transaction commits, outside the socket receive loop.
+                        let action = json!({
+                            "team":{"id":app.workspace},
+                            "user":{"id":user},
+                            "container":{
+                                "channel_id":delivery_channel,
+                                "thread_ts":action_thread,
+                                "message_ts":receipt
+                            },
+                            "actions":[{"action_id":"bruce_approve","value":id.to_string()}]
+                        });
+                        stage = "approval_queue_avatar";
+                        tx.execute(
+                            "INSERT OR IGNORE INTO avatar_approval_jobs VALUES (?1,?2)",
+                            params![id, action.to_string()],
+                        )?;
+                        stage = "approval_commit_avatar_job";
+                        tx.commit()?;
+                        log("avatar_copy_queued");
+                        return Ok(());
+                    }
+                }
+            } else {
+                stage = "approval_write_setting";
+                crate::model::write_setting_for(&tx, &key, &proposed, &agent, secondary)?;
+                ("approved", format!("Approved change to {label}."))
+            }
+        };
+        stage = "approval_resolve";
+        resolve(&tx, id, status, &text)?;
+        if automation_run.is_some() {
+            stage = "approval_store_automation_approver";
+            tx.execute(
+                "UPDATE config_approvals SET automation_approver=?2 WHERE id=?1",
+                params![id, user],
+            )?;
         }
+        // Other approval types inherit the same in-place Slack update.
+        let result = format!(
+            "Gateway approval result for {key} (approval {id}): Slack decision={}, state={status}. {text} Use this result as context for any remaining work in this thread. The decision applies only to the original operation.",
+            if approve { "approved" } else { "denied" },
+        );
+        stage = "approval_enqueue_followup";
+        crate::turns::enqueue_approval(&tx, &channel, &thread, user, &result, automation_run)
+            .inspect_err(|_| {
+                crate::diagnostics::event("slack", "approval_followup_enqueue", "database_error");
+            })?;
+        stage = "approval_commit";
+        tx.commit()?;
+        log(status);
+        Ok(())
     };
-    resolve(&tx, id, status, &text)?;
-    if automation_run.is_some() {
-        tx.execute(
-            "UPDATE config_approvals SET automation_approver=?2 WHERE id=?1",
-            params![id, user],
-        )?;
-    }
-    // Other approval types inherit the same in-place Slack update.
-    let result = format!(
-        "Gateway approval result for {key} (approval {id}): Slack decision={}, state={status}. {text} Use this result as context for any remaining work in this thread. The decision applies only to the original operation.",
-        if approve { "approved" } else { "denied" },
-    );
-    crate::turns::enqueue_approval(&tx, &channel, &thread, user, &result, automation_run)
-        .inspect_err(|_| {
-            crate::diagnostics::event("slack", "approval_followup_enqueue", "database_error");
-        })?;
-    tx.commit()
+    result().inspect_err(|error| {
+        log_approval_sql_error(stage, id, error);
+    })
 }
 
-pub async fn run_avatar_approvals(app: &crate::App) -> rusqlite::Result<()> {
-    loop {
-        let job = app
-            .db
-            .lock()
-            .expect("db lock")
-            .query_row(
-                "SELECT a.id,j.action_json,a.proposed,a.originating_turn
+fn log_approval_sql_error(stage: &str, id: i64, error: &rusqlite::Error) {
+    crate::diagnostics::detail(
+        "slack",
+        stage,
+        "sqlite_error",
+        format_args!("approval={id} sqlite_code={:?}", error.sqlite_error_code()),
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn approval_sql_failure_logs_stage_and_id() {
+    let db = Connection::open_in_memory().unwrap();
+    let error = db
+        .execute("INSERT INTO missing_approval_table VALUES (1)", [])
+        .unwrap_err();
+    log_approval_sql_error("approval_resolve", 367, &error);
+    assert!(error.sqlite_error_code().is_some());
+}
+
+type AvatarJob = (i64, String, String, Option<i64>);
+
+fn load_avatar_job(db: &Connection) -> rusqlite::Result<Option<AvatarJob>> {
+    db.query_row(
+        "SELECT a.id,j.action_json,a.proposed,a.originating_turn
              FROM avatar_approval_jobs j
              JOIN config_approvals a ON a.id=j.approval_id
              JOIN outbox o ON o.id=a.outbox_id
              WHERE o.agent_id=gateway_agent() AND a.status='pending'
              ORDER BY a.id LIMIT 1",
-                [],
-                |row| {
-                    Ok((
-                        row.get::<_, i64>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, String>(2)?,
-                        row.get::<_, Option<i64>>(3)?,
-                    ))
-                },
-            )
-            .optional()?;
+        [],
+        |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, Option<i64>>(3)?,
+            ))
+        },
+    )
+    .optional()
+    .inspect_err(|error| {
+        crate::diagnostics::detail(
+            "slack",
+            "load_avatar_job",
+            "sqlite_error",
+            format_args!("sqlite_code={:?}", error.sqlite_error_code()),
+        );
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn avatar_job_lookup_failure_logs_its_stage() {
+    let uninitialized = Connection::open_in_memory().unwrap();
+    assert!(
+        load_avatar_job(&uninitialized)
+            .unwrap_err()
+            .sqlite_error_code()
+            .is_some()
+    );
+}
+
+pub async fn run_avatar_approvals(app: &crate::App) -> rusqlite::Result<()> {
+    loop {
+        let job = load_avatar_job(&app.db.lock().expect("db lock"))?;
         let Some((id, action, proposal, turn)) = job else {
             tokio::time::sleep(std::time::Duration::from_millis(500)).await;
             continue;
         };
         let apply = async {
+            crate::diagnostics::event("slack", "snapshot_agent_avatar", "copy_started");
             if let Ok(action) = serde_json::from_str(&action) {
                 let image = async {
                     let source: crate::model::AgentAvatar =

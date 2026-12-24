@@ -405,6 +405,11 @@ with tempfile.TemporaryDirectory() as tmp:
                 seen = result("D1", "16.0", SET_MODEL, answer="approval requested: " + NEXT_MODEL)
 
                 click("U5", "unlisted-click", thread="16.0")
+                click("U1", "wrong-thread-click", thread="16.1")
+                logs = gateway_log.read_text()
+                for reason in ("sender_not_allowed", "delivery_thread_mismatch"):
+                    assert any(f"stage=approval_action outcome={reason}" in line
+                               and f"approval={approval_id}" in line for line in logs.splitlines())
                 assert saved_model() is None
                 click("U2", "allowed-click", thread="16.0")
                 check_update("Approved change to default model (deployment-wide).")
