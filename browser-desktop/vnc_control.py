@@ -1,5 +1,5 @@
 #!/opt/vnc/bin/python3
-"""Control an approved RFB target using a password supplied on stdin."""
+"""Control an approved RFB target using credentials supplied on stdin."""
 import base64
 from contextlib import contextmanager
 from ctypes import CDLL, c_char_p, c_ulong
@@ -179,8 +179,9 @@ def main():
 
 def connect_and_execute(address, request):
     try:
-        client = api.connect(address,
-                             password=request["password"], timeout=8)
+        client = api.connect(
+            address, username=request.get("username"), password=request["password"], timeout=8
+        )
         # The API connects asynchronously. A refresh confirms handshake and auth.
         with TemporaryDirectory() as directory:
             client.captureScreen(str(Path(directory) / "ready.png"))

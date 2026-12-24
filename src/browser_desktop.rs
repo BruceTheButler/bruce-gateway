@@ -485,19 +485,22 @@ async fn vnc_call(db: &crate::Db, target: &VncTarget, args: &Value) -> Result<Va
         return Err("unsupported_vnc_action");
     }
     let agent = crate::agents::id();
-    let password = {
+    let (username, password) = {
         let db = db.lock().expect("db lock");
         let account = crate::auth::select_account(&db, &target.credential_service, &agent)
             .map_err(|error| error.reason())?;
         match crate::auth::account_secret(&db, &target.credential_service, "", &agent, &account)
             .map_err(|_| "credential_lookup_failed")?
         {
-            Some(crate::auth::AccountSecret::Password { password, .. }) => password,
+            Some(crate::auth::AccountSecret::Password { username, password }) => {
+                (username, password)
+            }
             _ => return Err("vnc_password_unavailable"),
         }
     };
     run_vnc(
         json!({"host":target.host,"port":target.port}),
+        Some(&username),
         &password,
         args,
     )
@@ -514,7 +517,7 @@ async fn browser_vnc(name: &str, args: &Value) -> Result<Value, &'static str> {
     let password =
         std::fs::read_to_string(password_path).map_err(|_| "browser_vnc_password_read_failed")?;
     drop(_start);
-    run_vnc(json!({"container":name}), &password, args).await
+    run_vnc(json!({"container":name}), None, &password, args).await
 }
 
 async fn provision_browser_vnc_password(name: &str, path: &Path) -> Result<(), &'static str> {
@@ -557,12 +560,17 @@ async fn provision_browser_vnc_password(name: &str, path: &Path) -> Result<(), &
     Ok(())
 }
 
-async fn run_vnc(target: Value, password: &str, args: &Value) -> Result<Value, &'static str> {
+async fn run_vnc(
+    target: Value,
+    username: Option<&str>,
+    password: &str,
+    args: &Value,
+) -> Result<Value, &'static str> {
     let mut command = Command::new("/opt/vnc/bin/python3");
     command.arg("/opt/bruce-vnc-control.py").kill_on_drop(true);
     let result = controller(
         command,
-        &json!({"target":target,"password":password,"command":args}),
+        &json!({"target":target,"username":username,"password":password,"command":args}),
     )
     .await
     .map_err(|error| match error.kind() {
