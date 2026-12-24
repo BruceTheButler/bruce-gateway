@@ -119,6 +119,22 @@ pub(super) const ALL: &[super::Migration] = &[
         )",
         )
     },
+    |db| {
+        db.execute_batch(
+            "CREATE TABLE agent_avatar_images (agent_id TEXT PRIMARY KEY, png BLOB NOT NULL);
+         CREATE TABLE avatar_proposal_metrics (outcome TEXT PRIMARY KEY, count INTEGER NOT NULL);
+         ALTER TABLE config_approvals ADD COLUMN originating_turn INTEGER;
+         CREATE TABLE avatar_approval_jobs (
+             approval_id INTEGER PRIMARY KEY REFERENCES config_approvals(id) ON DELETE CASCADE,
+             action_json TEXT NOT NULL
+         );
+         CREATE TRIGGER finish_avatar_job AFTER UPDATE OF status ON config_approvals
+         WHEN NEW.status <> 'pending'
+         BEGIN
+             DELETE FROM avatar_approval_jobs WHERE approval_id=NEW.id;
+         END;",
+        )
+    },
 ];
 
 fn version_021(db: &Connection) -> rusqlite::Result<()> {

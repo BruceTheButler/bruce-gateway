@@ -32,30 +32,88 @@ pub fn validate_network(network: &str) -> io::Result<()> {
 }
 
 async fn docker(args: &[&str]) -> io::Result<std::process::Output> {
-    let result = timeout(
-        Duration::from_secs(30),
-        Command::new("docker")
-            .args(["--host", "unix:///var/run/docker.sock"])
-            .args(args)
-            .env_remove("DOCKER_CONTEXT")
-            .stdin(Stdio::null())
-            .kill_on_drop(true)
-            .output(),
-    )
-    .await
-    .map_err(|_| {
-        crate::diagnostics::detail(
-            "sandbox",
-            args[0],
+    let mut command = Command::new("docker");
+    command
+        .args(["--host", "unix:///var/run/docker.sock"])
+        .args(args)
+        .env_remove("DOCKER_CONTEXT");
+    docker_output(command, args[0], Duration::from_secs(30)).await
+}
+
+async fn docker_output(
+    mut command: Command,
+    operation: &str,
+    deadline: Duration,
+) -> io::Result<std::process::Output> {
+    use tokio::io::AsyncReadExt;
+
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .inspect_err(|error| crate::diagnostics::io_error("sandbox", operation, error))?;
+    let mut stdout_pipe = child.stdout.take().expect("piped Docker stdout");
+    let mut stderr_pipe = child.stderr.take().expect("piped Docker stderr");
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let result = timeout(deadline, async {
+        let (status, _, _) = tokio::try_join!(
+            child.wait(),
+            stdout_pipe.read_to_end(&mut stdout),
+            stderr_pipe.read_to_end(&mut stderr),
+        )?;
+        Ok::<_, io::Error>(status)
+    })
+    .await;
+    let (outcome, error) = match result {
+        Ok(Ok(status)) => {
+            return Ok(std::process::Output {
+                status,
+                stdout,
+                stderr,
+            });
+        }
+        Ok(Err(error)) => ("docker_io_error", error),
+        Err(_) => (
             "docker_timeout",
-            format_args!("timeout_s=30"),
-        );
-        io::Error::new(
-            io::ErrorKind::TimedOut,
-            "Docker sandbox operation timed out",
+            io::Error::new(
+                io::ErrorKind::TimedOut,
+                "Docker sandbox operation timed out",
+            ),
+        ),
+    };
+    crate::diagnostics::detail(
+        "sandbox",
+        operation,
+        outcome,
+        format_args!(
+            "timeout_ms={} kind={:?} errno={:?} incomplete=true stderr={:?}",
+            deadline.as_millis(),
+            error.kind(),
+            error.raw_os_error(),
+            String::from_utf8_lossy(&stderr),
+        ),
+    );
+    Err(error)
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn docker_timeout_reports_captured_stderr() {
+    let mut command = Command::new("/bin/sh");
+    command.args([
+        "-c",
+        "printf 'fixture-stalled-docker-diagnostic' >&2; exec sleep 10",
+    ]);
+    let result = crate::diagnostics::TURN
+        .scope(
+            729,
+            docker_output(command, "fixture_inspect", Duration::from_millis(250)),
         )
-    })?;
-    result.inspect_err(|e| crate::diagnostics::io_error("sandbox", args[0], e))
+        .await;
+    assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
 }
 
 fn checked(output: std::process::Output, operation: &str) -> io::Result<Vec<u8>> {
@@ -66,7 +124,11 @@ fn checked(output: std::process::Output, operation: &str) -> io::Result<Vec<u8>>
             "sandbox",
             operation,
             "docker_rejected",
-            format_args!("exit_code={:?}", output.status.code()),
+            format_args!(
+                "exit_code={:?} stderr={:?}",
+                output.status.code(),
+                String::from_utf8_lossy(&output.stderr)
+            ),
         );
         Err(io::Error::other(format!(
             "Docker sandbox {operation} failed: {}",
@@ -357,10 +419,6 @@ async fn resolve_mounts(mounts: Vec<Bind>) -> io::Result<Vec<Bind>> {
         .collect()
 }
 
-pub async fn container() -> io::Result<String> {
-    provision(&crate::agents::id()).await
-}
-
 pub(crate) fn deployment_image() -> String {
     env::var("BRUCE_SANDBOX_IMAGE")
         .ok()
@@ -468,6 +526,17 @@ async fn provision_once(agent: &str) -> io::Result<String> {
         )?;
     } else if !String::from_utf8_lossy(&inspected.stderr).contains("No such container") {
         checked(inspected, "container lookup")?;
+    } else {
+        crate::diagnostics::detail(
+            "sandbox",
+            "container_lookup",
+            "container_missing",
+            format_args!(
+                "exit_code={:?} stderr={:?}",
+                inspected.status.code(),
+                String::from_utf8_lossy(&inspected.stderr)
+            ),
+        );
     }
 
     let owner = format!("{OWNER}={agent}");
@@ -512,7 +581,16 @@ async fn provision_once(agent: &str) -> io::Result<String> {
     args.push(image_id);
     let output = docker(&args).await?;
     if create_name_conflict(&output) {
-        crate::diagnostics::event("sandbox", "creation", "concurrent_container_creation");
+        crate::diagnostics::detail(
+            "sandbox",
+            "creation",
+            "concurrent_container_creation",
+            format_args!(
+                "exit_code={:?} stderr={:?}",
+                output.status.code(),
+                String::from_utf8_lossy(&output.stderr)
+            ),
+        );
         return Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
             "sandbox was created concurrently",

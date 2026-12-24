@@ -624,6 +624,88 @@ with tempfile.TemporaryDirectory() as tmp:
                     current = json.loads(sandbox_state.read_text())
                     assert current["State"]["Running"]
                     assert current.get("fixture_generation") == (None if replace else index), config
+                # An approved image read must not hold the socket acknowledgement.
+                avatar_png = base64.b64decode(
+                    (Path(__file__).resolve().parents[1] / "src/settings/icons/apple-touch-icon.png.base64").read_text()
+                )
+                (gateway_cwd / "data/workspaces/bruce/fixture-avatar.png").write_bytes(avatar_png)
+                snapshot = json.dumps({
+                    "source_agent": "bruce", "path": "fixture-avatar.png",
+                    "sha256": hashlib.sha256(avatar_png).hexdigest(),
+                })
+                with sqlite3.connect(db) as conn:
+                    outbox = conn.execute(
+                        "INSERT INTO outbox(agent_id,channel,thread,text,state,receipt) "
+                        "VALUES ('bruce','D1','99.0','Approval requested: avatar','sent','99.1')"
+                    ).lastrowid
+                    avatar_approval = conn.execute(
+                        "INSERT INTO config_approvals(outbox_id,channel,thread,previous,proposed,"
+                        "setting_key,label,target_agent) VALUES (?,'D1','99.0','null',?,"
+                        "'agent_avatar','avatar','bruce')",
+                        (outbox, snapshot),
+                    ).lastrowid
+                frames.put({"type": "interactive", "envelope_id": "approve-avatar", "payload": {
+                    "type": "block_actions", "team": {"id": "T1"}, "user": {"id": "U1"},
+                    "container": {"channel_id": "D1", "thread_ts": "99.0", "message_ts": "99.1"},
+                    "actions": [{"action_id": "bruce_approve", "value": str(avatar_approval)}],
+                }})
+                assert acks.get(timeout=3) == "approve-avatar"
+                deadline = time.monotonic() + 5
+                while not (gateway_cwd / "fixture-avatar-copy-started").exists():
+                    assert time.monotonic() < deadline
+                    time.sleep(.025)
+                frames.put({"type": "interactive", "envelope_id": "late-avatar-deny", "payload": {
+                    "type": "block_actions", "team": {"id": "T1"}, "user": {"id": "U1"},
+                    "container": {"channel_id": "D1", "thread_ts": "99.0", "message_ts": "99.1"},
+                    "actions": [{"action_id": "bruce_deny", "value": str(avatar_approval)}],
+                }})
+                assert acks.get(timeout=3) == "late-avatar-deny"
+                frames.put({"type": "hello", "envelope_id": "during-avatar-copy"})
+                assert acks.get(timeout=3) == "during-avatar-copy"
+                with sqlite3.connect(db) as conn:
+                    assert not conn.execute("SELECT 1 FROM agent_avatar_images").fetchone()
+                (gateway_cwd / "fixture-avatar-copy-release").touch()
+                update = sent.get(timeout=8)
+                assert "Approved change to avatar" in update["text"], update
+                seen = approval_result("99.0", "Slack decision=approved, state=approved", NEXT_MODEL)
+                with sqlite3.connect(db) as conn:
+                    assert conn.execute("SELECT png FROM agent_avatar_images").fetchone() == (avatar_png,)
+                    assert not conn.execute("SELECT 1 FROM avatar_approval_jobs").fetchone()
+                (gateway_cwd / "fixture-avatar-copy-started").unlink()
+                (gateway_cwd / "fixture-avatar-copy-release").unlink()
+                with sqlite3.connect(db) as conn:
+                    outbox = conn.execute(
+                        "INSERT INTO outbox(agent_id,channel,thread,text,state,receipt) "
+                        "VALUES ('bruce','D1','98.0','Approval requested: avatar','sent','98.1')"
+                    ).lastrowid
+                    failed_approval = conn.execute(
+                        "INSERT INTO config_approvals(outbox_id,channel,thread,previous,proposed,"
+                        "setting_key,label,target_agent,originating_turn) VALUES (?,'D1','98.0',?,?,"
+                        "'agent_avatar','avatar','bruce',729)",
+                        (outbox, snapshot, snapshot.replace("fixture-avatar.png", "fixture-avatar-failure.png")),
+                    ).lastrowid
+                frames.put({"type": "interactive", "envelope_id": "approve-unreadable-avatar", "payload": {
+                    "type": "block_actions", "team": {"id": "T1"}, "user": {"id": "U1"},
+                    "container": {"channel_id": "D1", "thread_ts": "98.0", "message_ts": "98.1"},
+                    "actions": [{"action_id": "bruce_approve", "value": str(failed_approval)}],
+                }})
+                assert acks.get(timeout=3) == "approve-unreadable-avatar"
+                deadline = time.monotonic() + 5
+                while not (gateway_cwd / "fixture-avatar-copy-started").exists():
+                    assert time.monotonic() < deadline
+                    time.sleep(.025)
+                (gateway_cwd / "fixture-avatar-copy-release").touch()
+                update = sent.get(timeout=8)
+                assert "could not copy the verified PNG" in update["text"], update
+                seen = approval_result("98.0", "Slack decision=approved, state=stale", NEXT_MODEL)
+                assert any(
+                    f"stage=read outcome=subprocess_failed turn=729 approval={failed_approval}" in line
+                    and 'exit_code=Some(125) incomplete=false stderr="fixture-approval-workspace-read-failed' in line
+                    for line in gateway_log.read_text().splitlines()
+                )
+                with sqlite3.connect(db) as conn:
+                    assert conn.execute("SELECT png FROM agent_avatar_images").fetchone() == (avatar_png,)
+                    assert not conn.execute("SELECT 1 FROM avatar_approval_jobs").fetchone()
             else:
                 seen = result("D1", "62.0", "The gateway restarted while this turn was running.",
                               model=NEXT_MODEL, answer="Finished after gateway restart.")

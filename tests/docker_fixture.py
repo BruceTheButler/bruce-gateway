@@ -37,6 +37,11 @@ image_ids = {
     "fixture-sandbox:updated": "sha256:updated-image",
 }
 if verb == "image":
+    marker = Path.cwd() / "data/workspaces/bruce/fixture-provision-outage"
+    if marker.exists():
+        marker.unlink()
+        print("fixture-image-inspection-diagnostic", file=sys.stderr)
+        sys.exit(125)
     assert args[3:6] == ["inspect", "--format", "{{.Id}}"], args
     print(image_ids[args[6]])
     sys.exit(0)
@@ -77,6 +82,11 @@ if verb == "rm":
     sandbox_state.unlink()
     sys.exit(0)
 if verb == "create":
+    conflict = Path.cwd() / "fixture-create-conflict"
+    if conflict.exists():
+        conflict.unlink()
+        print("container name is already in use: fixture-create-conflict-diagnostic", file=sys.stderr)
+        sys.exit(125)
     assert not sandbox_state.exists(), args
     assert args[args.index("--name") + 1] == name
     mounts = [args[i + 1] for i, arg in enumerate(args) if arg == "--mount"]
@@ -151,6 +161,17 @@ if args[-8:-5] == ["/usr/bin/python3", "-I", "-c"]:
     assert isolated == "-I" and command_flag == "-c"
     assert operation in ("read", "write") and root in ("/workspace", "/repos")
     assert ("--interactive" in args) == (operation == "write")
+    if filename in ("fixture-avatar.png", "fixture-avatar-failure.png") and operation == "read":
+        import time
+        Path.cwd().joinpath("fixture-avatar-copy-started").touch()
+        deadline = time.monotonic() + 12
+        while not Path.cwd().joinpath("fixture-avatar-copy-release").exists():
+            if time.monotonic() >= deadline:
+                sys.exit("fixture avatar read timed out")
+            time.sleep(.025)
+        if filename == "fixture-avatar-failure.png":
+            print("fixture-approval-workspace-read-failed", file=sys.stderr)
+            sys.exit(125)
     if filename == "fixture-docker-failure":
         print("Cannot connect to the Docker daemon: fixture-private-diagnostic", file=sys.stderr)
         sys.exit(125)

@@ -794,6 +794,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             _=imessage::run(db.clone())=>{},
             r=turns::run(db.clone(),&identity,&slack_api)=>diagnostics::check("gateway","turns",r)?,
             r=async { if secondary { std::future::pending().await } else { approvals::run_pushes(db.clone()).await } }=>diagnostics::check("gateway","pushes",r)?,
+            r=approvals::run_avatar_approvals(&app)=>diagnostics::check("gateway","avatar_approvals",r)?,
             r=tokio::signal::ctrl_c()=>r?,
             _=terminate.recv()=>{},
         }

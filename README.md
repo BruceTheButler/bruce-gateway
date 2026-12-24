@@ -628,6 +628,17 @@ session-scoped voice selector in Codex.
     Offer **View Account Setup** at `/settings/identities`.
   - `voice_agent_admission_denied` if the Slack account is linked and has no
     agent access. Ask an administrator to grant access.
+
+  Set `agent_avatar` for the target agent through the `configuration` tool.
+  The value is a PNG path relative to the proposing agent's `/workspace`,
+  such as `avatars/portrait.png`. The approval records both the source
+  workspace, target agent and image fingerprint. At approval, the gateway
+  copies the verified PNG into its persistent database, replacing the prior
+  snapshot. Use an empty string to remove that snapshot and restore the
+  default. The workspace reader accepts regular files up to 4 MiB and rejects
+  symlinks. Only callers admitted to the target agent's voice roster can fetch
+  its portrait.
+
 - Upgrade `GET /voice/call` to a WebSocket and send one JSON start message
   with `agent` and `offer` (the WebRTC SDP). The gateway sends either
   `{"answer":"..."}` or `{"error":"reason"}`. Each socket owns one call.
@@ -641,6 +652,8 @@ The primary `/metrics` listener exposes
 `bruce_gateway_voice_active_sessions` (open control sockets),
 `bruce_gateway_voice_starts_total{outcome}` (signalling starts by outcome)
 `bruce_gateway_voice_roster_requests_total{outcome}` (roster requests by outcome),
+`bruce_gateway_voice_avatar_requests_total{outcome}` (portrait requests by outcome),
+`bruce_gateway_voice_avatar_proposals_total{outcome}` (portrait proposals by outcome),
 and `bruce_gateway_voice_start_duration_seconds` (time from upgrade to the
 signalling outcome in seconds). Credentials, SDP and conversation content stay
 out of gateway diagnostics.

@@ -113,6 +113,7 @@ async fn run(
         output_limit,
         input,
         &mut stderr,
+        &crate::agents::id(),
     )
     .await?;
     Ok((status, stdout, stderr))
@@ -125,11 +126,12 @@ async fn run_with_stderr(
     output_limit: usize,
     input: Option<std::fs::File>,
     captured_stderr: &mut Capture,
+    agent: &str,
 ) -> Result<(std::process::ExitStatus, Capture)> {
     let dir = working_directory(workdir)?;
     let seconds = timeout_seconds.unwrap_or(120);
     let duration = format!("{seconds}s");
-    let container = crate::sandbox::container().await?;
+    let container = crate::sandbox::provision(agent).await?;
     let mut process = Command::new("docker");
     process.args(["--host", "unix:///var/run/docker.sock", "exec"]);
     if input.is_some() {
@@ -475,6 +477,16 @@ pub(crate) async fn workspace_file(
     limit: usize,
     body: Option<Vec<u8>>,
 ) -> std::result::Result<Vec<u8>, &'static str> {
+    workspace_file_for(&crate::agents::id(), root, path, limit, body).await
+}
+
+pub(crate) async fn workspace_file_for(
+    agent: &str,
+    root: &str,
+    path: &str,
+    limit: usize,
+    body: Option<Vec<u8>>,
+) -> std::result::Result<Vec<u8>, &'static str> {
     use std::io::Write;
     let operation = if body.is_some() { "write" } else { "read" };
     let input = if let Some(bytes) = body {
@@ -502,6 +514,7 @@ pub(crate) async fn workspace_file(
         limit,
         input,
         &mut stderr,
+        agent,
     )
     .await;
     let (status, (bytes, truncated)) = match result {

@@ -2,7 +2,7 @@
 //! clients or workers: it can include URLs, credentials or user content.
 use std::{fmt, io, time::Instant};
 
-tokio::task_local! { pub static TURN: i64; pub static VOICE_CALL: u64; }
+tokio::task_local! { pub static TURN: i64; pub static VOICE_CALL: u64; pub static APPROVAL: i64; }
 
 pub fn event(component: &str, stage: &str, outcome: &str) {
     detail(component, stage, outcome, format_args!(""));
@@ -12,13 +12,18 @@ pub fn detail(component: &str, stage: &str, outcome: &str, detail: fmt::Argument
     let turn = TURN
         .try_with(|id| id.to_string())
         .unwrap_or_else(|_| "-".into());
+    let approval = APPROVAL
+        .try_with(|id| format!(" approval={id}"))
+        .unwrap_or_default();
     if let Ok(call) = VOICE_CALL.try_with(|id| *id) {
         eprintln!(
-            "component={component} stage={stage} outcome={outcome} turn={turn} voice_call={call} {detail}"
+            "component={component} stage={stage} outcome={outcome} turn={turn} voice_call={call}{approval} {detail}"
         );
         return;
     }
-    eprintln!("component={component} stage={stage} outcome={outcome} turn={turn} {detail}");
+    eprintln!(
+        "component={component} stage={stage} outcome={outcome} turn={turn}{approval} {detail}"
+    );
 }
 
 pub fn io_error(component: &str, stage: &str, error: &io::Error) {

@@ -18,6 +18,7 @@ from docker_fixture import install_fake_docker
 with tempfile.TemporaryDirectory() as tmp:
     db = str(pathlib.Path(tmp) / "state.sqlite")
     install_fake_docker(pathlib.Path(tmp), db)
+    (pathlib.Path(tmp) / "fixture-create-conflict").touch()
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
         port = s.getsockname()[1]
@@ -171,6 +172,12 @@ with tempfile.TemporaryDirectory() as tmp:
                         if (!photo.ok || photo.base64 !== data) throw Error("photo round trip failed");
                         const outage = tool("write_workspace_file", {path: "fixture-docker-failure", text: "fixture-private-file-body"});
                         if (outage.error !== "docker_daemon_unreachable") throw Error("docker failure missing");
+                        const readOutage = tool("read_workspace_file", {path: "fixture-docker-failure", encoding: "base64"});
+                        if (readOutage.error !== "docker_daemon_unreachable") throw Error("docker read failure missing");
+                        const marker = tool("write_workspace_file", {path: "fixture-provision-outage", text: "marker"});
+                        if (!marker.ok) throw Error("provisioning fixture setup failed");
+                        const failedProvision = tool("read_workspace_file", {path: "photo", encoding: "base64"});
+                        if (failedProvision.error !== "sandbox_execution_failed") throw Error("provisioning failure missing");
                         """,
                         'await Promise.resolve(); throw new Error("fixture script exception");',
                     ]
@@ -199,19 +206,40 @@ with tempfile.TemporaryDirectory() as tmp:
                         "WHERE r.script IS NOT NULL AND u.state='failed'").fetchone()
                 logs = log_path.read_text()
                 assert f"component=automation stage=script outcome=script_evaluation_failed turn={failure}" in logs
-                assert 'bruce_gateway_workspace_file_operations_total{operation="read",outcome="failure"} 1' in metrics
+                assert 'bruce_gateway_workspace_file_operations_total{operation="read",outcome="failure"} 3' in metrics
                 assert 'bruce_gateway_workspace_file_operations_total{operation="write",outcome="failure"} 2' in metrics
                 assert "component=workspace_file stage=write outcome=invalid_base64 turn=" in logs
                 assert "fixture-private-body!" not in logs
                 assert 'bruce_gateway_workspace_file_operations_total{operation="read",outcome="success"} 1' in metrics
-                assert 'bruce_gateway_workspace_file_operations_total{operation="write",outcome="success"} 1' in metrics
+                assert 'bruce_gateway_workspace_file_operations_total{operation="write",outcome="success"} 2' in metrics
                 assert "AQID" * 20 not in logs
                 assert "fixture-private-file-body" not in logs
+                for operation in ("read", "write"):
+                    assert any(
+                        f"component=workspace_file stage={operation} outcome=subprocess_failed turn=" in line
+                        and "turn=- " not in line
+                        and 'exit_code=Some(125) incomplete=false stderr="Cannot connect to the Docker daemon: fixture-private-diagnostic' in line
+                        for line in logs.splitlines()
+                    )
                 assert any(
-                    "component=workspace_file stage=write outcome=subprocess_failed turn=" in line
-                    and 'exit_code=Some(125) incomplete=false stderr="Cannot connect to the Docker daemon: fixture-private-diagnostic' in line
+                    "component=sandbox stage=image lookup outcome=docker_rejected turn=" in line
+                    and "turn=- " not in line
+                    and 'exit_code=Some(125) stderr="fixture-image-inspection-diagnostic' in line
                     for line in logs.splitlines()
                 )
+                assert any(
+                    "component=sandbox stage=creation outcome=concurrent_container_creation turn=" in line
+                    and "turn=- " not in line
+                    and 'exit_code=Some(125) stderr="container name is already in use: fixture-create-conflict-diagnostic' in line
+                    for line in logs.splitlines()
+                )
+                assert any(
+                    "component=sandbox stage=container_lookup outcome=container_missing turn=" in line
+                    and "turn=- " not in line
+                    and 'exit_code=Some(1) stderr="Error: No such container: bruce-managed-sandbox-bruce' in line
+                    for line in logs.splitlines()
+                )
+                assert "fixture-docker-failure" not in logs
                 diagnostic, = (
                     line for line in logs.splitlines()
                     if f"stage=script_evaluate outcome=script_evaluation_failed turn={failure} " in line

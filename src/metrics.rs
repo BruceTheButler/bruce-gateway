@@ -57,6 +57,49 @@ pub(crate) fn record_connector_proposal(db: &Connection, operation: &str, outcom
     }
 }
 
+pub(crate) fn record_avatar_proposal(db: &Db, result: &serde_json::Value) {
+    let outcome = if result["approval_id"].is_number() {
+        "pending"
+    } else if result["status"] == "unchanged" {
+        "unchanged"
+    } else {
+        "rejected"
+    };
+    if db
+        .lock()
+        .expect("db lock")
+        .execute(
+            "INSERT INTO avatar_proposal_metrics VALUES (?1,1)
+         ON CONFLICT(outcome) DO UPDATE SET count=count+1",
+            [outcome],
+        )
+        .is_err()
+    {
+        diagnostics::event("metrics", "record_avatar_proposal", "sqlite_error");
+    }
+}
+
+fn avatar_proposal_metrics(db: &Connection, registry: &Registry) -> rusqlite::Result<()> {
+    let counter = prometheus::IntCounterVec::new(
+        Opts::new(
+            "bruce_gateway_voice_avatar_proposals_total",
+            "Voice avatar configuration proposals across gateway workers.",
+        ),
+        &["outcome"],
+    )
+    .unwrap();
+    for outcome in ["pending", "unchanged", "rejected"] {
+        let count = db.query_row(
+            "SELECT COALESCE((SELECT count FROM avatar_proposal_metrics WHERE outcome=?1),0)",
+            [outcome],
+            |row| row.get::<_, i64>(0),
+        )?;
+        counter.with_label_values(&[outcome]).inc_by(count as u64);
+    }
+    registry.register(Box::new(counter)).unwrap();
+    Ok(())
+}
+
 pub(crate) fn configuration_access(db: &Db, outcome: &'static str) {
     configuration_access_on(&db.lock().expect("db lock"), outcome);
 }
@@ -780,6 +823,7 @@ pub(crate) async fn scrape(State(db): State<Db>) -> Response {
             &OPERATION_LATENCY_BOUNDS,
         )?;
         configuration_access_metrics(&db, &registry)?;
+        avatar_proposal_metrics(&db, &registry)?;
         connector_proposal_metrics(&db, &registry)?;
         automation_metrics(&db, &registry)?;
         if let Err(error) = credential_service_read_metrics(&db, &registry) {

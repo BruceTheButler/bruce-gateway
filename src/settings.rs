@@ -213,6 +213,7 @@ impl Web {
             .route("/settings/settings.js", get(script))
             .route("/settings/settings.css", get(style))
             .route("/settings/icons/{name}", get(icon))
+            .route("/settings/voice-avatars/{agent}", get(voice_avatar))
             .route("/settings/accounts/{connector}", get(managed::page))
             .route("/settings/accounts.js", get(managed::script))
             .route(
@@ -1087,6 +1088,55 @@ fn admitted_agents(
     Ok((agents, linked))
 }
 
+async fn voice_avatar(
+    State(web): State<Web>,
+    headers: HeaderMap,
+    Path(agent): Path<String>,
+) -> Response {
+    static REQUESTS: std::sync::LazyLock<prometheus::IntCounterVec> =
+        std::sync::LazyLock::new(|| {
+            prometheus::register_int_counter_vec!(
+                "bruce_gateway_voice_avatar_requests_total",
+                "Voice avatar requests by outcome",
+                &["outcome"]
+            )
+            .unwrap()
+        });
+    const MISSING: Failure = (StatusCode::NOT_FOUND, "avatar_not_found");
+    let result = async {
+        let (_, agents) = voice_access(&web, &headers)
+            .await
+            .map_err(|err| ("access_denied", err))?;
+        if !agents.contains(&agent) {
+            return Err(("agent_admission_denied", MISSING));
+        }
+        let png: Vec<u8> = web
+            .app
+            .db
+            .lock()
+            .expect("db lock")
+            .query_row(
+                "SELECT png FROM agent_avatar_images WHERE agent_id=?1",
+                [&agent],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|_| ("snapshot_read_failed", DATABASE))?
+            .ok_or(("avatar_unset", MISSING))?;
+        Ok(([(header::CONTENT_TYPE, "image/png")], png).into_response())
+    }
+    .await;
+    let outcome = result.as_ref().map_or_else(|(reason, _)| *reason, |_| "ok");
+    REQUESTS.with_label_values(&[outcome]).inc();
+    reply_for(
+        "serve_voice_avatar",
+        result.map_err(|(reason, failure)| {
+            crate::diagnostics::event("settings", "serve_voice_avatar", reason);
+            failure
+        }),
+    )
+}
+
 async fn voice_agents(State(web): State<Web>, headers: HeaderMap) -> Response {
     static REQUESTS: std::sync::LazyLock<prometheus::IntCounterVec> =
         std::sync::LazyLock::new(|| {
@@ -1105,8 +1155,19 @@ async fn voice_agents(State(web): State<Web>, headers: HeaderMap) -> Response {
             .collect::<rusqlite::Result<std::collections::BTreeMap<_, _>>>()
             .map_err(|_| DATABASE)?;
         let mut avatar_urls = std::collections::BTreeMap::new();
-        if display_names.contains_key("bruce") {
-            avatar_urls.insert("bruce", "/settings/icons/akubra.svg?v=2");
+        for agent in &agents {
+            if db
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM agent_avatar_images WHERE agent_id=?1)",
+                    [agent],
+                    |row| row.get::<_, bool>(0),
+                )
+                .map_err(|_| DATABASE)?
+            {
+                avatar_urls.insert(agent.as_str(), format!("/settings/voice-avatars/{agent}"));
+            } else if agent == "bruce" {
+                avatar_urls.insert(agent.as_str(), "/settings/icons/akubra.svg?v=2".into());
+            }
         }
         Ok(Json(json!({
             "agents": agents,
@@ -1617,6 +1678,43 @@ esac
         } else {
             assert_eq!(roster["avatar_urls"], json!({}));
         }
+        let png = base64::engine::general_purpose::STANDARD
+            .decode(include_str!("settings/icons/apple-touch-icon.png.base64").trim())
+            .unwrap();
+        web.app
+            .db
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO agent_avatar_images VALUES (?1,?2)",
+                rusqlite::params![id, png],
+            )
+            .unwrap();
+        let response = voice_agents(State(web.clone()), headers.clone()).await;
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        let roster: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            roster["avatar_urls"][&id],
+            format!("/settings/voice-avatars/{id}")
+        );
+
+        let response = voice_avatar(
+            State(web.clone()),
+            headers.clone(),
+            Path("outside-roster".into()),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        let response = voice_avatar(State(web.clone()), headers.clone(), Path(id.clone())).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[header::CONTENT_TYPE], "image/png");
+        let body = axum::body::to_bytes(response.into_body(), png.len())
+            .await
+            .unwrap();
+        assert_eq!(body.as_ref(), png);
+
         let response = icon(
             State(web.clone()),
             headers.clone(),
@@ -1661,6 +1759,11 @@ esac
         for outcome in ["slack_link_required", "agent_admission_denied", "ok"] {
             assert!(metrics.contains(&format!(
                 "bruce_gateway_voice_roster_requests_total{{outcome=\"{outcome}\"}}"
+            )));
+        }
+        for outcome in ["ok", "agent_admission_denied"] {
+            assert!(metrics.contains(&format!(
+                "bruce_gateway_voice_avatar_requests_total{{outcome=\"{outcome}\"}}"
             )));
         }
         settings_http_round_trip(&web, assertion).await;

@@ -159,7 +159,7 @@ impl ToolDispatcher<'_> {
                 }
                 "automation" => crate::automations::call(self.db, self.origin, args),
                 "configuration" => {
-                    crate::model::config_call(self.db, args, self.models, self.origin)
+                    crate::model::config_call_live(self.db, args, self.models, self.origin).await
                 }
                 "image_gen" => imagegen::call(self.model, args, self.gateway_turn).await,
                 "git_repository" => crate::approvals::repo_tool(self.db, self.origin, args).await,

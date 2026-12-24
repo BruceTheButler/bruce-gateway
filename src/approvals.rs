@@ -69,8 +69,8 @@ pub(crate) fn propose_setting(
     )?;
     if let Some(id) = result["approval_id"].as_i64() {
         tx.execute(
-            "UPDATE config_approvals SET target_agent=?1 WHERE id=?2",
-            params![agent, id],
+            "UPDATE config_approvals SET target_agent=?1, originating_turn=?2 WHERE id=?3",
+            params![agent, crate::diagnostics::TURN.try_with(|id| *id).ok(), id],
         )
         .inspect_err(|error| {
             crate::diagnostics::detail(
@@ -343,6 +343,14 @@ pub fn blocks(db: &Connection, outbox: i64, text: &str) -> rusqlite::Result<Opti
 }
 
 pub fn handle(app: &crate::App, payload: Value) -> rusqlite::Result<()> {
+    handle_with_avatar(app, payload, None)
+}
+
+fn handle_with_avatar(
+    app: &crate::App,
+    payload: Value,
+    avatar_image: Option<Result<Vec<u8>, &'static str>>,
+) -> rusqlite::Result<()> {
     let Some(user) = payload["user"]["id"].as_str() else {
         return Ok(());
     };
@@ -416,6 +424,17 @@ pub fn handle(app: &crate::App, payload: Value) -> rusqlite::Result<()> {
     {
         return Ok(());
     }
+    if key == "agent_avatar"
+        && avatar_image.is_none()
+        && tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM avatar_approval_jobs WHERE approval_id=?1)",
+            [id],
+            |row| row.get::<_, bool>(0),
+        )?
+    {
+        // The first verified click already reserved the decision.
+        return Ok(());
+    }
     let (status, text) = if !approve {
         (
             "denied",
@@ -452,6 +471,54 @@ pub fn handle(app: &crate::App, payload: Value) -> rusqlite::Result<()> {
                 "stale",
                 format!("Approval {id} was not applied: {label} changed since it was requested."),
             )
+        } else if key == "agent_avatar" {
+            match (proposed.as_str(), avatar_image) {
+                ("null", _) => {
+                    tx.execute(
+                        "DELETE FROM agent_avatar_images WHERE agent_id=?1",
+                        [&agent],
+                    )?;
+                    crate::model::write_setting_for(&tx, &key, &proposed, &agent, secondary)?;
+                    ("approved", format!("Approved change to {label}."))
+                }
+                (_, Some(Ok(png))) => {
+                    tx.execute(
+                        "INSERT INTO agent_avatar_images(agent_id,png) VALUES (?1,?2)
+                         ON CONFLICT(agent_id) DO UPDATE SET png=excluded.png",
+                        params![agent, png],
+                    )?;
+                    crate::model::write_setting_for(&tx, &key, &proposed, &agent, secondary)?;
+                    ("approved", format!("Approved change to {label}."))
+                }
+                (_, Some(Err(reason))) => {
+                    crate::diagnostics::event("slack", "snapshot_agent_avatar", reason);
+                    (
+                        "stale",
+                        format!(
+                            "Approval {id} could not copy the verified PNG. Check the source file and submit a new proposal."
+                        ),
+                    )
+                }
+                (_, None) => {
+                    // Persist only the validated Slack action. The worker copies the image
+                    // after this transaction commits, outside the socket receive loop.
+                    let action = json!({
+                        "team":{"id":app.workspace},
+                        "user":{"id":user},
+                        "container":{
+                            "channel_id":delivery_channel,
+                            "thread_ts":action_thread,
+                            "message_ts":receipt
+                        },
+                        "actions":[{"action_id":"bruce_approve","value":id.to_string()}]
+                    });
+                    tx.execute(
+                        "INSERT OR IGNORE INTO avatar_approval_jobs VALUES (?1,?2)",
+                        params![id, action.to_string()],
+                    )?;
+                    return tx.commit();
+                }
+            }
         } else {
             crate::model::write_setting_for(&tx, &key, &proposed, &agent, secondary)?;
             ("approved", format!("Approved change to {label}."))
@@ -474,6 +541,108 @@ pub fn handle(app: &crate::App, payload: Value) -> rusqlite::Result<()> {
             crate::diagnostics::event("slack", "approval_followup_enqueue", "database_error");
         })?;
     tx.commit()
+}
+
+pub async fn run_avatar_approvals(app: &crate::App) -> rusqlite::Result<()> {
+    loop {
+        let job = app
+            .db
+            .lock()
+            .expect("db lock")
+            .query_row(
+                "SELECT a.id,j.action_json,a.proposed,a.originating_turn
+             FROM avatar_approval_jobs j
+             JOIN config_approvals a ON a.id=j.approval_id
+             JOIN outbox o ON o.id=a.outbox_id
+             WHERE o.agent_id=gateway_agent() AND a.status='pending'
+             ORDER BY a.id LIMIT 1",
+                [],
+                |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, Option<i64>>(3)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((id, action, proposal, turn)) = job else {
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            continue;
+        };
+        let apply = async {
+            if let Ok(action) = serde_json::from_str(&action) {
+                let image = async {
+                    let source: crate::model::AgentAvatar =
+                        serde_json::from_str(&proposal).map_err(|_| "invalid_proposal")?;
+                    let png = crate::model::read_avatar_source(&source.source_agent, &source.path)
+                        .await?;
+                    if crate::model::avatar_digest(&png) != source.sha256 {
+                        return Err("source_changed");
+                    }
+                    Ok(png)
+                }
+                .await;
+                handle_with_avatar(app, action, Some(image)).inspect_err(|error| {
+                    avatar_approval_db_error("apply_avatar_snapshot", error)
+                })?;
+            } else {
+                crate::diagnostics::event(
+                    "slack",
+                    "snapshot_agent_avatar",
+                    "invalid_queued_action",
+                );
+            }
+            app.db
+                .lock()
+                .expect("db lock")
+                .execute(
+                    "DELETE FROM avatar_approval_jobs WHERE approval_id=?1",
+                    [id],
+                )
+                .inspect_err(|error| avatar_approval_db_error("finish_avatar_job", error))?;
+            Ok::<_, rusqlite::Error>(())
+        };
+        let apply = crate::diagnostics::APPROVAL.scope(id, apply);
+        if let Some(turn) = turn {
+            crate::diagnostics::TURN.scope(turn, apply).await?;
+        } else {
+            apply.await?;
+        }
+    }
+}
+
+fn avatar_approval_db_error(stage: &str, error: &rusqlite::Error) {
+    crate::diagnostics::detail(
+        "slack",
+        stage,
+        "sqlite_error",
+        format_args!("sqlite_code={:?}", error.sqlite_error_code()),
+    );
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn avatar_approval_db_failure_is_correlated() {
+    let conn = Connection::open_in_memory().unwrap();
+    crate::init(&conn).unwrap();
+    conn.execute("INSERT INTO agent_avatar_images VALUES ('bruce',X'01')", [])
+        .unwrap();
+    crate::diagnostics::TURN
+        .scope(
+            730,
+            crate::diagnostics::APPROVAL.scope(731, async {
+                let rejected = conn
+                    .execute("INSERT INTO agent_avatar_images VALUES ('bruce',X'02')", [])
+                    .inspect_err(|error| avatar_approval_db_error("apply_avatar_snapshot", error));
+                assert_eq!(
+                    rejected.unwrap_err().sqlite_error_code(),
+                    Some(rusqlite::ErrorCode::ConstraintViolation)
+                );
+            }),
+        )
+        .await;
 }
 
 pub fn resolve(
@@ -1200,6 +1369,94 @@ mod tests {
                 })
                 .unwrap();
             assert!(card.contains(expected));
+        }
+    }
+
+    #[test]
+    fn avatar_approval_keeps_only_the_active_snapshot() {
+        let db = Connection::open_in_memory().unwrap();
+        crate::init(&db).unwrap();
+        db.execute("INSERT INTO registered_agents(id) VALUES ('family')", [])
+            .unwrap();
+        let app = crate::App {
+            identity: crate::behavior::SlackIdentity::default(),
+            db: Arc::new(Mutex::new(db)),
+            secret: "test".into(),
+            workspace: "T1".into(),
+            user: "U1".into(),
+            slack_app_id: None,
+        };
+        let active = || {
+            app.db
+                .lock()
+                .unwrap()
+                .query_row(
+                    "SELECT png FROM agent_avatar_images WHERE agent_id='family'",
+                    [],
+                    |row| row.get::<_, Vec<u8>>(0),
+                )
+                .optional()
+                .unwrap()
+        };
+        let mut previous = "null".to_owned();
+        for (receipt, input, decision, expected) in [
+            (
+                "2.0",
+                Some(Ok(vec![1_u8])),
+                "bruce_approve",
+                Some(vec![1_u8]),
+            ),
+            (
+                "3.0",
+                Some(Err("source_changed")),
+                "bruce_approve",
+                Some(vec![1_u8]),
+            ),
+            (
+                "4.0",
+                Some(Ok(vec![2_u8])),
+                "bruce_approve",
+                Some(vec![2_u8]),
+            ),
+            ("5.0", Some(Ok(vec![3_u8])), "bruce_deny", Some(vec![2_u8])),
+            ("6.0", None, "bruce_approve", None),
+        ] {
+            let next = if input.is_some() {
+                json!({"source_agent":"bruce","path":"avatar.png","sha256":receipt}).to_string()
+            } else {
+                "null".to_owned()
+            };
+            let before = active();
+            let proposal = propose_setting(
+                &mut app.db.lock().unwrap(),
+                ("D1", "1.0"),
+                "agent_avatar",
+                "agent avatar",
+                "family",
+                &previous,
+                &next,
+            )
+            .unwrap();
+            let id = proposal["approval_id"].as_i64().unwrap();
+            assert_eq!(active(), before);
+            app.db.lock().unwrap().execute(
+                "UPDATE outbox SET receipt=?1 WHERE id=(SELECT outbox_id FROM config_approvals WHERE id=?2)",
+                params![receipt, id],
+            ).unwrap();
+            handle_with_avatar(
+                &app,
+                json!({
+                    "team":{"id":"T1"},"user":{"id":"U1"},"channel":{"id":"D1"},
+                    "message":{"thread_ts":"1.0","ts":receipt},
+                    "actions":[{"action_id":decision,"value":id.to_string()}]
+                }),
+                input,
+            )
+            .unwrap();
+            assert_eq!(active(), expected);
+            if before != expected {
+                previous = next;
+            }
         }
     }
 

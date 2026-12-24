@@ -173,6 +173,106 @@ pub fn agent_display_name(db: &Connection, agent: &str) -> rusqlite::Result<Stri
         .unwrap_or_else(|| agent.into()))
 }
 
+const AGENT_AVATAR: Setting = Setting {
+    web_view: |value| value,
+    key: "agent_avatar",
+    label: "agent avatar",
+    description: "PNG path relative to the workspace of the agent submitting this proposal. Use agent_id to select whose icon changes. Clear to use the default icon.",
+    value_schema: |_| json!({"type":"string","maxLength":512}),
+    default_raw: "null",
+    decode: |raw| serde_json::from_str(&raw),
+    encode: |value, _| {
+        let path = value
+            .as_str()
+            .ok_or("provide a workspace path or an empty string")?;
+        if !path.is_empty() && !valid_avatar_path(path) {
+            return Err("provide a workspace-relative path to a PNG");
+        }
+        Ok(path.into())
+    },
+};
+
+#[cfg(test)]
+#[test]
+fn avatar_paths_are_relative_to_the_agent_workspace() {
+    assert!(valid_avatar_path("avatars/Brucine portrait.PNG"));
+    for path in [
+        "/workspace/avatar.png",
+        "../avatar.png",
+        "avatars/../avatar.png",
+        "image.svg",
+        "portraits//face.png",
+    ] {
+        assert!(!valid_avatar_path(path));
+    }
+}
+
+pub(crate) fn valid_avatar_path(path: &str) -> bool {
+    path.len() <= 512
+        && path.to_ascii_lowercase().ends_with(".png")
+        && !path.chars().any(char::is_control)
+        && !path.split('/').any(|part| matches!(part, "" | "." | ".."))
+}
+
+#[derive(serde::Deserialize, serde::Serialize)]
+pub struct AgentAvatar {
+    pub source_agent: String,
+    pub path: String,
+    pub sha256: String,
+}
+
+pub(crate) fn avatar_digest(png: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    hex::encode(Sha256::digest(png))
+}
+
+pub(crate) async fn read_avatar_source(agent: &str, path: &str) -> Result<Vec<u8>, &'static str> {
+    if !crate::agents::valid_id(agent) || !valid_avatar_path(path) {
+        return Err("invalid_avatar_source");
+    }
+    let png = crate::executor::workspace_file_for(
+        agent,
+        "/workspace",
+        path,
+        crate::executor::FILE_LIMIT,
+        None,
+    )
+    .await?;
+    validate_avatar_png(&png)?;
+    Ok(png)
+}
+
+fn validate_avatar_png(png: &[u8]) -> Result<(), &'static str> {
+    let decoder = png::Decoder::new(std::io::Cursor::new(png));
+    let mut reader = decoder.read_info().map_err(|_| "invalid_png")?;
+    let size = reader
+        .output_buffer_size()
+        .filter(|size| *size <= 16 * 1024 * 1024)
+        .ok_or("avatar_dimensions_too_large")?;
+    reader
+        .next_frame(&mut vec![0; size])
+        .map_err(|_| "invalid_png")?;
+    reader.finish().map_err(|_| "invalid_png")
+}
+
+#[cfg(test)]
+#[test]
+fn avatar_validator_rejects_truncated_png() {
+    use base64::Engine;
+    assert_eq!(
+        validate_avatar_png(b"\x89PNG\r\n\x1a\n"),
+        Err("invalid_png")
+    );
+    let original = base64::engine::general_purpose::STANDARD
+        .decode(include_str!("settings/icons/apple-touch-icon.png.base64").trim())
+        .unwrap();
+    assert_eq!(validate_avatar_png(&original), Ok(()));
+    assert_eq!(
+        validate_avatar_png(&original[..original.len() / 2]),
+        Err("invalid_png")
+    );
+}
+
 const SLACK_ALLOWED_USERS: Setting = Setting {
     web_view: |value| value,
     key: "slack_allowed_users",
@@ -483,6 +583,7 @@ const SETTINGS: &[Setting] = &[
     GIT_REPOSITORIES,
     SLACK_ALLOWED_USERS,
     AGENT_DISPLAY_NAME,
+    AGENT_AVATAR,
     SANDBOX,
 ];
 
@@ -867,7 +968,7 @@ pub fn config_call(
     available_models: &[String],
     origin: (&str, &str),
 ) -> Value {
-    let result = config_call_inner(db, args, available_models, origin);
+    let result = config_call_inner(db, args, available_models, origin, None);
     let operation = match args["action"].as_str() {
         Some("add_entry") => "add_entry",
         Some("update_entry") => "update_entry",
@@ -886,11 +987,103 @@ pub fn config_call(
     result
 }
 
+pub(crate) async fn config_call_live(
+    db: &crate::Db,
+    args: &Value,
+    available_models: &[String],
+    origin: (&str, &str),
+) -> Value {
+    config_call_with_avatar_source(db, args, available_models, origin, read_avatar_source).await
+}
+
+async fn config_call_with_avatar_source(
+    db: &crate::Db,
+    args: &Value,
+    available_models: &[String],
+    origin: (&str, &str),
+    load_source: impl AsyncFnOnce(&str, &str) -> Result<Vec<u8>, &'static str>,
+) -> Value {
+    if args["action"] != "propose" || args["key"] != AGENT_AVATAR.key {
+        return config_call(db, args, available_models, origin);
+    }
+    let result = if let Some(path) = args["value"]
+        .as_str()
+        .filter(|path| valid_avatar_path(path))
+    {
+        match load_source(&crate::agents::id(), path).await {
+            Ok(png) => config_call_inner(
+                db,
+                args,
+                available_models,
+                origin,
+                Some(avatar_digest(&png)),
+            ),
+            Err(reason) => {
+                crate::diagnostics::event("configuration", "read_avatar_source", reason);
+                json!({"error": reason})
+            }
+        }
+    } else {
+        config_call(db, args, available_models, origin)
+    };
+    crate::metrics::record_avatar_proposal(db, &result);
+    result
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn avatar_proposal_reports_pending_and_rejected() {
+    let url = "file:avatar-proposal-metrics?mode=memory&cache=shared";
+    let primary = Connection::open(url).unwrap();
+    crate::init(&primary).unwrap();
+    let conn = Connection::open(url).unwrap();
+    crate::database::configure(&conn, "fixture-secondary").unwrap();
+    let db = std::sync::Arc::new(std::sync::Mutex::new(conn));
+    let rejected = config_call_live(
+        &db,
+        &json!({"action":"propose","key":"agent_avatar","value":"../bad.png"}),
+        &[],
+        ("D1", "1.0"),
+    )
+    .await;
+    assert!(rejected["error"].is_string());
+    let pending = config_call_with_avatar_source(
+        &db,
+        &json!({"action":"propose","key":"agent_avatar","value":"avatars/good.png"}),
+        &[],
+        ("D1", "1.0"),
+        async |source, path| {
+            assert_eq!(source, crate::agents::id());
+            assert_eq!(path, "avatars/good.png");
+            use base64::Engine;
+            Ok(base64::engine::general_purpose::STANDARD
+                .decode(include_str!("settings/icons/apple-touch-icon.png.base64").trim())
+                .unwrap())
+        },
+    )
+    .await;
+    assert!(pending["approval_id"].is_number());
+    let response = crate::metrics::scrape(axum::extract::State(std::sync::Arc::new(
+        std::sync::Mutex::new(primary),
+    )))
+    .await;
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let text = std::str::from_utf8(&body).unwrap();
+    for outcome in ["pending", "rejected"] {
+        assert!(text.contains(&format!(
+            "bruce_gateway_voice_avatar_proposals_total{{outcome=\"{outcome}\"}} 1"
+        )));
+    }
+}
+
 fn config_call_inner(
     db: &crate::Db,
     args: &Value,
     available_models: &[String],
     origin: (&str, &str),
+    avatar_digest: Option<String>,
 ) -> Value {
     let mut operation = args.clone();
     let requested_agent = operation
@@ -1036,6 +1229,23 @@ fn config_call_inner(
                 Ok(next) => next,
                 Err(error) => return json!({"error":error}),
             }
+        };
+        let next = if setting.key == AGENT_AVATAR.key {
+            if next.is_empty() {
+                "null".to_owned()
+            } else {
+                let Some(sha256) = avatar_digest else {
+                    return json!({"error":"Could not verify the source PNG."});
+                };
+                json!(AgentAvatar {
+                    source_agent: current_agent.clone(),
+                    path: next,
+                    sha256,
+                })
+                .to_string()
+            }
+        } else {
+            next
         };
         let Ok(result) = crate::approvals::propose_setting(
             &mut db,
