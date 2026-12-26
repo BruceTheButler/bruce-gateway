@@ -416,7 +416,34 @@ impl SlackApi {
                 origin
             },
         );
-        self.request(&call).await
+        let result = self.request(&call).await;
+        if call.method == "chat.postMessage"
+            && result["ok"] == true
+            && let (Some(channel), Some(ts)) = (result["channel"].as_str(), result["ts"].as_str())
+        {
+            let message = &result["message"];
+            let thread = message["thread_ts"]
+                .as_str()
+                .or_else(|| call.params.get("thread_ts").and_then(Value::as_str))
+                .unwrap_or(ts);
+            let post = message["text"]
+                .as_str()
+                .or_else(|| call.params.get("text").and_then(Value::as_str))
+                .unwrap_or_default();
+            if let Err(error) = db.lock().expect("db lock").execute(
+                "INSERT INTO outbox(agent_id,channel,thread,text,state,receipt)
+                 VALUES (gateway_agent(),?1,?2,?3,'sent',?4)",
+                rusqlite::params![channel, thread, post, ts],
+            ) {
+                crate::diagnostics::detail(
+                    "slack_api",
+                    "record_post",
+                    "database_error",
+                    format_args!("sqlite_code={:?}", error.sqlite_error_code()),
+                );
+            }
+        }
+        result
     }
 
     pub(crate) async fn upload_for_outbox(
@@ -873,6 +900,53 @@ mod tests {
             )
             .await;
         assert_eq!(dm["channel"]["id"], "D123");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn post_receipt_storage_failure_preserves_slack_success() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        crate::init(&conn).unwrap();
+        let db = std::sync::Arc::new(std::sync::Mutex::new(conn));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let api = SlackApi {
+            endpoint: format!("http://{}/api", listener.local_addr().unwrap()),
+            token: std::sync::Arc::new(std::sync::RwLock::new("fixture-bot".into())),
+            client: reqwest::Client::builder().no_proxy().build().unwrap(),
+        };
+        let router = axum::Router::new().route(
+            "/api/chat.postMessage",
+            axum::routing::post(|| async {
+                axum::Json(json!({"ok":true,"channel":"D1","ts":"2.0"}))
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let args = json!({"method":"chat.postMessage","params":{"text":"private fixture post"}});
+        let result = api.call_with_token(&db, ("D1", "1.0"), &args).await;
+        assert_eq!(result["ok"], true);
+        {
+            let conn = db.lock().unwrap();
+            let post: (String, String, String) = conn
+                .query_row(
+                    "SELECT thread,text,receipt FROM outbox WHERE state='sent'",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .unwrap();
+            assert_eq!(
+                post,
+                ("1.0".into(), "private fixture post".into(), "2.0".into())
+            );
+            conn.execute_batch(
+                "CREATE TRIGGER reject_receipt BEFORE INSERT ON outbox
+                 BEGIN SELECT RAISE(ABORT, 'fixture database failure'); END;",
+            )
+            .unwrap();
+        }
+        let result = crate::diagnostics::TURN
+            .scope(726, api.call_with_token(&db, ("D1", "1.0"), &args))
+            .await;
+        assert_eq!(result["ok"], true);
         server.abort();
     }
 

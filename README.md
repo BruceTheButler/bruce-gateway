@@ -96,6 +96,9 @@ defaults to `127.0.0.1:8080`. This endpoint serves Prometheus text format withou
 authentication. Keep it on a private monitoring network or restrict access at
 the proxy if the listener is published.
 
+- `bruce_gateway_slack_reactions_total` counts Slack reaction events across
+  gateway workers by admission outcome, including queued events, retries and
+  events with no matching agent post.
 - `bruce_gateway_build_info{version="…"} 1` reports the Cargo package version.
 - `bruce_gateway_turn_latency_seconds` and `bruce_gateway_turn_milestones_total`
   aggregate queued text-turn timings across workers, by fixed `phase`. Most

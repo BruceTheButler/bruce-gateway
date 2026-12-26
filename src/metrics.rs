@@ -18,6 +18,51 @@ use rusqlite::Connection;
 
 use crate::{Db, diagnostics};
 
+pub(crate) fn record_slack_reaction(db: &Db, outcome: &'static str) {
+    if let Err(error) = db.lock().expect("db lock").execute(
+        "INSERT INTO slack_reaction_metrics VALUES (?1,1)
+         ON CONFLICT(outcome) DO UPDATE SET count=count+1",
+        [outcome],
+    ) {
+        diagnostics::detail(
+            "metrics",
+            "record_slack_reaction",
+            "sqlite_error",
+            format_args!("sqlite_code={:?}", error.sqlite_error_code()),
+        );
+    }
+}
+
+fn slack_reaction_metrics(db: &Connection, registry: &Registry) -> rusqlite::Result<()> {
+    let counter = prometheus::IntCounterVec::new(
+        Opts::new(
+            "bruce_gateway_slack_reactions_total",
+            "Slack reactions by admission outcome across gateway workers",
+        ),
+        &["outcome"],
+    )
+    .unwrap();
+    for outcome in [
+        "queued",
+        "duplicate",
+        "unsupported_item",
+        "missing_fields",
+        "stale_binding",
+        "sender_not_allowed",
+        "post_not_found",
+        "database_error",
+    ] {
+        let count: i64 = db.query_row(
+            "SELECT COALESCE((SELECT count FROM slack_reaction_metrics WHERE outcome=?1),0)",
+            [outcome],
+            |row| row.get(0),
+        )?;
+        counter.with_label_values(&[outcome]).inc_by(count as u64);
+    }
+    registry.register(Box::new(counter)).unwrap();
+    Ok(())
+}
+
 static AGENT_LIFECYCLE: LazyLock<prometheus::IntCounterVec> = LazyLock::new(|| {
     register_int_counter_vec!(
         "bruce_gateway_agent_lifecycle_total",
@@ -823,6 +868,7 @@ pub(crate) async fn scrape(State(db): State<Db>) -> Response {
             &OPERATION_LATENCY_BOUNDS,
         )?;
         configuration_access_metrics(&db, &registry)?;
+        slack_reaction_metrics(&db, &registry)?;
         avatar_proposal_metrics(&db, &registry)?;
         connector_proposal_metrics(&db, &registry)?;
         automation_metrics(&db, &registry)?;

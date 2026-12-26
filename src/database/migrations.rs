@@ -135,6 +135,11 @@ pub(super) const ALL: &[super::Migration] = &[
          END;",
         )
     },
+    |db| {
+        db.execute_batch(
+        "CREATE TABLE slack_reaction_metrics (outcome TEXT PRIMARY KEY, count INTEGER NOT NULL);"
+    )
+    },
 ];
 
 fn version_021(db: &Connection) -> rusqlite::Result<()> {

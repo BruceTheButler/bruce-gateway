@@ -101,6 +101,16 @@ struct Event {
     text: Option<String>,
     blocks: Option<Value>,
     files: Option<Vec<SlackFile>>,
+    reaction: Option<String>,
+    item: Option<ReactionItem>,
+}
+
+#[derive(Deserialize)]
+struct ReactionItem {
+    #[serde(rename = "type")]
+    kind: String,
+    channel: Option<String>,
+    ts: Option<String>,
 }
 
 #[derive(Deserialize, serde::Serialize)]
@@ -232,6 +242,24 @@ fn enqueue(app: &App, msg: Envelope) -> rusqlite::Result<()> {
     let (Some(id), Some(e)) = (id, msg.event.as_ref()) else {
         return skip("missing_event_or_id");
     };
+    if matches!(e.kind.as_str(), "reaction_added" | "reaction_removed") {
+        let result = enqueue_reaction(app, id, e);
+        let outcome = match result.as_ref() {
+            Ok(outcome) => *outcome,
+            Err(_) => "database_error",
+        };
+        metrics::record_slack_reaction(&app.db, outcome);
+        log_slack_event(outcome, e.kind.as_str(), Some(id), None);
+        if let Err(error) = &result {
+            diagnostics::detail(
+                "slack_event",
+                "reaction_admission",
+                "sqlite_error",
+                format_args!("sqlite_code={:?}", error.sqlite_error_code()),
+            );
+        }
+        return result.map(|_| ());
+    }
     if !matches!(e.kind.as_str(), "message" | "agent_session_stopped") {
         let event_type = slack_event_type_for_log(&e.kind);
         log_slack_event(
@@ -320,6 +348,72 @@ fn enqueue(app: &App, msg: Envelope) -> rusqlite::Result<()> {
         log_slack_event("queued", "file_share", Some(id), message_ts);
     }
     Ok(())
+}
+
+fn enqueue_reaction(app: &App, id: &str, event: &Event) -> rusqlite::Result<&'static str> {
+    let Some(item) = event.item.as_ref().filter(|item| item.kind == "message") else {
+        return Ok("unsupported_item");
+    };
+    let (Some(channel), Some(post_ts), Some(emoji), Some(sender)) = (
+        item.channel.as_deref(),
+        item.ts.as_deref(),
+        event.reaction.as_deref(),
+        event.user.as_deref(),
+    ) else {
+        return Ok("missing_fields");
+    };
+    let mut conn = app.db.lock().expect("db lock");
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    if !app.slack_binding_current(&tx)? {
+        return Ok("stale_binding");
+    }
+    if !model::slack_sender_allowed(&tx, sender, &app.user)? {
+        return Ok("sender_not_allowed");
+    }
+    let Some((thread, post)) = tx
+        .query_row(
+            "SELECT thread,text FROM outbox WHERE agent_id=gateway_agent()
+         AND channel=?1 AND receipt=?2 AND state='sent'
+         AND NOT EXISTS (
+             SELECT 1 FROM config_approvals a JOIN outbox card ON card.id=a.outbox_id
+             WHERE card.agent_id=gateway_agent() AND card.channel=?1 AND card.receipt=?2
+         )
+         ORDER BY id DESC LIMIT 1",
+            params![channel, post_ts],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+        )
+        .optional()?
+    else {
+        return Ok("post_not_found");
+    };
+    let thread = if thread.is_empty() { post_ts } else { &thread };
+    let reaction = json!({
+        "event":event.kind, "emoji":emoji, "sender":sender,
+        "channel":channel, "message_ts":post_ts, "post_text":post,
+    });
+    let request = format!(
+        "Slack reaction event: {reaction}\nThe post text identifies the target of the reaction. Follow the workspace's reaction conventions. Usually a reaction needs no visible response. Approval cards use their existing buttons. If there is nothing to act on or report, send no commentary and return exactly NO_REPLY."
+    );
+    if tx.execute(
+        "INSERT OR IGNORE INTO inbox(agent_id,id,channel,thread,text)
+         VALUES (gateway_agent(),?1,?2,?3,?4)",
+        params![id, channel, thread, request],
+    )? == 0
+    {
+        return Ok("duplicate");
+    }
+    tx.execute(
+        "INSERT INTO inbox_senders(agent_id,id,sender) VALUES (gateway_agent(),?1,?2)",
+        params![id, sender],
+    )?;
+    if !channel.starts_with('D') {
+        tx.execute(
+            "INSERT INTO inbox_shared(agent_id,id,tagged) VALUES (gateway_agent(),?1,0)",
+            [id],
+        )?;
+    }
+    tx.commit()?;
+    Ok("queued")
 }
 
 type Job = (String, String, String, String, Option<String>, Option<bool>);
@@ -1015,6 +1109,79 @@ mod tests {
         assert_eq!(claim(&mut c, Some(&a)).unwrap().unwrap().2, "t2");
         assert!(claim(&mut c, Some(&a)).unwrap().is_none());
     }
+    #[tokio::test]
+    async fn slack_reactions_queue_only_for_owned_posts_and_allowed_senders() {
+        let a = app();
+        a.db.lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO outbox(agent_id,channel,thread,text,state,receipt)
+             VALUES (gateway_agent(),'C1','1.0','Proceed with the draft?','sent','2.0')",
+                [],
+            )
+            .unwrap();
+        a.db.lock()
+            .unwrap()
+            .execute_batch(
+                "INSERT INTO outbox(agent_id,channel,thread,text,state,receipt)
+             VALUES (gateway_agent(),'C1','1.0','Approve push?','sent','4.0');
+             INSERT INTO config_approvals(outbox_id,channel,thread,previous,proposed,setting_key)
+             VALUES (last_insert_rowid(),'C1','1.0','','revision','$deploy');",
+            )
+            .unwrap();
+        for (id, kind, user, ts) in [
+            ("add", "reaction_added", "U1", "2.0"),
+            ("add", "reaction_added", "U1", "2.0"),
+            ("remove", "reaction_removed", "U1", "2.0"),
+            ("foreign_post", "reaction_added", "U1", "3.0"),
+            ("approval_card", "reaction_added", "U1", "4.0"),
+            ("foreign_sender", "reaction_added", "U2", "2.0"),
+        ] {
+            enqueue(
+                &a,
+                serde_json::from_value(json!({
+                    "type":"event_callback", "team_id":"T1","event_id":id,
+                    "event":{"type":kind,"user":user,"reaction":"+1",
+                             "item":{"type":"message","channel":"C1","ts":ts}}
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        }
+        {
+            let mut db = a.db.lock().unwrap();
+            for kind in ["reaction_added", "reaction_removed"] {
+                assert!(process(&mut db, &a).unwrap());
+                let (thread, request, tagged): (String, String, bool) = db
+                    .query_row(
+                        "SELECT thread,request,tagged FROM updates JOIN shared_updates USING(id) ORDER BY id DESC LIMIT 1",
+                        [],
+                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                    )
+                    .unwrap();
+                assert_eq!(thread, "1.0");
+                assert!(!tagged);
+                assert!(request.contains(kind) && request.contains("Proceed with the draft?"));
+            }
+            assert!(!process(&mut db, &a).unwrap());
+        }
+        let response = metrics::scrape(State(a.db.clone())).await;
+        let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let scrape = std::str::from_utf8(&bytes).unwrap();
+        for outcome in [
+            "queued",
+            "duplicate",
+            "post_not_found",
+            "sender_not_allowed",
+        ] {
+            assert!(scrape.contains(&format!(
+                "bruce_gateway_slack_reactions_total{{outcome=\"{outcome}\"}}"
+            )));
+        }
+    }
+
     #[test]
     fn slack_message_over_4000_bytes_reaches_turn_queue_intact() {
         let a = app();
