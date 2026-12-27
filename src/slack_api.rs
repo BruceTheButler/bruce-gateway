@@ -91,23 +91,45 @@ fn apply_origin(call: &mut Call, (channel, thread): (&str, &str)) {
     }
 }
 
-pub(crate) fn approval_preview(db: &crate::Db, origin: (&str, &str), args: &Value) -> Value {
-    let Ok(mut call) = serde_json::from_value::<Call>(args.clone()) else {
-        return args.clone();
-    };
-    let scheduled = crate::diagnostics::TURN.try_with(|turn| {
+fn scheduled_destination(db: &crate::Db) -> rusqlite::Result<Option<Option<String>>> {
+    crate::diagnostics::TURN.try_with(|turn| {
         db.lock().expect("db lock").query_row(
             "SELECT run.destination FROM updates u JOIN automation_runs run ON run.id=u.automation_run
              WHERE u.agent_id=gateway_agent() AND u.id=?1",
             [turn], |row| row.get::<_, Option<String>>(0),
         ).optional()
-    }).ok().and_then(Result::ok).flatten();
+    }).unwrap_or(Ok(None)).inspect_err(|error| {
+        crate::diagnostics::detail(
+            "slack_api", "scheduled_destination", "database_error",
+            format_args!("sqlite_code={:?}", error.sqlite_error_code()),
+        );
+    })
+}
+
+fn conversation_read(method: &str) -> bool {
+    ["conversations.history", "conversations.replies"]
+        .iter()
+        .any(|name| name.eq_ignore_ascii_case(method))
+}
+
+pub(crate) fn approval_preview(
+    db: &crate::Db,
+    origin: (&str, &str),
+    args: &Value,
+) -> rusqlite::Result<Value> {
+    let Ok(mut call) = serde_json::from_value::<Call>(args.clone()) else {
+        return Ok(args.clone());
+    };
+    let scheduled = scheduled_destination(db)?;
     let scheduled_post = call.method == "chat.postMessage"
         && call.get != Some(true)
         && !call.params.contains_key("channel")
         && !call.params.contains_key("thread_ts");
     let mut scheduled_thread = false;
-    if let Some(destination) = scheduled.filter(|_| scheduled_post || call.method == UPLOAD) {
+    if let Some(destination) = scheduled
+        .as_ref()
+        .filter(|_| scheduled_post || call.method == UPLOAD)
+    {
         let channel_key = if call.method == UPLOAD {
             "channel_id"
         } else {
@@ -132,21 +154,21 @@ pub(crate) fn approval_preview(db: &crate::Db, origin: (&str, &str), args: &Valu
             apply_upload_origin(&mut call.params, origin);
         }
     } else {
-        apply_origin(
-            &mut call,
-            if origin.0 == crate::voice::ORIGIN {
-                ("", "")
-            } else {
-                origin
-            },
-        );
+        let default_origin = if origin.0 == crate::voice::ORIGIN
+            || (conversation_read(&call.method) && scheduled.is_some())
+        {
+            ("", "")
+        } else {
+            origin
+        };
+        apply_origin(&mut call, default_origin);
     }
     let mut preview = json!({"method":call.method,"params":call.params});
     if scheduled_thread {
         preview["delivery_thread"] =
             json!("Reply in the scheduled run's Slack thread (the approval card may open it).");
     }
-    preview
+    Ok(preview)
 }
 
 fn slack_dispatch_current(
@@ -408,14 +430,20 @@ impl SlackApi {
             }
             return self.upload(origin, call.params).await;
         }
-        apply_origin(
-            &mut call,
-            if origin.0 == crate::voice::ORIGIN {
-                ("", "")
-            } else {
-                origin
-            },
-        );
+        let scheduled_read = if conversation_read(&call.method) {
+            match scheduled_destination(db) {
+                Ok(destination) => destination.is_some(),
+                Err(_) => return failure("scheduled_destination_lookup_failed"),
+            }
+        } else {
+            false
+        };
+        let default_origin = if origin.0 == crate::voice::ORIGIN || scheduled_read {
+            ("", "")
+        } else {
+            origin
+        };
+        apply_origin(&mut call, default_origin);
         let result = self.request(&call).await;
         if call.method == "chat.postMessage"
             && result["ok"] == true
@@ -736,6 +764,24 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn approval_preview_does_not_guess_when_scheduled_lookup_fails() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        let db = std::sync::Arc::new(std::sync::Mutex::new(conn));
+        let result = crate::diagnostics::TURN
+            .scope(
+                1,
+                crate::approvals::approve_native_call(
+                    &db,
+                    ("D1", "1.0"),
+                    "slack_api",
+                    &json!({"method":"conversations.replies"}),
+                ),
+            )
+            .await;
+        assert_eq!(result.unwrap_err().0, "scheduled_destination_lookup_failed");
+    }
+
+    #[tokio::test]
     async fn approval_preview_shows_scheduled_run_thread_before_the_root_exists() {
         let conn = rusqlite::Connection::open_in_memory().unwrap();
         crate::init(&conn).unwrap();
@@ -761,7 +807,8 @@ mod tests {
                     &json!({"method":"chat.postMessage","params":{"text":"status"}}),
                 )
             })
-            .await;
+            .await
+            .unwrap();
         assert_eq!(preview["params"]["channel"], "C9");
         assert!(
             preview["delivery_thread"]
@@ -782,7 +829,8 @@ mod tests {
             &json!({
                 "method":"chat.postMessage","params":{"thread_ts":"2.0","text":"status"}
             }),
-        );
+        )
+        .unwrap();
         assert_eq!(
             preview["params"],
             json!({"channel":"C1","thread_ts":"2.0","text":"status"})
@@ -791,7 +839,8 @@ mod tests {
             &db,
             ("C1", "1.0"),
             &json!({"method":"conversations.history"}),
-        );
+        )
+        .unwrap();
         assert_eq!(history["params"], json!({"channel":"C1"}));
     }
 

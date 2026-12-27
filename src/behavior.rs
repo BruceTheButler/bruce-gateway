@@ -157,7 +157,9 @@ impl SlackTurn<'_> {
                 let delivery = serde_json::json!({"mode":"new_message","channel":channel});
                 prompt.push_str("\nTrusted scheduled Slack delivery: ");
                 prompt.push_str(&delivery.to_string());
-                prompt.push_str("\nSend progress, approvals and the result to this selected conversation. The saved Slack origin identifies the conversation used for history.");
+                prompt.push_str(
+                    "\nSend progress, approvals and the result to this selected conversation.",
+                );
             } else {
                 prompt.push_str("\nTrusted scheduled Slack delivery: the saved Slack thread.");
             }
