@@ -119,7 +119,7 @@ def serve():
             model = params.get("model") or thread.get("model")
             assert model in (DEFAULT_MODEL, NEXT_MODEL), (params, thread)
             prompt = "\n".join(item["text"] for item in params["input"] if item["type"] == "text")
-            if not thread.get("ephemeral", False):
+            if not thread.get("ephemeral", False) or prompt == "Run the automation fixture":
                 with Path(os.environ["FIXTURE_CODEX_LOG"]).open("a") as log:
                     log.write(json.dumps({"model": model, "prompt": prompt,
                                           "instructions": thread["developerInstructions"],
@@ -203,10 +203,18 @@ def serve():
                 }})
                 assert job["id"] and job["definition"]["delivery"]["channel"] == "C3", job
                 answer = "Automation saved."
+            elif prompt == "Run the saved automation now":
+                jobs = call("automation", {"action": "list"})["automations"]
+                assert len(jobs) == 1, jobs
+                missing = call("automation", {"action": "run", "id": -1})
+                assert missing == {"error": "Automation not found."}, missing
+                queued = call("automation", {"action": "run", "id": jobs[0]["id"]})
+                assert queued["state"] == "queued", queued
+                answer = "Automation queued."
             elif prompt == "Run the automation fixture":
                 instructions = thread["developerInstructions"]
                 assert 'Trusted scheduled Slack delivery: {"channel":"C3","mode":"new_message"}' in instructions, instructions
-                assert '("D1", "48.0")' in instructions, instructions
+                assert '("D1", "48.0")' not in instructions, instructions
                 post = call("slack_api", {"method": "chat.postMessage",
                                            "params": {"text": "Scheduled check started."}})
                 assert post["ok"] and post["channel"] == "C3", post

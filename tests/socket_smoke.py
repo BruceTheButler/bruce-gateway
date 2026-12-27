@@ -477,8 +477,9 @@ with tempfile.TemporaryDirectory() as tmp:
                 send(frame("automation", "D1", "im", "48.0", "Schedule the automation fixture", user="U1"))
                 seen = result("D1", "48.0", "Schedule the automation fixture", model=NEXT_MODEL,
                               answer="Automation saved.")
-                with sqlite3.connect(db) as conn:
-                    conn.execute("UPDATE automation_jobs SET next_due=0 WHERE agent_id='bruce'")
+                send(frame("manual-automation", "D1", "im", "49.0", "Run the saved automation now", user="U1"))
+                seen = result("D1", "49.0", "Run the saved automation now", model=NEXT_MODEL,
+                              answer="Automation queued.")
                 root = sent.get(timeout=8)
                 assert root["channel"] == "C3" and "thread_ts" not in root, root
                 assert root["text"] == "Scheduled check started.", root
@@ -504,6 +505,20 @@ with tempfile.TemporaryDirectory() as tmp:
                     "D1", "48.0", "echo: Answer in my DM"), followup
                 calls = [json.loads(line) for line in codex_log.read_text().splitlines()]
                 assert len(calls) == seen + 2 and calls[-1]["prompt"] == "Answer in my DM", calls[-1]
+                manual_thread = calls[seen]["thread_id"]
+                with sqlite3.connect(db) as conn:
+                    assert conn.execute("SELECT next_due > 0 FROM automation_jobs").fetchone() == (1,)
+                    conn.execute("UPDATE automation_jobs SET next_due=0 WHERE agent_id='bruce'")
+                seen = len(calls)
+                assert sent.get(timeout=8)["text"] == "Scheduled check started."
+                assert sent.get(timeout=8)["text"] == "Scheduled check complete."
+                calls = [json.loads(line) for line in codex_log.read_text().splitlines()]
+                assert calls[seen]["prompt"] == "Run the automation fixture", calls[seen]
+                assert calls[seen]["thread_id"] != manual_thread, calls[seen]
+                with http.open(f"http://127.0.0.1:{port}/metrics", timeout=2) as response:
+                    metrics = response.read().decode()
+                assert 'bruce_gateway_automation_dispatch_total{outcome="enqueued"} 2' in metrics
+                assert 'bruce_gateway_automation_dispatch_total{outcome="failure"} 1' in metrics
                 seen = len(calls)
                 send(frame("learn-checkout", "D1", "im", "50.0", "Learn a checkout path", user="U1"))
                 seen = result("D1", "50.0", "Learn a checkout path", model=NEXT_MODEL,
