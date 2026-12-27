@@ -872,7 +872,12 @@ pub(crate) async fn approve_native_call(
 ) -> Result<(), (&'static str, &'static str)> {
     let preview;
     let args = if tool == "slack_api" {
-        preview = crate::slack_api::approval_preview(db, origin, args);
+        preview = crate::slack_api::approval_preview(db, origin, args).map_err(|_| {
+            (
+                "scheduled_destination_lookup_failed",
+                "Slack destination could not be resolved.",
+            )
+        })?;
         &preview
     } else {
         args
