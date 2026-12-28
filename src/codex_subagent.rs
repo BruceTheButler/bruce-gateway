@@ -86,8 +86,8 @@ pub(super) async fn call(
                 "request",
                 reason,
                 format_args!(
-                    "unavailable_tool_count={} delegation_depth={}",
-                    unavailable.len(),
+                    "unavailable_tools={} delegation_depth={}",
+                    json!(unavailable),
                     depth + 1
                 ),
             );
