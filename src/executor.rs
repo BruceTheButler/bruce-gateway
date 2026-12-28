@@ -538,7 +538,7 @@ async fn workspace_file_io(
             &limit.to_string(),
         ],
         None,
-        (operation != "download").then_some(30),
+        Some(if operation == "download" { 0 } else { 30 }),
         if operation == "read" { limit } else { 0 },
         input,
         &mut stderr,

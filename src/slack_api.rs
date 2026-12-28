@@ -665,6 +665,15 @@ impl SlackApi {
             Ok(file) => tokio::fs::File::from_std(file),
             Err(_) => return fail("slack_image_spool_open_failed"),
         };
+        let spool_write_failure = |error: std::io::Error| {
+            crate::diagnostics::detail(
+                "slack_api",
+                "save_image",
+                "slack_image_spool_write_failed",
+                format_args!("os_error={:?}", error.raw_os_error()),
+            );
+            failure("slack_image_spool_write_failed")
+        };
         let mut size = 0;
         loop {
             let chunk = match response.chunk().await {
@@ -679,13 +688,16 @@ impl SlackApi {
                     return fail("invalid_slack_image_bytes");
                 }
             }
-            if spool.write_all(&chunk).await.is_err() {
-                return fail("slack_image_spool_write_failed");
+            if let Err(error) = spool.write_all(&chunk).await {
+                return spool_write_failure(error);
             }
             size += chunk.len();
         }
         if size < signature.len() {
             return fail("invalid_slack_image_bytes");
+        }
+        if let Err(error) = spool.flush().await {
+            return spool_write_failure(error);
         }
         if spool.seek(std::io::SeekFrom::Start(0)).await.is_err() {
             return fail("slack_image_spool_seek_failed");
