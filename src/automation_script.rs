@@ -9,7 +9,6 @@ use std::sync::{
 };
 use tokio::sync::{mpsc, oneshot};
 
-const OUTPUT_LIMIT: usize = 4_000;
 type ToolCall = (String, String, oneshot::Sender<String>);
 
 struct CancelScript(Arc<AtomicBool>);
@@ -113,9 +112,6 @@ fn evaluate(
             .ok_or("invalid_script_output")?
             .to_string()
             .map_err(|_| "invalid_script_output")?;
-        if output.len() > OUTPUT_LIMIT {
-            return Err("script_output_too_large");
-        }
         Ok(Some(output))
     })
 }

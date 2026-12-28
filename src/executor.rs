@@ -497,6 +497,34 @@ pub(crate) async fn workspace_file_for(
     } else {
         None
     };
+    workspace_file_io(agent, root, path, limit, operation, input).await
+}
+
+pub(crate) async fn save_workspace_download(
+    path: &str,
+    size: usize,
+    input: std::fs::File,
+) -> std::result::Result<(), &'static str> {
+    workspace_file_io(
+        &crate::agents::id(),
+        "/workspace",
+        path,
+        size,
+        "download",
+        Some(input),
+    )
+    .await
+    .map(|_| ())
+}
+
+async fn workspace_file_io(
+    agent: &str,
+    root: &str,
+    path: &str,
+    limit: usize,
+    operation: &str,
+    input: Option<std::fs::File>,
+) -> std::result::Result<Vec<u8>, &'static str> {
     let mut stderr = (Vec::new(), false);
     let result = run_with_stderr(
         &[
@@ -510,8 +538,8 @@ pub(crate) async fn workspace_file_for(
             &limit.to_string(),
         ],
         None,
-        Some(30),
-        limit,
+        Some(if operation == "download" { 0 } else { 30 }),
+        if operation == "read" { limit } else { 0 },
         input,
         &mut stderr,
         agent,

@@ -30,7 +30,7 @@ pub fn tool() -> Value {
     json!({
         "type": "function",
         "name": "slack_api",
-        "description": "Use files.readImage with params.file (Slack file ID) to view a private PNG or JPEG. Use files.info for metadata. Use files.uploadWorkspace with params.path (a workspace file) and optional channel_id and thread_ts to upload a file. Call a Slack Web API method as this agent's installed Slack bot. Slack scopes and membership determine access. Use conversations.replies for live thread replies, conversations.history for channel history, conversations.open with a user ID to open a DM, and chat.postMessage or reactions.add for authorized Slack writes. Omitting channel defaults to the current channel for those reads and chat.postMessage. In that case, replies and chat.postMessage default to the current thread. For a top-level post, pass channel explicitly. A scheduled upload to a new-message destination goes directly to its channel or DM. For an implicit scheduled post, the response is the Slack receipt (channel and ts), or an outbox ID if delivery is still queued.",
+        "description": "Use files.readImage with params.file (Slack file ID) to download a private PNG or JPEG to the workspace and return its path. Use files.info for metadata. Use files.uploadWorkspace with params.path (a workspace file) and optional channel_id and thread_ts to upload a file. Call a Slack Web API method as this agent's installed Slack bot. Slack scopes and membership determine access. Use conversations.replies for live thread replies, conversations.history for channel history, conversations.open with a user ID to open a DM, and chat.postMessage or reactions.add for authorized Slack writes. Omitting channel defaults to the current channel for those reads and chat.postMessage. In that case, replies and chat.postMessage default to the current thread. For a top-level post, pass channel explicitly. A scheduled upload to a new-message destination goes directly to its channel or DM. For an implicit scheduled post, the response is the Slack receipt (channel and ts), or an outbox ID if delivery is still queued.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -387,14 +387,6 @@ impl SlackApi {
             }
         }
         if call.method == READ_IMAGE {
-            if origin.0 == crate::voice::ORIGIN {
-                crate::diagnostics::event(
-                    "slack_api",
-                    "read_image",
-                    "voice_image_output_unavailable",
-                );
-                return failure("voice_image_output_unavailable");
-            }
             if blocked("files.info", &denied) {
                 crate::diagnostics::event("slack_api", "read_image_metadata", "method_denied");
                 return failure("method_denied");
@@ -591,9 +583,6 @@ impl SlackApi {
     }
 
     async fn read_image(&self, db: &crate::Db, params: &Map<String, Value>, token: &str) -> Value {
-        use base64::Engine as _;
-
-        const MAX_BYTES: usize = 768 * 1024;
         let fail = |reason| {
             crate::diagnostics::event("slack_api", "read_image", reason);
             failure(reason)
@@ -620,9 +609,9 @@ impl SlackApi {
         }
         let metadata = &info["file"];
         let mime = metadata["mimetype"].as_str().unwrap_or_default();
-        let signature: &[u8] = match mime {
-            "image/png" => b"\x89PNG\r\n\x1a\n",
-            "image/jpeg" => b"\xff\xd8\xff",
+        let (extension, signature): (&str, &[u8]) = match mime {
+            "image/png" => ("png", b"\x89PNG\r\n\x1a\n"),
+            "image/jpeg" => ("jpg", b"\xff\xd8\xff"),
             _ => return fail("unsupported_slack_image_type"),
         };
         let Some(url) = metadata["url_private_download"]
@@ -670,24 +659,57 @@ impl SlackApi {
             );
             return failure("slack_download_http_error");
         }
-        let mut bytes = Vec::new();
+        use tokio::io::{AsyncSeekExt, AsyncWriteExt};
+
+        let mut spool = match tempfile::tempfile() {
+            Ok(file) => tokio::fs::File::from_std(file),
+            Err(_) => return fail("slack_image_spool_open_failed"),
+        };
+        let spool_write_failure = |error: std::io::Error| {
+            crate::diagnostics::detail(
+                "slack_api",
+                "save_image",
+                "slack_image_spool_write_failed",
+                format_args!("os_error={:?}", error.raw_os_error()),
+            );
+            failure("slack_image_spool_write_failed")
+        };
+        let mut size = 0;
         loop {
-            match response.chunk().await {
-                Ok(Some(chunk)) if bytes.len() + chunk.len() <= MAX_BYTES => {
-                    bytes.extend_from_slice(&chunk);
-                }
-                Ok(Some(_)) => return fail("slack_image_too_large"),
+            let chunk = match response.chunk().await {
+                Ok(Some(chunk)) => chunk,
                 Ok(None) => break,
                 Err(error) => return fail(crate::diagnostics::http_class(&error)),
+            };
+            if size < signature.len() {
+                let expected = &signature[size..];
+                let count = expected.len().min(chunk.len());
+                if chunk[..count] != expected[..count] {
+                    return fail("invalid_slack_image_bytes");
+                }
             }
+            if let Err(error) = spool.write_all(&chunk).await {
+                return spool_write_failure(error);
+            }
+            size += chunk.len();
         }
-        if !bytes.starts_with(signature) {
+        if size < signature.len() {
             return fail("invalid_slack_image_bytes");
         }
-        json!({"ok":true,"file":file,"untrusted_mcp_blocks":[{
-            "type":"image","mimeType":mime,
-            "data":base64::engine::general_purpose::STANDARD.encode(bytes)
-        }]})
+        if let Err(error) = spool.flush().await {
+            return spool_write_failure(error);
+        }
+        if spool.seek(std::io::SeekFrom::Start(0)).await.is_err() {
+            return fail("slack_image_spool_seek_failed");
+        }
+        let path = format!("tmp/slack-{file}.{extension}");
+        if let Err(reason) =
+            crate::executor::save_workspace_download(&path, size, spool.into_std().await).await
+        {
+            crate::diagnostics::event("slack_api", "save_image", reason);
+            return failure(reason);
+        }
+        json!({"ok":true,"file":file,"path":format!("/workspace/{path}"),"mimeType":mime,"size":size})
     }
 
     async fn request(&self, call: &Call) -> Value {

@@ -30,14 +30,19 @@ def read(directory, name, limit):
 
 
 def write(directory, name, expected_size):
-    data = sys.stdin.buffer.read(expected_size + 1)
-    if len(data) != expected_size:
-        sys.exit(25)
     fd, temporary = tempfile.mkstemp(prefix=".workspace-write-", dir=f"/proc/self/fd/{directory}")
     temporary = os.path.basename(temporary)
     try:
         with os.fdopen(fd, "wb") as file:
-            file.write(data)
+            remaining = expected_size
+            while remaining:
+                data = sys.stdin.buffer.read(min(remaining, 65536))
+                if not data:
+                    sys.exit(25)
+                file.write(data)
+                remaining -= len(data)
+            if sys.stdin.buffer.read(1):
+                sys.exit(25)
             file.flush()
             os.fsync(file.fileno())
         os.replace(temporary, name, src_dir_fd=directory, dst_dir_fd=directory)
@@ -50,6 +55,14 @@ def write(directory, name, expected_size):
 
 operation, root, path, size = sys.argv[1:]
 try:
+    if operation == "download":
+        workspace = os.open(root, os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            os.mkdir("tmp", mode=0o700, dir_fd=workspace)
+        except FileExistsError:
+            pass
+        finally:
+            os.close(workspace)
     directory, name = open_parent(root, path)
     if operation == "read":
         read(directory, name, int(size))

@@ -432,9 +432,7 @@ async fn execute(
     {
         return Err(("authorize", "route_not_allowed"));
     }
-    if body.as_ref().is_some_and(|body| {
-        matches!(method.as_str(), "GET" | "HEAD") || body.to_string().len() > LIMIT
-    }) {
+    if body.is_some() && matches!(method.as_str(), "GET" | "HEAD") {
         return Err(("arguments", "invalid_body"));
     }
     let query = query.unwrap_or_default();
@@ -794,9 +792,6 @@ async fn send_with_query_credential(
     }
     let mut raw = Vec::new();
     while let Some(chunk) = response.chunk().await.map_err(classify)? {
-        if raw.len() + chunk.len() > LIMIT {
-            return Err((stage, "response_too_large"));
-        }
         raw.extend_from_slice(&chunk);
     }
     let body: Value = if raw.is_empty() {
