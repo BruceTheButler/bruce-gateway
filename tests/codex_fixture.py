@@ -300,7 +300,12 @@ def serve():
             elif prompt == "Exercise narrowed delegation":
                 assert set(tools) == {"run_subagent"}, tools
                 result = call("run_subagent", {"task": "Do not start", "tools": ["sandbox_exec"]})
-                assert result == {"ok": False, "stage": "request", "error": "tool_not_granted"}, result
+                assert result == {
+                    "ok": False,
+                    "stage": "request",
+                    "error": "tool_not_granted",
+                    "unavailable_tools": ["sandbox_exec"],
+                }, result
                 answer = "Nested access stayed narrow."
             elif prompt == "Attempt forbidden child tool":
                 assert set(tools) == {"read_workspace_file"}, tools
