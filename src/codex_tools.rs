@@ -17,7 +17,6 @@ pub(super) struct ToolDispatcher<'a> {
     pub models: &'a [String],
     pub model: &'a str,
     pub gateway_turn: i64,
-    pub sandbox_available: bool,
 }
 
 impl ToolDispatcher<'_> {
@@ -195,18 +194,14 @@ impl ToolDispatcher<'_> {
             return crate::remote_sandbox::execute(self.db, self.gateway_turn, id, target, &args)
                 .await;
         }
-        if !self.sandbox_available {
-            return json!({"ok": false, "error": "sandbox disabled for this turn; earlier command outcome unknown"});
-        }
-        // Leave it disabled if an enclosing delegation times out during the command.
-        self.sandbox_available = false;
-        match crate::executor::execute(&args.command, args.workdir.as_deref(), args.timeout_seconds)
-            .await
+        match crate::executor::execute(
+            &args.command,
+            args.workdir.as_deref(),
+            Some(args.timeout_seconds.unwrap_or_default()),
+        )
+        .await
         {
-            Ok(result) => {
-                self.sandbox_available = true;
-                result
-            }
+            Ok(result) => result,
             Err(_) => {
                 json!({"ok": false, "error": "sandbox unavailable or timed out; command outcome unknown"})
             }

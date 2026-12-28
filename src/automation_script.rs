@@ -299,7 +299,6 @@ pub(crate) async fn run(
             models: &[],
             model,
             gateway_turn: crate::diagnostics::TURN.with(|id| *id),
-            sandbox_available: true,
         };
         let (tx, mut rx) = mpsc::channel::<ToolCall>(1);
         let cancelled = cancel.0.clone();

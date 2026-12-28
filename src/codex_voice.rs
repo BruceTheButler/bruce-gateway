@@ -258,7 +258,6 @@ async fn run(
         models: &models,
         model: name,
         gateway_turn: crate::diagnostics::TURN.with(|id| *id),
-        sandbox_available: true,
     };
     let mut active_turn = None;
     let mut seen = HashSet::new();
@@ -354,7 +353,6 @@ async fn run(
                 bind_turn(&mut active_turn, &p["turn"]["id"])?;
                 active_turn = None;
                 seen.clear();
-                dispatcher.sandbox_available = true;
                 if stop_acknowledged {
                     return provider_outcome(provider_failed);
                 }

@@ -335,7 +335,7 @@ impl Server {
 fn dynamic_tools() -> Value {
     json!([
         {"type":"function","name":"sandbox_exec","description":"Run a command in the separate Docker sandbox, including authorised file creation and edits under /workspace. Codex native filesystem restrictions do not apply to this tool. Returns bounded output and exit status.","inputSchema":{
-            "type":"object","properties":{"command":{"type":"string"},"target":{"type":"string","description":"Remote sandbox ID. Omit for the local Docker sandbox."},"workdir":{"type":["string","null"]},"timeout_seconds":{"type":"integer","minimum":0,"maximum":4294967295u32,"description":"Command deadline in seconds. Docker defaults to 120; a remote target has no implicit deadline. Use 0 for no deadline."}},
+            "type":"object","properties":{"command":{"type":"string"},"target":{"type":"string","description":"Remote sandbox ID. Omit for the local Docker sandbox."},"workdir":{"type":["string","null"]},"timeout_seconds":{"type":"integer","minimum":0,"maximum":4294967295u32,"description":"Command deadline in seconds. Omit or use 0 for no deadline."}},
             "additionalProperties":false,"required":["command"]
         }},
         {"type":"function","name":"sandbox_job","description":"List unresolved remote sandbox jobs (pass next_cursor as cursor for the next page), or inspect or cancel an agent-owned job by ID.","inputSchema":{"type":"object","properties":{"operation":{"enum":["list","inspect","cancel"]},"job_id":{"type":"string"},"cursor":{"type":"integer","minimum":1}},"required":["operation"],"additionalProperties":false}},
@@ -761,7 +761,6 @@ async fn run(
         models: &models,
         model: name,
         gateway_turn,
-        sandbox_available: true,
     };
     let mut evidence = Vec::new();
     let mut steering = Steering::default();

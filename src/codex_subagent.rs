@@ -4,10 +4,9 @@ use super::{
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::{collections::HashSet, time::Duration};
+use std::collections::HashSet;
 
 const MAX_DEPTH: usize = 4;
-const TIMEOUT: Duration = Duration::from_secs(180);
 
 pub(super) fn tool() -> Value {
     json!({
@@ -70,25 +69,13 @@ pub(super) async fn call(
     parent: &str,
     depth: usize,
 ) -> Value {
-    let outcome = match tokio::time::timeout(
-        TIMEOUT,
-        delegate(dispatcher, args, catalog, parent, depth + 1),
-    )
-    .await
-    {
-        Ok(Ok(answer)) => ("success", json!({"ok": true, "answer": answer})),
-        Ok(Err((stage, reason))) => {
+    let outcome = match delegate(dispatcher, args, catalog, parent, depth + 1).await {
+        Ok(answer) => ("success", json!({"ok": true, "answer": answer})),
+        Err((stage, reason)) => {
             crate::diagnostics::event("codex_subagent", stage, reason);
             (
                 "failure",
                 json!({"ok": false, "error": reason, "stage": stage}),
-            )
-        }
-        Err(_) => {
-            crate::diagnostics::event("codex_subagent", "run", "timeout_180s");
-            (
-                "timeout",
-                json!({"ok": false, "error": "subagent timed out after 180 seconds; check any in-flight actions before retrying"}),
             )
         }
     };
