@@ -13,6 +13,13 @@ chat and natural-language workflows, deployment boundaries, failure diagnostics,
 and Prometheus metrics as applicable. Check the evidence for verification required
 by the guidelines. Ask for missing evidence when you cannot verify it directly.
 
+Treat a value as credential-bearing only when there is strong evidence from the
+field's documented purpose, its actual data flow, or a concrete observed value.
+A field's ability to hold arbitrary text is insufficient. Treat tool names and
+other operational identifiers according to their documented purpose. Require
+appropriate escaping for diagnostics, and cite the concrete evidence before
+blocking a change on credential exposure.
+
 For changed subprocess failure paths, require evidence that the captured stderr
 message survives in the correlated diagnostic. Block silent drops, generic
 reason codes in place of stderr, and unmarked truncation. Check exit failures,
