@@ -5,7 +5,7 @@ edition = "2024"
 
 [dependencies]
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "json", "query", "matched-path", "ws"] }
-tokio = { version = "1", features = ["rt-multi-thread", "net", "signal", "time", "process", "io-util"] }
+tokio = { version = "1", features = ["fs", "rt-multi-thread", "net", "signal", "time", "process", "io-util"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 hmac = "0.13"
@@ -30,3 +30,4 @@ croner = "5"
 rquickjs = "0.15.0"
 fluent-uri = "0.4"
 url = "2"
+tempfile = "3.27.0"

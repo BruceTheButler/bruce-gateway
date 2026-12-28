@@ -659,21 +659,40 @@ impl SlackApi {
             );
             return failure("slack_download_http_error");
         }
-        let mut bytes = Vec::new();
+        use tokio::io::{AsyncSeekExt, AsyncWriteExt};
+
+        let mut spool = match tempfile::tempfile() {
+            Ok(file) => tokio::fs::File::from_std(file),
+            Err(_) => return fail("slack_image_spool_open_failed"),
+        };
+        let mut size = 0;
         loop {
-            match response.chunk().await {
-                Ok(Some(chunk)) => bytes.extend_from_slice(&chunk),
+            let chunk = match response.chunk().await {
+                Ok(Some(chunk)) => chunk,
                 Ok(None) => break,
                 Err(error) => return fail(crate::diagnostics::http_class(&error)),
+            };
+            if size < signature.len() {
+                let expected = &signature[size..];
+                let count = expected.len().min(chunk.len());
+                if chunk[..count] != expected[..count] {
+                    return fail("invalid_slack_image_bytes");
+                }
             }
+            if spool.write_all(&chunk).await.is_err() {
+                return fail("slack_image_spool_write_failed");
+            }
+            size += chunk.len();
         }
-        if !bytes.starts_with(signature) {
+        if size < signature.len() {
             return fail("invalid_slack_image_bytes");
         }
+        if spool.seek(std::io::SeekFrom::Start(0)).await.is_err() {
+            return fail("slack_image_spool_seek_failed");
+        }
         let path = format!("tmp/slack-{file}.{extension}");
-        let size = bytes.len();
         if let Err(reason) =
-            crate::executor::workspace_file("/workspace", &path, size, Some(bytes)).await
+            crate::executor::save_workspace_download(&path, size, spool.into_std().await).await
         {
             crate::diagnostics::event("slack_api", "save_image", reason);
             return failure(reason);
