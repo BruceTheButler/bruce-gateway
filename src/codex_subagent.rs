@@ -69,13 +69,31 @@ pub(super) async fn call(
     parent: &str,
     depth: usize,
 ) -> Value {
-    let outcome = match delegate(dispatcher, args, catalog, parent, depth + 1).await {
-        Ok(answer) => ("success", json!({"ok": true, "answer": answer})),
-        Err((stage, reason)) => {
-            crate::diagnostics::event("codex_subagent", stage, reason);
+    let outcome = match validate_request(args, catalog) {
+        Ok(request) => match delegate(dispatcher, request, catalog, parent, depth + 1).await {
+            Ok(answer) => ("success", json!({"ok": true, "answer": answer})),
+            Err((stage, reason)) => {
+                crate::diagnostics::event("codex_subagent", stage, reason);
+                (
+                    "failure",
+                    json!({"ok": false, "error": reason, "stage": stage}),
+                )
+            }
+        },
+        Err((reason, unavailable)) => {
+            crate::diagnostics::detail(
+                "codex_subagent",
+                "request",
+                reason,
+                format_args!(
+                    "unavailable_tool_count={} delegation_depth={}",
+                    unavailable.len(),
+                    depth + 1
+                ),
+            );
             (
                 "failure",
-                json!({"ok": false, "error": reason, "stage": stage}),
+                json!({"ok": false, "error": reason, "stage": "request", "unavailable_tools": unavailable}),
             )
         }
     };
@@ -83,29 +101,50 @@ pub(super) async fn call(
     outcome.1
 }
 
-async fn delegate(
-    dispatcher: &mut ToolDispatcher<'_>,
+fn validate_request(
     args: &Value,
     catalog: &Value,
-    parent: &str,
-    depth: usize,
-) -> std::result::Result<String, (&'static str, &'static str)> {
+) -> std::result::Result<Request, (&'static str, Vec<String>)> {
     let request: Request =
-        serde_json::from_value(args.clone()).map_err(|_| ("request", "invalid_arguments"))?;
+        serde_json::from_value(args.clone()).map_err(|_| ("invalid_arguments", vec![]))?;
     if request.task.trim().is_empty()
         || request.task.len() > 128 * 1024
         || request.scopes.len() > 16
         || !request.scopes.iter().all(|scope| safe_scope(scope))
     {
-        return Err(("request", "invalid_context"));
+        return Err(("invalid_context", vec![]));
     }
-    if request
+    let unavailable: Vec<_> = request
         .tools
-        .as_ref()
-        .is_some_and(|names| names.iter().any(|name| !advertises(catalog, name)))
-    {
-        return Err(("request", "tool_not_granted"));
+        .iter()
+        .flatten()
+        .filter(|name| !advertises(catalog, name))
+        .map(|name| {
+            if name.len() <= 128
+                && name.bytes().all(|b| {
+                    b.is_ascii_alphanumeric()
+                        || matches!(b, b'_' | b'-' | b'.' | b':' | b'(' | b')')
+                })
+            {
+                name.clone()
+            } else {
+                "<invalid tool name>".to_owned()
+            }
+        })
+        .collect();
+    if !unavailable.is_empty() {
+        return Err(("tool_not_granted", unavailable));
     }
+    Ok(request)
+}
+
+async fn delegate(
+    dispatcher: &mut ToolDispatcher<'_>,
+    request: Request,
+    catalog: &Value,
+    parent: &str,
+    depth: usize,
+) -> std::result::Result<String, (&'static str, &'static str)> {
     let mut tools = catalog.as_array().expect("tool array").clone();
     tools.retain(|tool| {
         let name = tool["name"].as_str().expect("advertised tool name");
@@ -344,4 +383,23 @@ pub(super) fn read_tool() -> Value {
             "properties": {"path": {"type": "string"}, "workdir": {"type": "string"}, "encoding": {"enum": ["text", "base64"]}}
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejected_tool_names_identify_the_missing_catalog_entry() {
+        let catalog = json!([{"name": "read_workspace_file"}]);
+        let request = json!({
+            "task": "Private task text",
+            "tools": ["read_workspace_file", "image()", "invalid\nlog line"],
+        });
+        let Err((reason, unavailable)) = validate_request(&request, &catalog) else {
+            panic!("request should reject tools absent from the parent catalog");
+        };
+        assert_eq!(reason, "tool_not_granted");
+        assert_eq!(unavailable, ["image()", "<invalid tool name>"]);
+    }
 }
