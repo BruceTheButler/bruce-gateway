@@ -225,10 +225,6 @@ fn automation_failure(
                 "invalid_script_output",
                 "Change the script to return a string or no value.",
             ),
-            "script_output_too_large" => (
-                "script_output_too_large",
-                "Reduce the script’s return value to 4,000 bytes or fewer.",
-            ),
             "script_evaluation_failed" => (
                 "script_evaluation_failed",
                 "JavaScript evaluation failed. Check the script for syntax errors or uncaught exceptions and verify any previous tool actions before retrying.",

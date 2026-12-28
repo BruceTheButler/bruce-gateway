@@ -593,7 +593,6 @@ impl SlackApi {
     async fn read_image(&self, db: &crate::Db, params: &Map<String, Value>, token: &str) -> Value {
         use base64::Engine as _;
 
-        const MAX_BYTES: usize = 768 * 1024;
         let fail = |reason| {
             crate::diagnostics::event("slack_api", "read_image", reason);
             failure(reason)
@@ -673,10 +672,7 @@ impl SlackApi {
         let mut bytes = Vec::new();
         loop {
             match response.chunk().await {
-                Ok(Some(chunk)) if bytes.len() + chunk.len() <= MAX_BYTES => {
-                    bytes.extend_from_slice(&chunk);
-                }
-                Ok(Some(_)) => return fail("slack_image_too_large"),
+                Ok(Some(chunk)) => bytes.extend_from_slice(&chunk),
                 Ok(None) => break,
                 Err(error) => return fail(crate::diagnostics::http_class(&error)),
             }
