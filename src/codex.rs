@@ -867,7 +867,6 @@ async fn run(
             let (output, content_items) = tool_output(
                 result,
                 tool == crate::browser_desktop::KEY
-                    || (tool == "slack_api" && p["arguments"]["method"] == "files.readImage")
                     || connectors.iter().any(|server| server.find(tool).is_some()),
             );
             if evidence.len() == 8 {

@@ -30,7 +30,7 @@ pub fn tool() -> Value {
     json!({
         "type": "function",
         "name": "slack_api",
-        "description": "Use files.readImage with params.file (Slack file ID) to view a private PNG or JPEG. Use files.info for metadata. Use files.uploadWorkspace with params.path (a workspace file) and optional channel_id and thread_ts to upload a file. Call a Slack Web API method as this agent's installed Slack bot. Slack scopes and membership determine access. Use conversations.replies for live thread replies, conversations.history for channel history, conversations.open with a user ID to open a DM, and chat.postMessage or reactions.add for authorized Slack writes. Omitting channel defaults to the current channel for those reads and chat.postMessage. In that case, replies and chat.postMessage default to the current thread. For a top-level post, pass channel explicitly. A scheduled upload to a new-message destination goes directly to its channel or DM. For an implicit scheduled post, the response is the Slack receipt (channel and ts), or an outbox ID if delivery is still queued.",
+        "description": "Use files.readImage with params.file (Slack file ID) to download a private PNG or JPEG to the workspace and return its path. Use files.info for metadata. Use files.uploadWorkspace with params.path (a workspace file) and optional channel_id and thread_ts to upload a file. Call a Slack Web API method as this agent's installed Slack bot. Slack scopes and membership determine access. Use conversations.replies for live thread replies, conversations.history for channel history, conversations.open with a user ID to open a DM, and chat.postMessage or reactions.add for authorized Slack writes. Omitting channel defaults to the current channel for those reads and chat.postMessage. In that case, replies and chat.postMessage default to the current thread. For a top-level post, pass channel explicitly. A scheduled upload to a new-message destination goes directly to its channel or DM. For an implicit scheduled post, the response is the Slack receipt (channel and ts), or an outbox ID if delivery is still queued.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -387,14 +387,6 @@ impl SlackApi {
             }
         }
         if call.method == READ_IMAGE {
-            if origin.0 == crate::voice::ORIGIN {
-                crate::diagnostics::event(
-                    "slack_api",
-                    "read_image",
-                    "voice_image_output_unavailable",
-                );
-                return failure("voice_image_output_unavailable");
-            }
             if blocked("files.info", &denied) {
                 crate::diagnostics::event("slack_api", "read_image_metadata", "method_denied");
                 return failure("method_denied");
@@ -591,8 +583,6 @@ impl SlackApi {
     }
 
     async fn read_image(&self, db: &crate::Db, params: &Map<String, Value>, token: &str) -> Value {
-        use base64::Engine as _;
-
         let fail = |reason| {
             crate::diagnostics::event("slack_api", "read_image", reason);
             failure(reason)
@@ -619,9 +609,9 @@ impl SlackApi {
         }
         let metadata = &info["file"];
         let mime = metadata["mimetype"].as_str().unwrap_or_default();
-        let signature: &[u8] = match mime {
-            "image/png" => b"\x89PNG\r\n\x1a\n",
-            "image/jpeg" => b"\xff\xd8\xff",
+        let (extension, signature): (&str, &[u8]) = match mime {
+            "image/png" => ("png", b"\x89PNG\r\n\x1a\n"),
+            "image/jpeg" => ("jpg", b"\xff\xd8\xff"),
             _ => return fail("unsupported_slack_image_type"),
         };
         let Some(url) = metadata["url_private_download"]
@@ -680,10 +670,15 @@ impl SlackApi {
         if !bytes.starts_with(signature) {
             return fail("invalid_slack_image_bytes");
         }
-        json!({"ok":true,"file":file,"untrusted_mcp_blocks":[{
-            "type":"image","mimeType":mime,
-            "data":base64::engine::general_purpose::STANDARD.encode(bytes)
-        }]})
+        let path = format!("tmp/slack-{file}.{extension}");
+        let size = bytes.len();
+        if let Err(reason) =
+            crate::executor::workspace_file("/workspace", &path, size, Some(bytes)).await
+        {
+            crate::diagnostics::event("slack_api", "save_image", reason);
+            return failure(reason);
+        }
+        json!({"ok":true,"file":file,"path":format!("/workspace/{path}"),"mimeType":mime,"size":size})
     }
 
     async fn request(&self, call: &Call) -> Value {
