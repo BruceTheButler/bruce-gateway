@@ -591,8 +591,8 @@ with tempfile.TemporaryDirectory() as tmp:
                     {"argv": [
                         "--host", "unix:///var/run/docker.sock", "exec", "--user", "1000:1000",
                         "--workdir", workdir, "bruce-id",
-                        *(["/usr/bin/timeout", "--kill-after=5s", f"{args.get('timeout_seconds', 120)}s"]
-                          if args.get("timeout_seconds", 120) else []),
+                        *(["/usr/bin/timeout", "--kill-after=5s", f"{args.get('timeout_seconds', 0)}s"]
+                          if args.get("timeout_seconds", 0) else []),
                         "/bin/sh", "-c", args["command"],
                     ], "cwd": str(gateway_cwd.resolve()), "context": None}
                     for args, workdir, _ in TOOL_CASES
