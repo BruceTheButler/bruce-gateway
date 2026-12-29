@@ -1,5 +1,6 @@
 """Binary transfer over the gateway's pinned SSH connection."""
 import errno
+import json
 import os
 import shutil
 import stat
@@ -10,7 +11,8 @@ sys.stderr.buffer.write(b"BRUCE_HELPER_READY\n")
 sys.stderr.buffer.flush()
 
 try:
-    direction, path, size = sys.argv[1:]
+    direction, size = sys.argv[1:]
+    path = json.loads(sys.stdin.buffer.readline())
     if direction == "download":
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         with os.fdopen(fd, "rb") as source:

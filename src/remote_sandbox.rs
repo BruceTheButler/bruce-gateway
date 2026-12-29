@@ -652,7 +652,7 @@ async fn transfer_file(
     args: &Value,
     approved: Option<&TransferAuthorization>,
 ) -> Result<u64, &'static str> {
-    use std::io::{Read, Seek};
+    use std::io::{Read, Seek, Write};
     let args: TransferArgs =
         serde_json::from_value(args.clone()).map_err(|_| "invalid_transfer_arguments")?;
     let local = args
@@ -673,17 +673,35 @@ async fn transfer_file(
     let path = PathBuf::from(&target.workspace).join(remote);
     let path = path.to_str().ok_or("invalid_transfer_path")?;
     let mut spool = tempfile::tempfile().map_err(|_| "transfer_staging_open_failed")?;
-    let duplicate = spool
-        .try_clone()
-        .map_err(|_| "transfer_staging_clone_failed")?;
+    // Keep the path out of the remote command, including shell startup diagnostics.
+    let mut path_header = serde_json::to_vec(path).map_err(|_| "invalid_transfer_path")?;
+    path_header.push(b'\n');
     let (operation, size, stdin, stdout) = match args.direction {
-        Direction::Download => ("download", 0, Stdio::null(), Stdio::from(duplicate)),
+        Direction::Download => {
+            let mut input = tempfile::tempfile().map_err(|_| "transfer_staging_open_failed")?;
+            input
+                .write_all(&path_header)
+                .map_err(|_| "transfer_staging_write_failed")?;
+            input.rewind().map_err(|_| "transfer_staging_seek_failed")?;
+            let output = spool
+                .try_clone()
+                .map_err(|_| "transfer_staging_clone_failed")?;
+            ("download", 0, Stdio::from(input), Stdio::from(output))
+        }
         Direction::Upload => {
-            crate::executor::export_workspace_file(local, duplicate).await?;
+            spool
+                .write_all(&path_header)
+                .map_err(|_| "transfer_staging_write_failed")?;
+            let output = spool
+                .try_clone()
+                .map_err(|_| "transfer_staging_clone_failed")?;
+            crate::executor::export_workspace_file(local, output).await?;
             let size = spool
                 .metadata()
                 .map_err(|_| "transfer_staging_stat_failed")?
-                .len();
+                .len()
+                .checked_sub(path_header.len() as u64)
+                .ok_or("transfer_staging_length_mismatch")?;
             spool.rewind().map_err(|_| "transfer_staging_seek_failed")?;
             let input = spool
                 .try_clone()
@@ -693,10 +711,7 @@ async fn transfer_file(
     };
     let python = target.python.as_deref().unwrap_or("python3");
     let script = quote_shell(include_str!("remote_sandbox_transfer.py"));
-    let command = format!(
-        "exec {python} -I -c {script} {operation} {} {size}",
-        quote_shell(path)
-    );
+    let command = format!("exec {python} -I -c {script} {operation} {size}");
     let start = std::time::Instant::now();
     let mut child = ssh_command(target, identity, &command)
         .stdin(stdin)
