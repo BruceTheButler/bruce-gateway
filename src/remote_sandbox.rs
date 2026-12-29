@@ -636,7 +636,9 @@ pub async fn transfer(
     args: &Value,
     approved: Option<&TransferAuthorization>,
 ) -> Value {
-    let staged = transfer_file(db, turn, args, approved).await;
+    let staged = crate::diagnostics::TURN
+        .scope(turn, transfer_file(db, turn, args, approved))
+        .await;
     match staged {
         Ok(bytes) => {
             metric(db, "transfer", "ok");
