@@ -27,7 +27,7 @@ async fn capture(stream: impl AsyncRead + Unpin, limit: usize) -> io::Result<Cap
     Ok(output)
 }
 
-async fn capture_into(
+pub(crate) async fn capture_into(
     mut stream: impl AsyncRead + Unpin,
     limit: usize,
     (output, truncated): &mut Capture,
@@ -111,7 +111,7 @@ async fn run(
         workdir,
         timeout_seconds,
         output_limit,
-        input,
+        (input, None),
         &mut stderr,
         &crate::agents::id(),
     )
@@ -124,7 +124,7 @@ async fn run_with_stderr(
     workdir: Option<&str>,
     timeout_seconds: Option<u32>,
     output_limit: usize,
-    input: Option<std::fs::File>,
+    (input, output): (Option<std::fs::File>, Option<std::fs::File>),
     captured_stderr: &mut Capture,
     agent: &str,
 ) -> Result<(std::process::ExitStatus, Capture)> {
@@ -150,12 +150,21 @@ async fn run_with_stderr(
         .kill_on_drop(true)
         .spawn()
         .inspect_err(|error| log_io("docker_cli_spawn", error))?;
-    let stdout = child.stdout.take().ok_or("missing stdout")?;
+    let mut stdout = child.stdout.take().ok_or("missing stdout")?;
     let stderr = child.stderr.take().ok_or("missing stderr")?;
     let collect = async {
         tokio::try_join!(
             child.wait(),
-            capture(stdout, output_limit),
+            async {
+                if let Some(output) = output {
+                    let mut output = tokio::fs::File::from_std(output);
+                    tokio::io::copy(&mut stdout, &mut output).await?;
+                    tokio::io::AsyncWriteExt::flush(&mut output).await?;
+                    Ok((Vec::new(), false))
+                } else {
+                    capture(stdout, output_limit).await
+                }
+            },
             capture_into(stderr, OUTPUT_LIMIT, captured_stderr)
         )
     };
@@ -497,7 +506,7 @@ pub(crate) async fn workspace_file_for(
     } else {
         None
     };
-    workspace_file_io(agent, root, path, limit, operation, input).await
+    workspace_file_io(agent, root, path, limit, operation, (input, None)).await
 }
 
 pub(crate) async fn save_workspace_download(
@@ -511,7 +520,23 @@ pub(crate) async fn save_workspace_download(
         path,
         size,
         "download",
-        Some(input),
+        (Some(input), None),
+    )
+    .await
+    .map(|_| ())
+}
+
+pub(crate) async fn export_workspace_file(
+    path: &str,
+    output: std::fs::File,
+) -> std::result::Result<(), &'static str> {
+    workspace_file_io(
+        &crate::agents::id(),
+        "/workspace",
+        path,
+        0,
+        "export",
+        (None, Some(output)),
     )
     .await
     .map(|_| ())
@@ -523,7 +548,7 @@ async fn workspace_file_io(
     path: &str,
     limit: usize,
     operation: &str,
-    input: Option<std::fs::File>,
+    stdio: (Option<std::fs::File>, Option<std::fs::File>),
 ) -> std::result::Result<Vec<u8>, &'static str> {
     let mut stderr = (Vec::new(), false);
     let result = run_with_stderr(
@@ -538,9 +563,13 @@ async fn workspace_file_io(
             &limit.to_string(),
         ],
         None,
-        Some(if operation == "download" { 0 } else { 30 }),
+        Some(if matches!(operation, "download" | "export") {
+            0
+        } else {
+            30
+        }),
         if operation == "read" { limit } else { 0 },
-        input,
+        stdio,
         &mut stderr,
         agent,
     )

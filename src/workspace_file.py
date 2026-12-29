@@ -1,5 +1,6 @@
 import errno
 import os
+import shutil
 import stat
 import sys
 import tempfile
@@ -21,6 +22,9 @@ def read(directory, name, limit):
         info = os.fstat(file.fileno())
         if not stat.S_ISREG(info.st_mode):
             sys.exit(23)
+        if limit is None:
+            shutil.copyfileobj(file, sys.stdout.buffer)
+            return
         if info.st_size > limit:
             sys.exit(24)
         data = file.read(limit + 1)
@@ -66,6 +70,8 @@ try:
     directory, name = open_parent(root, path)
     if operation == "read":
         read(directory, name, int(size))
+    elif operation == "export":
+        read(directory, name, None)
     else:
         write(directory, name, int(size))
 except FileNotFoundError:
