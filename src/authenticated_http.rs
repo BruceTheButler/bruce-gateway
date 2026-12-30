@@ -71,13 +71,34 @@ fn identifier(value: &str) -> bool {
 }
 
 fn path_valid(path: &str) -> bool {
-    path.starts_with('/')
-        && path.len() <= 2048
-        && !path.contains("//")
-        && path
-            .bytes()
-            .all(|c| c.is_ascii_alphanumeric() || b"/-_.~".contains(&c))
-        && !path.split('/').any(|segment| matches!(segment, "." | ".."))
+    if !path.starts_with('/') || path.len() > 2048 || path.starts_with("//") {
+        return false;
+    }
+
+    // RFC 3986 sections 3.3 and 2.1 define pchar and percent-encoding.
+    path.split('/').all(|segment| {
+        let mut bytes = segment.bytes();
+        while let Some(byte) = bytes.next() {
+            if byte == b'%' {
+                for _ in 0..2 {
+                    if !bytes.next().is_some_and(|digit| digit.is_ascii_hexdigit()) {
+                        return false;
+                    }
+                }
+            } else if !byte.is_ascii_alphanumeric() && !b"-._~!$&'()*+,;=:@".contains(&byte) {
+                return false;
+            }
+        }
+
+        // Keep route matching and upstream path interpretation aligned.
+        let decoded = percent_encoding::percent_decode_str(segment).collect::<Vec<_>>();
+        !matches!(
+            decoded.split(|byte| *byte == b';').next(),
+            Some(b"." | b"..")
+        ) && !decoded
+            .iter()
+            .any(|byte| byte.is_ascii_control() || matches!(*byte, b'/' | b'\\' | b'%'))
+    })
 }
 
 fn method_valid(method: &str) -> bool {
@@ -157,14 +178,13 @@ fn parse(value: Value) -> Result<Connections, &'static str> {
             || (connection.routes.is_empty() && connection.websocket.is_none())
             || !crate::credential_services::valid_name(&connection.credential_service)
             || connection.routes.iter().any(|r| {
+                let literal_path = r
+                    .path
+                    .strip_suffix("/{id}")
+                    .or_else(|| r.path.strip_suffix("/*"))
+                    .unwrap_or(&r.path);
                 (r.method != "*" && !method_valid(&r.method))
-                    || (r.path != "/*"
-                        && !path_valid(
-                            r.path
-                                .strip_suffix("/{id}")
-                                .or_else(|| r.path.strip_suffix("/*"))
-                                .unwrap_or(&r.path),
-                        ))
+                    || (r.path != "/*" && (!path_valid(literal_path) || literal_path.contains('*')))
             })
         {
             return Err("invalid HTTP connection, origin, routes or account binding");
@@ -426,10 +446,10 @@ async fn execute(
     let (Some(method), Some(path)) = (method, path) else {
         return Err(("arguments", "invalid_arguments"));
     };
-    if !identifier(agent)
-        || !path_valid(&path)
-        || !connection.routes.iter().any(|r| r.permits(&method, &path))
-    {
+    if !path_valid(&path) {
+        return Err(("arguments", "invalid_request_path"));
+    }
+    if !identifier(agent) || !connection.routes.iter().any(|r| r.permits(&method, &path)) {
         return Err(("authorize", "route_not_allowed"));
     }
     if body.is_some() && matches!(method.as_str(), "GET" | "HEAD") {
@@ -1071,6 +1091,28 @@ mod tests {
     }
 
     #[test]
+    fn accepts_url_path_characters_without_allowing_ambiguous_segments() {
+        for path in [
+            "/api/history/period/2026-12-30T23:00:00+00:00",
+            "/api/history/period/2026-12-30T23%3A00%3A00Z",
+            "/api/caf%C3%A9%20menu;v=1",
+            "/api//-._~!$&'()*+,;=:@/",
+        ] {
+            assert!(path_valid(path), "{path}");
+        }
+        for path in [
+            "/api/%",
+            "/api/%2f",
+            "/api/%5c",
+            "/api/%252e",
+            "/api/%2e.",
+            "/api/..;x",
+        ] {
+            assert!(!path_valid(path), "{path}");
+        }
+    }
+
+    #[test]
     fn wildcard_route_matches_nested_paths_for_the_configured_method() {
         let mut config = fixtures();
         config["shop"]["routes"][0]["path"] = json!("/products/*");
@@ -1173,7 +1215,7 @@ mod tests {
         request["path"] = json!("/products/42%2fcheckout");
         assert_eq!(
             execute(&db, "family", Some("U1"), ("C1", "1"), &request).await,
-            Err(("authorize", "route_not_allowed"))
+            Err(("arguments", "invalid_request_path"))
         );
         request["account"] = json!("personal");
         assert_eq!(
