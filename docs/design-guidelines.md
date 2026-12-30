@@ -60,6 +60,13 @@ web chat, voice and scheduled runs. Neither the sender nor the transport,
 conversation or trigger can change what an agent can do or which credentials
 it can use.
 
+Check access once per operation at its authorization boundary. That decision
+fixes the operation's permissions for its lifetime. Later permission changes
+apply to new operations, including a new attempt after an operation ends.
+An authorized operation keeps its original permissions through completion,
+including across asynchronous steps, waits, and reconnects that continue that
+same operation. Required approvals remain part of authorizing the operation.
+
 Authenticate humans separately for ingress, steering, Settings administration
 and approval decisions. Check their authority using their verified identity.
 For example, a linked Settings administrator can request credential

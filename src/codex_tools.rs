@@ -65,6 +65,28 @@ impl ToolDispatcher<'_> {
             } else {
                 None
             };
+            let transfer = if tool == "sandbox_transfer" {
+                match crate::remote_sandbox::authorize_transfer(
+                    self.db,
+                    args["target"].as_str().unwrap_or_default(),
+                ) {
+                    Ok(authorization) => {
+                        presented["target_name"] = json!(authorization.name());
+                        Some(authorization)
+                    }
+                    Err(error) => {
+                        return crate::remote_sandbox::report(
+                            self.db,
+                            self.gateway_turn,
+                            "transfer",
+                            error,
+                            None,
+                        );
+                    }
+                }
+            } else {
+                None
+            };
             let has_detailed_approval = match tool {
                 "configuration" => !matches!(args["action"].as_str(), Some("list" | "get")),
                 "git_repository" => args["action"] == "push",
@@ -80,7 +102,13 @@ impl ToolDispatcher<'_> {
             } else {
                 ToolPolicy::Allow
             };
-            match resolve(self.db, tool, fallback) {
+            // A transfer inherits sandbox execution policy as well as the remote target grant.
+            let policy_tool = if tool == "sandbox_transfer" {
+                "sandbox_exec"
+            } else {
+                tool
+            };
+            match resolve(self.db, policy_tool, fallback) {
                 Ok(ToolPolicy::Allow) => {}
                 Ok(ToolPolicy::Reject) => {
                     if tool == "configuration" {
@@ -101,10 +129,12 @@ impl ToolDispatcher<'_> {
                         crate::diagnostics::event("tool_policy", "approve", reason);
                         return json!({"error":message});
                     }
-                    if !matches!(
-                        resolve(self.db, tool, fallback),
-                        Ok(ToolPolicy::Allow | ToolPolicy::RequireApproval)
-                    ) {
+                    if tool != "sandbox_transfer"
+                        && !matches!(
+                            resolve(self.db, policy_tool, fallback),
+                            Ok(ToolPolicy::Allow | ToolPolicy::RequireApproval)
+                        )
+                    {
                         return json!({"error":"Tool policy changed during approval."});
                     }
                 }
@@ -167,6 +197,15 @@ impl ToolDispatcher<'_> {
                     workspace_file_call(self.db, tool, args).await
                 }
                 "sandbox_exec" => self.sandbox_exec(args, remote.as_ref()).await,
+                "sandbox_transfer" => {
+                    crate::remote_sandbox::transfer(
+                        self.db,
+                        self.gateway_turn,
+                        args,
+                        transfer.as_ref(),
+                    )
+                    .await
+                }
                 "sandbox_job" => crate::remote_sandbox::job(self.db, self.gateway_turn, args).await,
                 "browser_desktop" => crate::browser_desktop::call(self.db, args).await,
                 _ => json!({"ok": false, "error": "tool is unavailable"}),

@@ -898,6 +898,13 @@ fn approval_arguments(tool: &str, args: &Value) -> Value {
         "read_workspace_file" => &["path", "workdir", "encoding"],
         "write_workspace_file" => &["path", "source_workspace_path"],
         "sandbox_exec" => &["target", "target_name", "workdir", "timeout_seconds"],
+        "sandbox_transfer" => &[
+            "target",
+            "target_name",
+            "direction",
+            "workspace_path",
+            "remote_path",
+        ],
         "sandbox_job" => &["operation", "job_id"],
         "browser_desktop" => &["action", "tab"],
         "run_subagent" => &["agent", "workdir"],

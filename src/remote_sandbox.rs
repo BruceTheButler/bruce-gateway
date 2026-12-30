@@ -159,8 +159,6 @@ impl Drop for Identity {
 }
 
 fn identity(db: &crate::Db, target: &Target) -> Result<Identity, &'static str> {
-    use std::io::Write;
-    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
     let (id, key) = {
         let db = db.lock().expect("db lock");
         (
@@ -168,6 +166,12 @@ fn identity(db: &crate::Db, target: &Target) -> Result<Identity, &'static str> {
             key(&db, target)?,
         )
     };
+    create_identity(target, &id, &key)
+}
+
+fn create_identity(target: &Target, id: &str, key: &str) -> Result<Identity, &'static str> {
+    use std::io::Write;
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
     let path = std::env::temp_dir().join(format!("bruce-ssh-{id}"));
     std::fs::DirBuilder::new()
         .mode(0o700)
@@ -210,7 +214,16 @@ fn spawn_ssh(
     remote: &str,
     stderr: Stdio,
 ) -> std::io::Result<tokio::process::Child> {
-    tokio::process::Command::new("ssh")
+    ssh_command(target, identity, remote)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(stderr)
+        .spawn()
+}
+
+fn ssh_command(target: &Target, identity: &Identity, remote: &str) -> tokio::process::Command {
+    let mut command = tokio::process::Command::new("ssh");
+    command
         .args([
             "-F",
             "/dev/null",
@@ -239,11 +252,8 @@ fn spawn_ssh(
         .arg("--")
         .arg(&target.host)
         .arg(remote)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(stderr)
-        .kill_on_drop(true)
-        .spawn()
+        .kill_on_drop(true);
+    command
 }
 
 pub(crate) struct MessageSession {
@@ -568,6 +578,250 @@ fn result(db: &crate::Db, turn: i64, job: &str, mut value: Value) -> Value {
     value
 }
 
+pub(crate) struct TransferAuthorization {
+    target: Target,
+    identity: Identity,
+}
+
+impl TransferAuthorization {
+    pub(crate) fn name(&self) -> &str {
+        &self.target.name
+    }
+}
+
+pub(crate) fn authorize_transfer(
+    db: &crate::Db,
+    id: &str,
+) -> Result<TransferAuthorization, &'static str> {
+    let (target, identity_id, private_key) = {
+        let conn = db.lock().expect("db lock");
+        let target = configured(&conn)?
+            .remove(id)
+            .ok_or("remote_target_unavailable")?;
+        let private_key = key(&conn, &target)?;
+        (
+            target,
+            new_id(&conn).map_err(|_| "identity_id_failed")?,
+            private_key,
+        )
+    };
+    let identity = create_identity(&target, &identity_id, &private_key)?;
+    Ok(TransferAuthorization { target, identity })
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Direction {
+    Download,
+    Upload,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TransferArgs {
+    #[serde(rename = "target")]
+    _target: String,
+    direction: Direction,
+    workspace_path: String,
+    remote_path: String,
+}
+
+fn quote_shell(value: &str) -> String {
+    format!("'{}'", value.replace(char::from(39), "'\"'\"'"))
+}
+
+pub async fn transfer(
+    db: &crate::Db,
+    turn: i64,
+    args: &Value,
+    approved: Option<&TransferAuthorization>,
+) -> Value {
+    let staged = crate::diagnostics::TURN
+        .scope(turn, transfer_file(db, turn, args, approved))
+        .await;
+    match staged {
+        Ok(bytes) => {
+            metric(db, "transfer", "ok");
+            json!({"ok":true,"bytes":bytes})
+        }
+        Err(reason) => report(db, turn, "transfer", reason, None),
+    }
+}
+
+async fn transfer_file(
+    db: &crate::Db,
+    turn: i64,
+    args: &Value,
+    approved: Option<&TransferAuthorization>,
+) -> Result<u64, &'static str> {
+    use std::io::{Read, Seek, Write};
+    let args: TransferArgs =
+        serde_json::from_value(args.clone()).map_err(|_| "invalid_transfer_arguments")?;
+    let local = args
+        .workspace_path
+        .strip_prefix("/workspace/")
+        .unwrap_or(&args.workspace_path);
+    let remote = &args.remote_path;
+    if local.len() > 4096
+        || local.contains(char::from(0))
+        || local.split('/').any(|part| matches!(part, "" | "." | ".."))
+        || remote.is_empty()
+        || remote.len() > 4096
+        || remote.contains(char::from(0))
+    {
+        return Err("invalid_transfer_path");
+    }
+    let TransferAuthorization { target, identity } = approved.ok_or("missing_transfer_target")?;
+    let path = PathBuf::from(&target.workspace).join(remote);
+    let path = path.to_str().ok_or("invalid_transfer_path")?;
+    let mut spool = tempfile::tempfile().map_err(|_| "transfer_staging_open_failed")?;
+    // Keep the path out of the remote command, including shell startup diagnostics.
+    let mut path_header = serde_json::to_vec(path).map_err(|_| "invalid_transfer_path")?;
+    path_header.push(b'\n');
+    let (operation, size, stdin, stdout) = match args.direction {
+        Direction::Download => {
+            let mut input = tempfile::tempfile().map_err(|_| "transfer_staging_open_failed")?;
+            input
+                .write_all(&path_header)
+                .map_err(|_| "transfer_staging_write_failed")?;
+            input.rewind().map_err(|_| "transfer_staging_seek_failed")?;
+            let output = spool
+                .try_clone()
+                .map_err(|_| "transfer_staging_clone_failed")?;
+            ("download", 0, Stdio::from(input), Stdio::from(output))
+        }
+        Direction::Upload => {
+            spool
+                .write_all(&path_header)
+                .map_err(|_| "transfer_staging_write_failed")?;
+            let output = spool
+                .try_clone()
+                .map_err(|_| "transfer_staging_clone_failed")?;
+            crate::executor::export_workspace_file(local, output).await?;
+            let size = spool
+                .metadata()
+                .map_err(|_| "transfer_staging_stat_failed")?
+                .len()
+                .checked_sub(path_header.len() as u64)
+                .ok_or("transfer_staging_length_mismatch")?;
+            spool.rewind().map_err(|_| "transfer_staging_seek_failed")?;
+            let input = spool
+                .try_clone()
+                .map_err(|_| "transfer_staging_clone_failed")?;
+            ("upload", size, Stdio::from(input), Stdio::null())
+        }
+    };
+    let python = target.python.as_deref().unwrap_or("python3");
+    let script = quote_shell(include_str!("remote_sandbox_transfer.py"));
+    let command = format!("exec {python} -I -c {script} {operation} {size}");
+    let start = std::time::Instant::now();
+    let mut child = ssh_command(target, identity, &command)
+        .stdin(stdin)
+        .stdout(stdout)
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|error| {
+            crate::diagnostics::io_error("remote_sandbox", "transfer_ssh_spawn", &error);
+            "transfer_ssh_spawn_failed"
+        })?;
+    let stderr = child.stderr.take().expect("piped ssh stderr");
+    let mut captured = (Vec::new(), false);
+    let result = tokio::try_join!(
+        child.wait(),
+        crate::executor::capture_into(stderr, 8192, &mut captured)
+    );
+    crate::metrics::remote_sandbox_ssh(
+        db,
+        result.as_ref().is_ok_and(|(status, _)| status.success()),
+        start.elapsed().as_secs_f64(),
+    );
+    let (stderr, stderr_truncated) = captured;
+    let startup_stderr = transfer_startup_stderr(&stderr, path);
+    let (status, ()) = result.map_err(|error| {
+        let diagnostic = transfer_failure(Some(255), &stderr);
+        crate::diagnostics::detail(
+            "remote_sandbox", "transfer_ssh_wait", "transfer_ssh_io_failed",
+            format_args!("turn_id={turn} error_kind={:?} diagnostic={diagnostic} stderr_incomplete=true startup_stderr={startup_stderr:?}", error.kind()),
+        );
+        "transfer_ssh_io_failed"
+    })?;
+    if !status.success() {
+        let reason = transfer_failure(status.code(), &stderr);
+        crate::diagnostics::detail(
+            "remote_sandbox",
+            "transfer_ssh",
+            reason,
+            format_args!(
+                "turn_id={turn} exit_code={:?} stderr_truncated={stderr_truncated} startup_stderr={startup_stderr:?}",
+                status.code()
+            ),
+        );
+        return Err(reason);
+    }
+    if matches!(args.direction, Direction::Upload) {
+        return Ok(size);
+    }
+    let staged_size = spool
+        .metadata()
+        .map_err(|_| "transfer_staging_stat_failed")?
+        .len();
+    spool.rewind().map_err(|_| "transfer_staging_seek_failed")?;
+    let mut header = [0; 17];
+    spool
+        .read_exact(&mut header)
+        .map_err(|_| "transfer_download_header_missing")?;
+    if &header[..9] != b"BRUCEFILE" {
+        return Err("transfer_download_header_invalid");
+    }
+    let size = u64::from_be_bytes(header[9..].try_into().expect("8-byte file length"));
+    if staged_size.checked_sub(header.len() as u64) != Some(size) {
+        return Err("transfer_download_length_mismatch");
+    }
+    let size_for_helper = usize::try_from(size).map_err(|_| "transfer_size_unrepresentable")?;
+    crate::executor::save_workspace_download(local, size_for_helper, spool).await?;
+    Ok(size)
+}
+
+fn transfer_startup_stderr(stderr: &[u8], path: &str) -> String {
+    let end = stderr
+        .windows(HELPER_READY.len())
+        .position(|window| window == HELPER_READY)
+        .unwrap_or(stderr.len());
+    String::from_utf8_lossy(&stderr[..end])
+        .replace(&quote_shell(path), "[remote path]")
+        .replace(path, "[remote path]")
+}
+
+fn transfer_failure(code: Option<i32>, stderr: &[u8]) -> &'static str {
+    let stderr = String::from_utf8_lossy(stderr);
+    match code {
+        Some(20) => "remote_path_not_found",
+        Some(21) => "remote_permission_denied",
+        Some(23) => "remote_unsupported_file_type_or_symlink",
+        Some(25) => "remote_received_incomplete_file",
+        Some(26) => "remote_insufficient_storage",
+        Some(126 | 127) => "remote_python_unavailable",
+        Some(255) if stderr.contains("Host key verification failed") => "ssh_host_key_rejected",
+        Some(255) if stderr.contains("Permission denied") => "ssh_authentication_failed",
+        Some(255) if stderr.contains("Connection refused") => "ssh_connection_refused",
+        Some(255) if stderr.contains("Connection timed out") => "ssh_connection_timeout",
+        Some(255) if stderr.contains("Could not resolve hostname") => "ssh_hostname_unresolved",
+        Some(255)
+            if stderr.contains("No route to host") || stderr.contains("Network is unreachable") =>
+        {
+            "ssh_network_unreachable"
+        }
+        Some(255)
+            if stderr.contains("Connection closed") || stderr.contains("Connection reset") =>
+        {
+            "ssh_connection_closed"
+        }
+        Some(255) if stderr.is_empty() => "ssh_failed_without_diagnostics",
+        Some(255) => "transfer_ssh_connection_failed",
+        _ => "remote_file_io_failed",
+    }
+}
+
 pub async fn execute(
     db: &crate::Db,
     turn: i64,
@@ -775,6 +1029,38 @@ pub async fn job(db: &crate::Db, turn: i64, args: &Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn transfer_startup_stderr_preserves_diagnostics_but_excludes_helper_output() {
+        let path = "/private/piano's score.pdf";
+        let stderr = format!(
+            "startup failed for {}\nBRUCE_HELPER_READY\nprivate payload",
+            quote_shell(path)
+        );
+        assert_eq!(
+            transfer_startup_stderr(stderr.as_bytes(), path),
+            "startup failed for [remote path]\n"
+        );
+    }
+
+    #[test]
+    fn transfer_failure_classifies_ssh_stderr_without_exposing_the_address() {
+        assert_eq!(
+            transfer_failure(
+                Some(255),
+                b"ssh: connect to host private.example port 22: Connection refused"
+            ),
+            "ssh_connection_refused"
+        );
+        assert_eq!(
+            transfer_failure(
+                Some(255),
+                b"bruce@private.example: Permission denied (publickey)."
+            ),
+            "ssh_authentication_failed"
+        );
+        assert_eq!(transfer_failure(Some(20), b""), "remote_path_not_found");
+    }
 
     #[test]
     fn wire_limit_covers_one_byte_per_frame_for_both_streams() {
