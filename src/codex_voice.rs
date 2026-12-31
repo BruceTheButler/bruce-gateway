@@ -265,24 +265,40 @@ async fn run(
     let mut deadline = None;
     let mut stop_acknowledged = false;
     let mut provider_failed = false;
+    let mut disconnected = false;
+    // Bound the drain so a stream of realtime notifications cannot delay idle cleanup.
+    let mut remaining_idle_frames = 64;
     if let Err(error) = voice::write_message(&mut reply, json!({"answer":answer})).await {
         crate::diagnostics::io_error("voice", "worker_answer", &error);
-        stopping = Some(stop(&mut server, &thread).await?);
-        deadline = Some(Instant::now() + Duration::from_secs(10));
+        disconnected = true;
     }
     loop {
+        let idle_cleanup = disconnected && active_turn.is_none() && stopping.is_none();
+        if idle_cleanup && remaining_idle_frames == 0 {
+            stopping = Some(stop(&mut server, &thread).await?);
+            deadline = Some(Instant::now() + Duration::from_secs(10));
+            continue;
+        }
         let frame = tokio::select! {
-            frame = server.read() => frame?,
-            _ = control.read(&mut byte), if stopping.is_none() => {
-                stopping = Some(stop(&mut server, &thread).await?);
-                deadline = Some(Instant::now() + Duration::from_secs(10));
-                continue;
-            },
+            biased;
             _ = async { if let Some(deadline) = deadline { tokio::time::sleep_until(deadline).await } }, if deadline.is_some() => {
                 crate::diagnostics::event("voice", "codex_stop", "timeout");
                 return Err("voice stop timed out".into());
             }
+            _ = control.read(&mut byte), if !disconnected => {
+                disconnected = true;
+                continue;
+            },
+            // Register queued turn starts and tool requests before stopping realtime.
+            frame = server.read() => frame?,
+            _ = std::future::ready(()), if idle_cleanup => {
+                remaining_idle_frames = 0;
+                continue;
+            },
         };
+        if idle_cleanup {
+            remaining_idle_frames -= 1;
+        }
         let p = &frame["params"];
         let method = frame["method"].as_str();
         if let Some(id) = frame.get("id") {
@@ -294,7 +310,7 @@ async fn run(
                         "rpc_rejected",
                         format_args!("provider_error={error}"),
                     );
-                    return Err("Codex rejected realtime stop".into());
+                    provider_failed = true;
                 }
                 if active_turn.is_none() {
                     return provider_outcome(provider_failed);
@@ -322,19 +338,14 @@ async fn run(
                 continue;
             }
             bind_turn(&mut active_turn, &p["turnId"])?;
+            deadline = None;
             let tool_call = dispatcher.call(tool, &p["arguments"], &tools, &instructions, 0);
             tokio::pin!(tool_call);
             let result = loop {
                 tokio::select! {
                     result = &mut tool_call => break result,
-                    _ = async { if let Some(deadline) = deadline { tokio::time::sleep_until(deadline).await } }, if deadline.is_some() => {
-                        crate::diagnostics::event("voice", "codex_stop", "tool_cleanup_timeout");
-                        return Err("voice tool cleanup timed out".into());
-                    }
-
-                    _ = control.read(&mut byte), if stopping.is_none() => {
-                        stopping = Some(stop(&mut server, &thread).await?);
-                        deadline = Some(Instant::now() + Duration::from_secs(10));
+                    _ = control.read(&mut byte), if !disconnected => {
+                        disconnected = true;
                     }
                 }
             };
@@ -348,13 +359,19 @@ async fn run(
             continue;
         }
         match method {
-            Some("turn/started") => bind_turn(&mut active_turn, &p["turn"]["id"])?,
+            Some("turn/started") => {
+                bind_turn(&mut active_turn, &p["turn"]["id"])?;
+                deadline = None;
+            }
             Some("turn/completed") => {
                 bind_turn(&mut active_turn, &p["turn"]["id"])?;
                 active_turn = None;
                 seen.clear();
                 if stop_acknowledged {
                     return provider_outcome(provider_failed);
+                }
+                if stopping.is_some() {
+                    deadline = Some(Instant::now() + Duration::from_secs(10));
                 }
             }
             Some("thread/realtime/closed" | "thread/realtime/error") => {
@@ -373,8 +390,7 @@ async fn run(
                 if active_turn.is_none() {
                     return provider_outcome(provider_failed);
                 }
-                stopping = Some(stop(&mut server, &thread).await?);
-                deadline = Some(Instant::now() + Duration::from_secs(10));
+                disconnected = true;
             }
             _ => {}
         }
