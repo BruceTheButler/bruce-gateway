@@ -171,7 +171,7 @@ leaf certificate fingerprint as `presented_certificate_sha256`. The separate `ht
 transport records the overall HTTP request outcome, including handshake
 signature failures after a fingerprint match.
 
-Slack image reads report outcomes in `bruce_gateway_slack_image_reads_total`
+Slack attachment downloads report outcomes in `bruce_gateway_slack_image_reads_total`
 and latency in the `bruce_gateway_slack_image_read_duration_seconds` histogram.
 Both aggregate across workers with bounded success and failure labels.
 ## Agent contact

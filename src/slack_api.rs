@@ -3,7 +3,43 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use std::time::Duration;
 
+const DOWNLOAD: &str = "files.downloadWorkspace";
 const READ_IMAGE: &str = "files.readImage";
+
+fn attachment_extension(metadata: &Value) -> &str {
+    match metadata["mimetype"].as_str() {
+        Some("image/png") => "png",
+        Some("image/jpeg") => "jpg",
+        _ => metadata["name"]
+            .as_str()
+            .and_then(|name| name.rsplit_once('.'))
+            .map(|(_, extension)| extension)
+            .filter(|extension| {
+                !extension.is_empty()
+                    && extension.len() <= 32
+                    && extension.bytes().all(|byte| byte.is_ascii_alphanumeric())
+            })
+            .unwrap_or("bin"),
+    }
+}
+
+#[test]
+fn attachment_extensions_allow_documents_archives_and_unknown_formats() {
+    assert_eq!(
+        attachment_extension(&json!({"name":"Copy Me That.pdf", "mimetype":"application/pdf"})),
+        "pdf"
+    );
+    assert_eq!(attachment_extension(&json!({"name":"backup.zip"})), "zip");
+    assert_eq!(
+        attachment_extension(&json!({"name":"extensionless"})),
+        "bin"
+    );
+    assert_eq!(
+        attachment_extension(&json!({"name":"unsafe.foo/bar"})),
+        "bin"
+    );
+}
+
 const UPLOAD: &str = "files.uploadWorkspace";
 const ALLOCATE_UPLOAD: &str = "files.getUploadURLExternal";
 const COMPLETE_UPLOAD: &str = "files.completeUploadExternal";
@@ -30,7 +66,7 @@ pub fn tool() -> Value {
     json!({
         "type": "function",
         "name": "slack_api",
-        "description": "Use files.readImage with params.file (Slack file ID) to download a private PNG or JPEG to the workspace and return its path. Use files.info for metadata. Use files.uploadWorkspace with params.path (a workspace file) and optional channel_id and thread_ts to upload a file. Call a Slack Web API method as this agent's installed Slack bot. Slack scopes and membership determine access. Use conversations.replies for live thread replies, conversations.history for channel history, conversations.open with a user ID to open a DM, and chat.postMessage or reactions.add for authorized Slack writes. Omitting channel defaults to the current channel for those reads and chat.postMessage. In that case, replies and chat.postMessage default to the current thread. For a top-level post, pass channel explicitly. A scheduled upload to a new-message destination goes directly to its channel or DM. For an implicit scheduled post, the response is the Slack receipt (channel and ts), or an outbox ID if delivery is still queued.",
+        "description": "Use files.downloadWorkspace with params.file (Slack file ID) to save any accessible Slack attachment to the workspace and return its path. files.readImage is a compatibility alias. Use files.info for metadata. Use files.uploadWorkspace with params.path (a workspace file) and optional channel_id and thread_ts to upload a file. Call a Slack Web API method as this agent's installed Slack bot. Slack scopes and membership determine access. Use conversations.replies for live thread replies, conversations.history for channel history, conversations.open with a user ID to open a DM, and chat.postMessage or reactions.add for authorized Slack writes. Omitting channel defaults to the current channel for those reads and chat.postMessage. In that case, replies and chat.postMessage default to the current thread. For a top-level post, pass channel explicitly. A scheduled upload to a new-message destination goes directly to its channel or DM. For an implicit scheduled post, the response is the Slack receipt (channel and ts), or an outbox ID if delivery is still queued.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -386,13 +422,16 @@ impl SlackApi {
                 Err(_) => return failure("scheduled_slack_post_queue_failed"),
             }
         }
-        if call.method == READ_IMAGE {
-            if blocked("files.info", &denied) {
-                crate::diagnostics::event("slack_api", "read_image_metadata", "method_denied");
+        if matches!(call.method.as_str(), DOWNLOAD | READ_IMAGE) {
+            if blocked("files.info", &denied)
+                || blocked(READ_IMAGE, &denied)
+                || blocked(DOWNLOAD, &denied)
+            {
+                crate::diagnostics::event("slack_api", "attachment_metadata", "method_denied");
                 return failure("method_denied");
             }
             let started = std::time::Instant::now();
-            let result = self.read_image(db, &call.params, &token).await;
+            let result = self.download_attachment(db, &call.params, &token).await;
             crate::metrics::slack_image_read(db, result["ok"] == true, started.elapsed());
             return result;
         }
@@ -582,9 +621,14 @@ impl SlackApi {
         .await
     }
 
-    async fn read_image(&self, db: &crate::Db, params: &Map<String, Value>, token: &str) -> Value {
+    async fn download_attachment(
+        &self,
+        db: &crate::Db,
+        params: &Map<String, Value>,
+        token: &str,
+    ) -> Value {
         let fail = |reason| {
-            crate::diagnostics::event("slack_api", "read_image", reason);
+            crate::diagnostics::event("slack_api", "download_attachment", reason);
             failure(reason)
         };
         let Some(file) = params.get("file").and_then(Value::as_str).filter(|id| {
@@ -602,18 +646,14 @@ impl SlackApi {
         if info["ok"] != true {
             crate::diagnostics::event(
                 "slack_api",
-                "read_image_metadata",
+                "attachment_metadata",
                 crate::diagnostics::slack_code(&info),
             );
             return info;
         }
         let metadata = &info["file"];
         let mime = metadata["mimetype"].as_str().unwrap_or_default();
-        let (extension, signature): (&str, &[u8]) = match mime {
-            "image/png" => ("png", b"\x89PNG\r\n\x1a\n"),
-            "image/jpeg" => ("jpg", b"\xff\xd8\xff"),
-            _ => return fail("unsupported_slack_image_type"),
-        };
+        let extension = attachment_extension(metadata);
         let Some(url) = metadata["url_private_download"]
             .as_str()
             .or_else(|| metadata["url_private"].as_str())
@@ -639,7 +679,7 @@ impl SlackApi {
             Err(error) => {
                 crate::diagnostics::detail(
                     "slack_api",
-                    "read_image",
+                    "download_attachment",
                     "binding_check_sqlite_error",
                     format_args!("sqlite_code={:?}", error.sqlite_error_code()),
                 );
@@ -653,7 +693,7 @@ impl SlackApi {
         if !response.status().is_success() {
             crate::diagnostics::detail(
                 "slack_api",
-                "read_image",
+                "download_attachment",
                 "download_http_error",
                 format_args!("status={}", response.status()),
             );
@@ -663,16 +703,16 @@ impl SlackApi {
 
         let mut spool = match tempfile::tempfile() {
             Ok(file) => tokio::fs::File::from_std(file),
-            Err(_) => return fail("slack_image_spool_open_failed"),
+            Err(_) => return fail("slack_attachment_spool_open_failed"),
         };
         let spool_write_failure = |error: std::io::Error| {
             crate::diagnostics::detail(
                 "slack_api",
-                "save_image",
-                "slack_image_spool_write_failed",
+                "save_attachment",
+                "slack_attachment_spool_write_failed",
                 format_args!("os_error={:?}", error.raw_os_error()),
             );
-            failure("slack_image_spool_write_failed")
+            failure("slack_attachment_spool_write_failed")
         };
         let mut size = 0;
         loop {
@@ -681,32 +721,22 @@ impl SlackApi {
                 Ok(None) => break,
                 Err(error) => return fail(crate::diagnostics::http_class(&error)),
             };
-            if size < signature.len() {
-                let expected = &signature[size..];
-                let count = expected.len().min(chunk.len());
-                if chunk[..count] != expected[..count] {
-                    return fail("invalid_slack_image_bytes");
-                }
-            }
             if let Err(error) = spool.write_all(&chunk).await {
                 return spool_write_failure(error);
             }
             size += chunk.len();
         }
-        if size < signature.len() {
-            return fail("invalid_slack_image_bytes");
-        }
         if let Err(error) = spool.flush().await {
             return spool_write_failure(error);
         }
         if spool.seek(std::io::SeekFrom::Start(0)).await.is_err() {
-            return fail("slack_image_spool_seek_failed");
+            return fail("slack_attachment_spool_seek_failed");
         }
         let path = format!("tmp/slack-{file}.{extension}");
         if let Err(reason) =
             crate::executor::save_workspace_download(&path, size, spool.into_std().await).await
         {
-            crate::diagnostics::event("slack_api", "save_image", reason);
+            crate::diagnostics::event("slack_api", "save_attachment", reason);
             return failure(reason);
         }
         json!({"ok":true,"file":file,"path":format!("/workspace/{path}"),"mimeType":mime,"size":size})
@@ -891,7 +921,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn image_read_failure_is_counted_in_the_primary_scrape() {
+    async fn attachment_download_failure_is_counted_in_the_primary_scrape() {
         let conn = rusqlite::Connection::open_in_memory().unwrap();
         crate::init(&conn).unwrap();
         let db = std::sync::Arc::new(std::sync::Mutex::new(conn));
@@ -908,7 +938,7 @@ mod tests {
                 .await
                 .contains(r#"bruce_gateway_slack_image_reads_total{outcome="failure"} 0"#)
         );
-        let args = json!({"method":READ_IMAGE,"params":{"file":"private fixture text"}});
+        let args = json!({"method":DOWNLOAD,"params":{"file":"private fixture text"}});
         let result = crate::diagnostics::TURN
             .scope(726, api.call(&db, ("D1", "1.0"), &args))
             .await;
