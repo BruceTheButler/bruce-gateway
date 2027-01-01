@@ -152,7 +152,7 @@ impl Index {
                     &format!("{base}/settings"),
                     Some(json!({
                         "searchableAttributes":["title","heading","body","path"],
-                        "filterableAttributes":["pathPrefixes"],
+                        "filterableAttributes":["pathPrefixes","path"],
                     })),
                 )
                 .await?;
@@ -219,7 +219,7 @@ mod tests {
         let note = workspace.path().join("example.md");
         std::fs::write(
             &note,
-            "# Plover itinerary\n\nThe destination is near the coast.",
+            "# Plover itinerary\n\nThe plover trail winds across the dunes past the picnic shelter and follows the coast towards the tidal flats. Bring a warm jacket for the return walk and leave plenty of time to watch the birds.\n\n## Plover lookout\n\nStop by the lookout.",
         )
         .unwrap();
         let mut index = Index {
@@ -235,12 +235,45 @@ mod tests {
             &engine.query_key,
             [index.uid.as_str()],
             "plover",
-            None,
+            super::super::SearchOptions::default(),
             &BTreeMap::new(),
         )
         .await
         .unwrap();
         assert_eq!(result["hits"][0]["path"], "example.md");
+        assert!(result["hits"].as_array().unwrap().len() > 1);
+        let other_note = workspace.path().join("field-notes.md");
+        std::fs::write(&other_note, "# Field notes\n\nWe spotted a plover.").unwrap();
+        index.reconcile(&engine).await.unwrap();
+
+        let pages = super::super::query(
+            &engine.client,
+            &engine.endpoint,
+            &engine.query_key,
+            [index.uid.as_str()],
+            "plover",
+            super::super::SearchOptions {
+                limit: Some(2),
+                one_result_per_page: true,
+            },
+            &BTreeMap::new(),
+        )
+        .await
+        .unwrap();
+        let hits = pages["hits"].as_array().unwrap();
+        let paths: Vec<_> = hits
+            .iter()
+            .map(|hit| hit["path"].as_str().unwrap())
+            .collect();
+        assert_eq!(paths, ["example.md", "field-notes.md"]);
+        assert!(
+            hits[0]["_formatted"]["body"]
+                .as_str()
+                .unwrap()
+                .contains("warm jacket")
+        );
+        std::fs::remove_file(other_note).unwrap();
+        index.reconcile(&engine).await.unwrap();
         let filters = BTreeMap::from([(index.uid.clone(), vec![PathBuf::from("example.md")])]);
         let hidden = super::super::query(
             &engine.client,
@@ -248,7 +281,7 @@ mod tests {
             &engine.query_key,
             [index.uid.as_str()],
             "plover",
-            None,
+            super::super::SearchOptions::default(),
             &filters,
         )
         .await
@@ -263,7 +296,7 @@ mod tests {
             &engine.query_key,
             [index.uid.as_str()],
             "plover",
-            None,
+            super::super::SearchOptions::default(),
             &BTreeMap::new(),
         )
         .await

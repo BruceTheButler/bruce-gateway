@@ -326,7 +326,10 @@ async fn serve(
             engine.query_key.trim(),
             indexes.keys().map(String::as_str),
             input["query"].as_str().ok_or("missing_query")?,
-            input["limit"].as_u64(),
+            super::SearchOptions {
+                limit: input["limit"].as_u64(),
+                one_result_per_page: site,
+            },
             &filters,
         )
         .await?;

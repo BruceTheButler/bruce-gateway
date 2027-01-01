@@ -57,10 +57,16 @@ pub(crate) fn roots<'a>(
     roots
 }
 
+#[derive(Default)]
+pub(crate) struct SearchOptions {
+    limit: Option<u64>,
+    one_result_per_page: bool,
+}
+
 fn federated_request<'a>(
     indexes: impl IntoIterator<Item = &'a str>,
     query: &str,
-    limit: Option<u64>,
+    options: SearchOptions,
     filters: &BTreeMap<String, Vec<PathBuf>>,
 ) -> Value {
     let queries: Vec<_> = indexes
@@ -74,13 +80,19 @@ fn federated_request<'a>(
             "highlightPreTag": "",
             "highlightPostTag": "",
             });
+            if options.one_result_per_page {
+                request["distinct"] = json!("path");
+                request["attributesToCrop"] = json!(["body:45"]);
+            }
             if let Some(paths) = filters.get(index).filter(|paths| !paths.is_empty()) {
                 request["filter"] = json!(format!("pathPrefixes NOT IN {}", json!(paths)));
             }
             request
         })
         .collect();
-    let federation = limit.map_or_else(|| json!({}), |limit| json!({"limit": limit}));
+    let federation = options
+        .limit
+        .map_or_else(|| json!({}), |limit| json!({"limit": limit}));
     json!({"federation": federation, "queries": queries})
 }
 
@@ -104,10 +116,10 @@ pub(crate) async fn query<'a>(
     key: &str,
     indexes: impl IntoIterator<Item = &'a str>,
     query: &str,
-    limit: Option<u64>,
+    options: SearchOptions,
     filters: &BTreeMap<String, Vec<PathBuf>>,
 ) -> Result<Value, SearchError> {
-    let body = federated_request(indexes, query, limit, filters);
+    let body = federated_request(indexes, query, options, filters);
     if body["queries"].as_array().is_some_and(Vec::is_empty) || query.trim().is_empty() {
         return Ok(json!({"hits": []}));
     }
@@ -203,7 +215,7 @@ mod tests {
             "fixture-key",
             ["bruce"],
             "fixture-query",
-            None,
+            SearchOptions::default(),
             &BTreeMap::new(),
         )
         .await
@@ -219,7 +231,10 @@ mod tests {
         let body = federated_request(
             ["bruce", "couple", "family"],
             "trip",
-            Some(7),
+            SearchOptions {
+                limit: Some(7),
+                ..SearchOptions::default()
+            },
             &BTreeMap::new(),
         );
         assert_eq!(body["queries"].as_array().unwrap().len(), 3);
@@ -227,7 +242,12 @@ mod tests {
         assert_eq!(body["queries"][2]["q"], "trip");
         assert_eq!(body["federation"]["limit"], 7);
         assert_eq!(
-            federated_request(["bruce"], "trip", None, &BTreeMap::new())["federation"],
+            federated_request(
+                ["bruce"],
+                "trip",
+                SearchOptions::default(),
+                &BTreeMap::new()
+            )["federation"],
             json!({})
         );
     }
