@@ -619,6 +619,16 @@ fn matching_mounts(actual: &Value, expected: &[Bind]) -> bool {
         })
 }
 
+pub(crate) fn search_mounts(
+    agent: &str,
+) -> io::Result<Vec<(std::path::PathBuf, std::path::PathBuf)>> {
+    Ok(sandbox_config(agent)?
+        .mounts
+        .into_iter()
+        .map(|mount| (mount.source.into(), mount.target.into()))
+        .collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -47,6 +47,7 @@ mod socket;
 mod tool_policy;
 mod turns;
 mod working;
+mod workspace_search;
 mod workspace_token;
 
 type Db = Arc<Mutex<Connection>>;
@@ -804,6 +805,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let socket_token = socket_token.filter(|_| slack_connected);
     let secret = secret.filter(|_| slack_connected);
     let db = Arc::new(Mutex::new(conn));
+    if !secondary && workspace_search::service::start().is_err() {
+        diagnostics::event("workspace_search", "startup", "search_start_failed");
+    }
     let identity = if slack_connected {
         behavior::SlackIdentity::resolve(&slack_endpoint()?, &token, &workspace).await
     } else {

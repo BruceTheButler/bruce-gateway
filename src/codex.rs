@@ -336,6 +336,7 @@ fn dynamic_tools() -> Value {
         {"type":"function","name":"sandbox_job","description":"List unresolved remote sandbox jobs (pass next_cursor as cursor for the next page), or inspect or cancel an agent-owned job by ID.","inputSchema":{"type":"object","properties":{"operation":{"enum":["list","inspect","cancel"]},"job_id":{"type":"string"},"cursor":{"type":"integer","minimum":1}},"required":["operation"],"additionalProperties":false}},
         {"type":"function","name":"create_agent","description":"Register a new agent by ID.","inputSchema":{"type":"object","properties":{"id":{"type":"string"}},"required":["id"],"additionalProperties":false}},
         {"type":"function","name":"list_agents","description":"List registered agents and their display names.","inputSchema":{"type":"object","properties":{},"additionalProperties":false}},
+        {"type":"function","name":"workspace_search","description":"Search indexed notes across your workspace and full shared-workspace mounts.","inputSchema":{"type":"object","properties":{"query":{"type":"string"},"limit":{"type":"integer","minimum":0}},"required":["query"],"additionalProperties":false}},
         imagegen::tool(),
         subagent::tool(),
         subagent::read_tool(),

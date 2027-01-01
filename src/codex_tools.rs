@@ -190,6 +190,9 @@ impl ToolDispatcher<'_> {
                 "configuration" => {
                     crate::model::config_call_live(self.db, args, self.models, self.origin).await
                 }
+                "workspace_search" => {
+                    crate::workspace_search::service::tool(args, self.gateway_turn).await
+                }
                 "image_gen" => imagegen::call(self.model, args, self.gateway_turn).await,
                 "git_repository" => crate::approvals::repo_tool(self.db, self.origin, args).await,
                 "run_subagent" => subagent::call(self, args, catalog, instructions, depth).await,

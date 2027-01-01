@@ -544,6 +544,9 @@ pub fn handle(app: &crate::App, payload: Value) -> rusqlite::Result<()> {
             })?;
         stage = "approval_commit";
         tx.commit()?;
+        if key == "sandbox" && status == "approved" {
+            crate::workspace_search::service::settings_changed();
+        }
         log(status);
         Ok(())
     };

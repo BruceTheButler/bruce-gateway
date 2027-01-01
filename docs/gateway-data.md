@@ -199,3 +199,10 @@ for each prompt. Completion emits `status: "complete"` and a `cookie_seed`
 string in the managed cookie import format. Rejection emits `status: "failed"`.
 Setup results and input values are private. Status and request duration are
 observable through the existing HTTP metrics for the account setup route.
+
+### Workspace search metrics
+
+`bruce_gateway_workspace_search_seconds` is a Prometheus histogram in seconds
+for search requests handled by the primary gateway. The `caller` label is
+`agent` or `site`. The `outcome` label is `ok`, `indexing`, or `error`.
+Meilisearch engine and task metrics are scraped directly from Meilisearch.

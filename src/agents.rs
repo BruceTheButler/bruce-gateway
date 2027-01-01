@@ -78,7 +78,10 @@ pub fn create(db: &crate::Db, args: &serde_json::Value) -> serde_json::Value {
         [id],
     ) {
         Ok(0) => json!({"id":id,"status":"already_registered"}),
-        Ok(_) => json!({"id":id,"status":"registered"}),
+        Ok(_) => {
+            crate::workspace_search::service::settings_changed();
+            json!({"id":id,"status":"registered"})
+        }
         Err(_) => {
             crate::diagnostics::event("agents", "create", "database_failed");
             json!({"error":"Could not register agent."})
